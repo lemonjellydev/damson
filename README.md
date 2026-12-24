@@ -21,11 +21,13 @@ Older schemas cannot be opened with this version.
 
 [`damson-transport`](transport/src/lib.rs) provides temporary invitations,
 mutual authentication and encrypted message exchange over loopback.
-Connections are limited to one computer. Contacts live in memory and
-callers supply the profile credentials.
+Connections are limited to one computer. Each profile has an ML-DSA-65
+signing key. The TLS 1.3 handshake requires X25519MLKEM768, and messages
+use AES-256-GCM. Pairing uses a fresh invitation key. The requester
+discloses a public key and display name to the inviter before approval.
 
-The transport is experimental. Use disposable identities. A listening
-peer can expose its certificate before authenticating the caller.
+Use disposable profiles. The separate prearranged certificate API exposes
+the listening certificate to a connecting peer before authentication.
 
 ## Development
 

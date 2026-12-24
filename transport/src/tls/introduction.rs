@@ -10,6 +10,7 @@ use ::aws_lc_rs::{
     digest,
     signature::{ML_DSA_65_SIGNING, PqdsaKeyPair},
 };
+use rustls::client::AlwaysResolvesClientRawPublicKeys;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls13_signature_with_raw_key};
@@ -37,6 +38,131 @@ fn fingerprint(spki: &[u8]) -> [u8; 32] {
     result
 }
 
+impl Identity {
+    /// Load a profile from a protected ML-DSA-65 PKCS#8 document. Only the
+    /// public key is sent to the other profile, using TLS raw public keys.
+    pub fn from_pkcs8(document: &[u8], name: &str) -> io::Result<Self> {
+        if !crate::pairing::valid_name(name) {
+            return Err(refused());
+        }
+        PqdsaKeyPair::from_pkcs8(&ML_DSA_65_SIGNING, document).map_err(|_| refused())?;
+        let der = PrivatePkcs8KeyDer::from(document);
+        let signing = rustls::crypto::aws_lc_rs::sign::any_supported_type(&der.into())
+            .map_err(|_| refused())?;
+        signing.choose_scheme(&[SIGNATURE]).ok_or_else(refused)?;
+        let certificate =
+            CertificateDer::from(signing.public_key().ok_or_else(refused)?.as_ref().to_vec());
+        let key = Arc::new(CertifiedKey::new(vec![certificate.clone()], signing));
+        Ok(Self {
+            key: Arc::new(AlwaysResolvesClientRawPublicKeys::new(key.clone())),
+            server: Arc::new(AlwaysResolvesServerRawPublicKeys::new(key)),
+            raw: true,
+            name: name.to_owned(),
+            certificate,
+        })
+    }
+
+    pub fn public_key(&self) -> &[u8] {
+        self.certificate.as_ref()
+    }
+
+    pub(super) fn raw_connection(
+        &self,
+        role: Role,
+        expected: &CertificateDer<'_>,
+        protocol: &[u8],
+        provider: Arc<CryptoProvider>,
+    ) -> io::Result<Connection> {
+        if protocol != CONFIRM {
+            return Err(refused());
+        }
+        let pin = Pin {
+            expected: fingerprint(expected.as_ref()),
+            algorithms: provider.signature_verification_algorithms,
+        };
+        match role {
+            Role::Client => {
+                let config = ClientConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .map_err(|_| refused())?
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(pin))
+                    .with_client_cert_resolver(self.key.clone());
+                client_connection(config, protocol)
+            }
+            Role::Server => {
+                let config = ServerConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .map_err(|_| refused())?
+                    .with_client_cert_verifier(Arc::new(RawRequester {
+                        expected: Some(pin.expected),
+                        algorithms: pin.algorithms,
+                    }))
+                    .with_cert_resolver(self.server.clone());
+                server_connection(config, protocol)
+            }
+        }
+    }
+}
+
+// An unpinned request proves possession but grants no access. Confirmation
+// pins the already selected key and verifies its signature again.
+#[derive(Debug)]
+struct RawRequester {
+    expected: Option<[u8; 32]>,
+    algorithms: WebPkiSupportedAlgorithms,
+}
+impl ClientCertVerifier for RawRequester {
+    fn requires_raw_public_keys(&self) -> bool {
+        true
+    }
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SIGNATURE]
+    }
+    fn verify_client_cert(
+        &self,
+        cert: &CertificateDer<'_>,
+        chain: &[CertificateDer<'_>],
+        _: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        if !chain.is_empty()
+            || !(1..=crate::pairing::MAX_CERT).contains(&cert.len())
+            || self
+                .expected
+                .is_some_and(|pin| pin != fingerprint(cert.as_ref()))
+        {
+            return Err(Error::InvalidCertificate(
+                rustls::CertificateError::BadEncoding,
+            ));
+        }
+        Ok(ClientCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        Err(Error::General("TLS 1.3 required".into()))
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        key: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        verify_tls13_signature_with_raw_key(
+            message,
+            &SubjectPublicKeyInfoDer::from(key.as_ref()),
+            signature,
+            &self.algorithms,
+        )
+    }
+}
+
 pub(crate) struct InvitationKey {
     key: Arc<CertifiedKey>,
     pub(crate) pin: [u8; 32],
@@ -58,14 +184,26 @@ impl InvitationKey {
         })
     }
 
-    pub(crate) fn accept(&self, stream: TcpStream, deadline: Instant) -> io::Result<Link> {
+    pub(crate) fn accept(
+        &self,
+        stream: TcpStream,
+        deadline: Instant,
+        raw: bool,
+    ) -> io::Result<Link> {
         // Prove control of the requester's credential before offering a decision.
         // Present only the temporary key until the inviter explicitly approves.
         let crypto = provider()?;
         let config = ServerConfig::builder_with_provider(crypto.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|_| refused())?
-            .with_client_cert_verifier(Arc::new(Requester(crypto)))
+            .with_client_cert_verifier(if raw {
+                Arc::new(RawRequester {
+                    expected: None,
+                    algorithms: crypto.signature_verification_algorithms,
+                })
+            } else {
+                Arc::new(Requester(crypto))
+            })
             .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(
                 self.key.clone(),
             )));
@@ -231,7 +369,7 @@ impl Link {
         Ok(cert.clone().into_owned())
     }
 
-    // No bytes are expected from the requester while awaiting a decision.
+    // An idle connection has neither buffered plaintext nor socket activity.
     pub(crate) fn waiting(&mut self) -> bool {
         if !matches!(self.tls.reader().into_first_chunk(), Err(e) if e.kind()==io::ErrorKind::WouldBlock)
         {
@@ -250,7 +388,7 @@ impl Link {
     }
 
     pub(crate) fn confirm(
-        mut self,
+        &mut self,
         role: Role,
         identity: &Identity,
         expected: &CertificateDer<'_>,
@@ -267,7 +405,7 @@ impl Link {
         let mut inner = identity.connection(role, expected, CONFIRM)?;
         self.socket.deadline = deadline;
         self.socket.remaining()?;
-        inner.complete_io(&mut self)?;
+        inner.complete_io(self)?;
         validate(&inner, CONFIRM)?;
         if !exact_peer(inner.peer_certificates(), expected) {
             return Err(refused());
@@ -276,7 +414,7 @@ impl Link {
         let mut reply = [0; 33];
         match &mut inner {
             Connection::Client(tls) => {
-                let mut stream = Stream::new(tls, &mut self);
+                let mut stream = Stream::new(tls, &mut *self);
                 stream.write_all(&[1])?;
                 stream.write_all(&channel)?;
                 stream.flush()?;
@@ -286,7 +424,7 @@ impl Link {
                 }
             }
             Connection::Server(tls) => {
-                let mut stream = Stream::new(tls, &mut self);
+                let mut stream = Stream::new(tls, &mut *self);
                 stream.read_exact(&mut reply)?;
                 if reply[0] != 1 || reply[1..] != channel {
                     return Err(refused());
@@ -306,6 +444,7 @@ impl Link {
 pub(crate) struct Comparison {
     pub(crate) local: [u8; 32],
     pub(crate) remote: [u8; 32],
+    pub(crate) rendezvous: [u8; 32],
 }
 impl Comparison {
     fn new(inner: &Connection, role: Role) -> io::Result<Self> {
@@ -320,7 +459,14 @@ impl Comparison {
             Role::Server => (inviter, requester),
             Role::Client => (requester, inviter),
         };
-        Ok(Self { local, remote })
+        let rendezvous = inner
+            .export_keying_material([0; 32], b"EXPORTER-Damson-Local-Reconnect-v1", Some(&[]))
+            .map_err(|_| refused())?;
+        Ok(Self {
+            local,
+            remote,
+            rendezvous,
+        })
     }
 }
 

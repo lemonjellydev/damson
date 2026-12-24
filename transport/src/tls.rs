@@ -30,11 +30,14 @@ pub enum Role {
     Server,
 }
 
-/// Use temporary test credentials only. A listener presents its own
-/// certificate before the connecting peer has proved its identity.
+/// Profile credentials stay behind a temporary invitation listener.
+/// Prearranged certificate sessions are for temporary test identities only.
 #[derive(Clone)]
 pub struct Identity {
-    key: Arc<SingleCertAndKey>,
+    key: Arc<dyn rustls::client::ResolvesClientCert>,
+    server: Arc<dyn rustls::server::ResolvesServerCert>,
+    raw: bool,
+    pub(crate) name: String,
     pub(super) certificate: CertificateDer<'static>,
 }
 
@@ -60,6 +63,10 @@ fn provider() -> io::Result<Arc<CryptoProvider>> {
 }
 
 impl Identity {
+    pub(crate) fn is_raw(&self) -> bool {
+        self.raw
+    }
+
     /// Require a matching ML-DSA-65 key and certificate. Both roles use
     /// the same fixed DNS name and explicit peer trust.
     pub fn new(
@@ -74,8 +81,12 @@ impl Identity {
             .key
             .choose_scheme(&[SIGNATURE])
             .ok_or_else(refused)?;
+        let resolver = Arc::new(SingleCertAndKey::from(certified));
         Ok(Self {
-            key: Arc::new(certified.into()),
+            key: resolver.clone(),
+            server: resolver,
+            raw: false,
+            name: String::new(),
             certificate,
         })
     }
@@ -90,6 +101,9 @@ impl Identity {
             return Err(refused());
         }
         let provider = provider()?;
+        if self.raw {
+            return self.raw_connection(role, expected, protocol, provider);
+        }
         // Trust only the expected peer's self-signed certificate. In addition
         // to normal TLS verification, check the exact leaf before use.
         let mut roots = RootCertStore::empty();
@@ -115,7 +129,7 @@ impl Identity {
                     .with_protocol_versions(&[&rustls::version::TLS13])
                     .map_err(|_| refused())?
                     .with_client_cert_verifier(verifier)
-                    .with_cert_resolver(self.key.clone());
+                    .with_cert_resolver(self.server.clone());
                 server_connection(config, protocol)
             }
         }
@@ -241,6 +255,10 @@ impl Link {
         expected: &CertificateDer<'_>,
         deadline: Instant,
     ) -> io::Result<Self> {
+        // A persistent profile must never be offered to an arbitrary caller.
+        if identity.raw {
+            return Err(refused());
+        }
         let tls = identity.connection(role, expected, PROTOCOL)?;
         let mut link = Self::handshake(stream, tls, PROTOCOL, deadline)?;
         if !exact_peer(link.tls.peer_certificates(), expected) {

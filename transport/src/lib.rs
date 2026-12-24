@@ -226,6 +226,22 @@ impl Session {
         })
     }
 
+    /// Poll without sleeping. A positive result can also indicate a closed
+    /// socket. Read one event with its own deadline to distinguish these.
+    pub fn readable_now(&mut self) -> io::Result<bool> {
+        if self
+            .pending
+            .attempts
+            .values()
+            .any(|a| Instant::now() >= a.deadline)
+        {
+            self.link.take();
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let link = self.link.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        Ok(!link.waiting())
+    }
+
     /// Read one event. Use the same profile store as for sends. A failed
     /// incoming write produces no receipt. The session closes after any I/O
     /// failure, including a partial frame or a deadline without a response.

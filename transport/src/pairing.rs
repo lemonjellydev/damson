@@ -1,4 +1,4 @@
-//! Temporary invitations for two synthetic profiles on one computer.
+//! Temporary invitations for two profiles on one computer.
 //!
 //! Parsing a code does no I/O. Only an explicit send starts a request. Run
 //! network operations on a worker and never log codes or comparison values.
@@ -15,7 +15,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant, SystemTime};
 
-const LIFETIME: Duration = Duration::from_secs(15 * 60);
+pub const LIFETIME: Duration = Duration::from_secs(15 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PENDING: usize = 8;
 const MAX_ATTEMPTS: usize = 32;
@@ -26,6 +26,45 @@ const APPROVED: u8 = 3;
 
 // Format version, loopback port, SHA-256 pin of the fresh invitation key, random secret.
 const VERSION: u8 = 1;
+const PROFILE_VERSION: u8 = 2;
+
+/// Single-line display names are labels, never identity checks.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.chars().count() <= 32
+        && name.trim() == name
+        && !name.chars().any(|c| {
+            c.is_control()
+                || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        })
+}
+
+fn send_name(link: &mut Link, name: &str, until: Instant) -> io::Result<()> {
+    if !valid_name(name) {
+        return Err(invalid());
+    }
+    let mut bytes = vec![name.len() as u8];
+    bytes.extend_from_slice(name.as_bytes());
+    link.write(&bytes, until)
+}
+fn read_name(link: &mut Link, until: Instant) -> io::Result<String> {
+    link.read(until, |r| {
+        let mut len = [0];
+        r.read_exact(&mut len)?;
+        if !(1..=128).contains(&len[0]) {
+            return Err(invalid());
+        }
+        let mut bytes = vec![0; len[0] as usize];
+        r.read_exact(&mut bytes)?;
+        let name = String::from_utf8(bytes).map_err(|_| invalid())?;
+        if !valid_name(&name) {
+            return Err(invalid());
+        }
+        Ok(name)
+    })
+}
 const SIZE: usize = 1 + 2 + 32 + 32;
 pub struct Code([u8; SIZE]);
 
@@ -72,7 +111,7 @@ impl Code {
             *b = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).map_err(|_| invalid())?;
         }
         let code = Self(bytes);
-        if code.0[0] != VERSION || code.port() == 0 {
+        if !matches!(code.0[0], VERSION | PROFILE_VERSION) || code.port() == 0 {
             return Err(invalid());
         }
         Ok(code)
@@ -88,6 +127,9 @@ impl Code {
         if !(1..=MAX_CERT).contains(&profile.certificate.len()) {
             return Err(invalid());
         }
+        if profile.is_raw() != (self.0[0] == PROFILE_VERSION) {
+            return Err(invalid());
+        }
         let until = deadline.min(Instant::now() + REQUEST_TIMEOUT);
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port()));
         let stream = TcpStream::connect_timeout(
@@ -99,6 +141,9 @@ impl Code {
         let pin = self.0[3..35].try_into().map_err(|_| invalid())?;
         let mut link = tls::connect(stream, pin, profile, until)?;
         link.write(&self.0, until)?;
+        if profile.is_raw() {
+            send_name(&mut link, &profile.name, until)?;
+        }
         if status(&mut link, until)? != READY {
             return Err(refused());
         }
@@ -164,6 +209,11 @@ impl Waiting {
         self.request
     }
 
+    /// Poll for a decision, an expired request or a closed socket.
+    pub fn ready(&mut self) -> bool {
+        Instant::now() >= self.deadline || !self.link.waiting()
+    }
+
     /// Start waiting immediately. Approval allows five seconds for mutual
     /// confirmation, capped by the remaining invitation lifetime.
     /// None means an explicit decline. A broken connection leaves the
@@ -177,11 +227,17 @@ impl Waiting {
         }
         let until = deadline.min(Instant::now() + REQUEST_TIMEOUT);
         let expected = self.link.read(until, parse_cert)?;
+        let name = if self.profile.is_raw() {
+            read_name(&mut self.link, until)?
+        } else {
+            String::new()
+        };
         Contact::confirm(
             self.link,
             Role::Client,
             self.profile,
             expected,
+            name,
             &self.code,
             until,
         )
@@ -190,6 +246,7 @@ impl Waiting {
 }
 
 struct Pending {
+    name: String,
     link: Link,
     proven: CertificateDer<'static>,
 }
@@ -247,7 +304,10 @@ impl Invitation {
             return Err(refused());
         }
         let key = InvitationKey::generate()?;
-        let code = Code::new(address.port(), key.pin)?;
+        let mut code = Code::new(address.port(), key.pin)?;
+        if profile.is_raw() {
+            code.0[0] = PROFILE_VERSION;
+        }
         Ok(Self(Some(Active {
             profile: profile.clone(),
             key,
@@ -307,11 +367,16 @@ impl Invitation {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let until = deadline.min(expires).min(Instant::now() + REQUEST_TIMEOUT);
-        let mut link = active.key.accept(stream, until)?;
+        let mut link = active.key.accept(stream, until, active.profile.is_raw())?;
         active.remaining -= 1;
         let mut code = [0; SIZE];
         link.read(until, |r| r.read_exact(&mut code))?;
         verify_slices_are_equal(&code, &active.code.0).map_err(|_| refused())?;
+        let name = if active.profile.is_raw() {
+            read_name(&mut link, until)?
+        } else {
+            String::new()
+        };
         let proven = link.requester()?;
         let id = RequestId(link.request_id()?);
         if active
@@ -326,8 +391,20 @@ impl Invitation {
             return Err(refused());
         }
         link.write(&[READY], until)?;
-        active.pending.insert(id, Pending { link, proven });
+        active.pending.insert(id, Pending { name, link, proven });
         Ok(id)
+    }
+
+    pub fn pending(&mut self) -> Vec<RequestId> {
+        self.active()
+            .map(|(active, _)| active.pending.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// The public key has proved possession. A name alone never authorizes approval.
+    pub fn requester(&self, id: RequestId) -> Option<(&str, &[u8])> {
+        let request = self.0.as_ref()?.pending.get(&id)?;
+        Some((&request.name, request.proven.as_ref()))
     }
 
     /// Decline this request. A code can handle up to 32 authenticated attempts
@@ -355,11 +432,15 @@ impl Invitation {
         let until = deadline.min(expires).min(Instant::now() + REQUEST_TIMEOUT);
         pending.link.write(&[APPROVED], until)?;
         send_cert(&mut pending.link, &active.profile.certificate, until)?;
+        if active.profile.is_raw() {
+            send_name(&mut pending.link, &active.profile.name, until)?;
+        }
         Contact::confirm(
             pending.link,
             Role::Server,
             active.profile,
             pending.proven,
+            pending.name,
             &active.code,
             until,
         )
@@ -373,15 +454,19 @@ pub struct Contact {
     expected: CertificateDer<'static>,
     peer: PeerId,
     comparison: tls::Comparison,
+    name: String,
+    approved: Option<Link>,
+    role: Role,
     verified: bool,
 }
 
 impl Contact {
     fn confirm(
-        link: Link,
+        mut link: Link,
         role: Role,
         profile: Identity,
         expected: CertificateDer<'static>,
+        name: String,
         code: &Code,
         deadline: Instant,
     ) -> io::Result<Self> {
@@ -389,11 +474,55 @@ impl Contact {
         rand::fill(&mut id).map_err(|_| refused())?;
         let comparison = link.confirm(role, &profile, &expected, &code.0, deadline)?;
         Ok(Self {
+            approved: profile.is_raw().then_some(link),
+            role,
+            name,
             profile,
             expected,
             peer: PeerId(u128::from_be_bytes(id)),
             comparison,
             verified: false,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn public_key(&self) -> &[u8] {
+        self.expected.as_ref()
+    }
+
+    /// Store these values only in protected local contact storage. The UI
+    /// sees the first value, never the expected reply or rendezvous secret.
+    pub fn contact_secrets(&self) -> (&[u8; 32], &[u8; 32], &[u8; 32]) {
+        (
+            &self.comparison.local,
+            &self.comparison.remote,
+            &self.comparison.rendezvous,
+        )
+    }
+
+    /// Called only after saving the contact and checking its pinned identity.
+    /// Both peers signal persistence before any chat frame can be sent.
+    pub fn start_chat(mut self, peer: PeerId, deadline: Instant) -> io::Result<Session> {
+        let mut link = self.approved.take().ok_or_else(refused)?;
+        // The client must finish reading the final nested TLS record
+        // before the server switches the outer stream to chat frames.
+        const READY: &[u8; 14] = b"damson-ready/1";
+        if matches!(self.role, Role::Client) {
+            link.write(READY, deadline)?;
+        }
+        let mut marker = [0; 14];
+        link.read(deadline, |r| r.read_exact(&mut marker))?;
+        if marker != *READY {
+            return Err(refused());
+        }
+        if matches!(self.role, Role::Server) {
+            link.write(READY, deadline)?;
+        }
+        Ok(Session {
+            link: Some(link),
+            pending: crate::Pending::new(peer),
         })
     }
 
@@ -435,6 +564,93 @@ impl Contact {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn profile(name: &str) -> Identity {
+        use aws_lc_rs::signature::{ML_DSA_65_SIGNING, PqdsaKeyPair};
+        let pair = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let data = pair.to_pkcs8v1().unwrap();
+        Identity::from_pkcs8(data.as_ref(), name).unwrap()
+    }
+
+    #[test]
+    fn named_profiles_require_mutual_approval_and_persistence() -> io::Result<()> {
+        let local = profile("North");
+        let remote = profile("South");
+        let expected = remote.public_key().to_vec();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut invite = Invitation::create(&local, &listener)?;
+        let text = invite.code()?;
+        assert_eq!(text.len(), 134);
+        assert!(text.starts_with("02"));
+        let code = Code::parse(&text)?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let join = std::thread::spawn(move || -> io::Result<_> {
+            let contact = code
+                .send_request(&remote, deadline)?
+                .decision(deadline)?
+                .ok_or_else(refused)?;
+            assert_eq!(contact.name(), "North");
+            let (own, other, route) = contact.contact_secrets();
+            let saved = (*own, *other, *route);
+            let session = contact.start_chat(PeerId(1), deadline)?;
+            assert_eq!(session.finish().count(), 0);
+            Ok(saved)
+        });
+        let id = invite.receive(listener.accept()?.0, deadline)?;
+        let (name, credential) = invite.requester(id).unwrap();
+        assert_eq!(name, "South");
+        assert!(expected == credential);
+        let contact = invite.approve(id, deadline)?;
+        assert!(!invite.is_active());
+        assert_eq!(contact.name(), "South");
+        let (own, other, route) = contact.contact_secrets();
+        let saved = (*other, *own, *route);
+        let session = contact.start_chat(PeerId(2), deadline)?;
+        assert!(saved == join.join().unwrap()?);
+        assert_eq!(session.finish().count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn approval_alone_cannot_start_a_chat() -> io::Result<()> {
+        for missing_client in [true, false] {
+            let local = profile("North");
+            let remote = profile("South");
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let mut invite = Invitation::create(&local, &listener)?;
+            let code = Code::parse(&invite.code()?)?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let join = std::thread::spawn(move || -> io::Result<()> {
+                let contact = code
+                    .send_request(&remote, deadline)?
+                    .decision(deadline)?
+                    .ok_or_else(refused)?;
+                if !missing_client {
+                    assert!(contact.start_chat(PeerId(1), deadline).is_err());
+                }
+                Ok(())
+            });
+            let id = invite.receive(listener.accept()?.0, deadline)?;
+            let contact = invite.approve(id, deadline)?;
+            assert!(!invite.is_active());
+            if missing_client {
+                assert!(contact.start_chat(PeerId(2), deadline).is_err());
+            } else {
+                drop(contact);
+            }
+            join.join().unwrap()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reject_ambiguous_names() {
+        for name in ["", "  ", " x", "x\n", "a\u{202e}b", "\u{200b}"] {
+            assert!(!valid_name(name))
+        }
+        assert!(!valid_name(&"a".repeat(33)));
+        assert!(valid_name("Player 1"));
+    }
 
     #[test]
     fn only_accept_complete_canonical_codes() {
@@ -519,7 +735,7 @@ mod tests {
         assert!(a.pin != b.pin);
         assert!(first.0[35..] != second.0[35..]);
         let mut wrong = first.0;
-        wrong[0] = 2;
+        wrong[0] = PROFILE_VERSION + 1;
         assert!(Code::parse(&hex(&wrong)).is_err());
         wrong[0] = 1;
         wrong[1..3].fill(0);
