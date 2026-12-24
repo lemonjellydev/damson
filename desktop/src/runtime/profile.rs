@@ -639,10 +639,7 @@ mod tests {
                 message,
             })
         };
-        worker.talks[0].failed_receive = Some(crate::runtime::ReceiveFailure {
-            check: Some(incoming(5)),
-            opened: false,
-        });
+        worker.talks[0].missed(incoming(5), true);
         assert!(!worker.talks[0].resolves_failure(incoming(6), true));
         assert!(worker.talks[0].resolves_failure(incoming(5), false));
         worker.command(Ask::Open(chat));
@@ -653,6 +650,11 @@ mod tests {
             !rx.try_iter()
                 .any(|e| matches!(e, Tell::NotReceived { why: None, .. }))
         );
+
+        worker.talks[0].missed(incoming(6), true);
+        assert!(!worker.talks[0].resolves_failure(incoming(6), false));
+        worker.command(Ask::Open(chat));
+        assert!(worker.talks[0].resolves_failure(incoming(7), true));
 
         // Block metadata writes without altering the previously committed file.
         worker.profile.dir = dir.join("absent");

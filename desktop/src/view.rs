@@ -235,15 +235,20 @@ pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) ->
         );
     }
     if talk.checking() {
-        return say(
-            "Checking",
-            "Damson is making sure that your message was saved. You can keep writing.",
-            "",
-        );
+        let detail = if talk.missed_message() {
+            "Incoming message unconfirmed. Checking your draft."
+        } else {
+            "Damson is making sure that your message was saved. You can keep writing."
+        };
+        return say("Checking", detail, "");
     }
     match talk.trouble() {
         Some(Trouble::Sending(problem)) => {
-            let detail = format!("{} Your text is still here.", why(problem));
+            let detail = if talk.missed_message() {
+                format!("Incoming message unconfirmed. {}", why(problem))
+            } else {
+                format!("{} Your text is still here.", why(problem))
+            };
             return say("Not sent", &detail, "");
         }
         Some(Trouble::Receiving(problem)) => {
@@ -596,9 +601,25 @@ mod tests {
         };
         talks.hear(Tell::Checking { chat, ticket });
         assert_eq!(headline(&mut talks, on, &there), "Checking");
+        assert!(
+            notice(false, on, &there, talks.talk(id))
+                .detail
+                .contains("Incoming message")
+        );
         let why = Problem::DiskFull;
         talks.hear(Tell::Refused { chat, ticket, why });
         assert_eq!(headline(&mut talks, on, &there), "Not sent");
+        assert!(
+            notice(false, on, &there, talks.talk(id))
+                .detail
+                .contains("Incoming message")
+        );
+        talks.hear(Tell::NotReceived { chat, why: None });
+        assert!(
+            !notice(false, on, &there, talks.talk(id))
+                .detail
+                .contains("Incoming message")
+        );
         let broken = notice(true, on, &there, talks.talk(id));
         assert_eq!(broken.headline, "Damson has to be restarted");
     }

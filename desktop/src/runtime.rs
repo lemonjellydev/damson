@@ -168,6 +168,7 @@ struct ReceiveFailure {
     // Only an uncertain write can be reconciled by looking up its key.
     // On a conflict, the stored row belongs to a different message.
     check: Option<Key>,
+    earlier: bool,
     opened: bool,
 }
 
@@ -192,10 +193,24 @@ impl Talk {
         }
     }
 
-    fn resolves_failure(&self, key: Key, is_new: bool) -> bool {
-        self.failed_receive
+    fn missed(&mut self, key: Key, uncertain: bool) {
+        // Keep one bounded warning even if several saves fail before the
+        // chat is opened. Recovering the latest row cannot explain the rest.
+        let earlier = self
+            .failed_receive
             .as_ref()
-            .is_some_and(|failure| failure.check == Some(key) || (failure.opened && is_new))
+            .is_some_and(|f| f.earlier || f.check != Some(key));
+        self.failed_receive = Some(ReceiveFailure {
+            check: uncertain.then_some(key),
+            earlier,
+            opened: false,
+        });
+    }
+
+    fn resolves_failure(&self, key: Key, is_new: bool) -> bool {
+        self.failed_receive.as_ref().is_some_and(|failure| {
+            (!failure.earlier && failure.check == Some(key)) || (failure.opened && is_new)
+        })
     }
 
     fn new() -> Self {

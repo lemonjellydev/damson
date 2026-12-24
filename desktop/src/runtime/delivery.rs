@@ -1,6 +1,6 @@
 //! Derive every displayed delivery status from the current attempt and
 //! authenticated storage. Reconciliation is a read, never another send.
-use super::{ReceiveFailure, Worker, deadline};
+use super::{Worker, deadline};
 use crate::link::*;
 use damson_core::{
     MessageError,
@@ -202,6 +202,19 @@ impl Worker<'_> {
             self.recheck(chat);
         }
     }
+    fn received_row(&mut self, chat: ChatId, key: Key, is_new: bool) {
+        let talk = &mut self.talks[chat.0 as usize];
+        if talk.resolves_failure(key, is_new) {
+            talk.failed_receive = None;
+            self.out.emit(Tell::NotReceived { chat, why: None });
+        } else if let Some(failure) = &mut talk.failed_receive
+            && failure.check == Some(key)
+        {
+            // The latest message is now visible. Do not count it as unread again.
+            failure.check = None;
+        }
+    }
+
     pub(super) fn recheck(&mut self, chat: ChatId) {
         let i = chat.0 as usize;
         if let Some(key) = self.talks[i].failed_receive.as_ref().and_then(|f| f.check) {
@@ -210,8 +223,7 @@ impl Worker<'_> {
                 Ok(None) => {}
                 Ok(Some((pos, entry))) => {
                     self.show(chat, pos, entry, true);
-                    self.talks[i].failed_receive = None;
-                    self.out.emit(Tell::NotReceived { chat, why: None });
+                    self.received_row(chat, key, false);
                 }
                 Err(e) => self.out.emit(Tell::NotReceived {
                     chat,
@@ -261,9 +273,8 @@ impl Worker<'_> {
         match session.next_event(deadline(), &mut self.profile.history) {
             Ok(Event::Received { key, is_new }) => {
                 let key = Key::Incoming(key);
-                if self.refresh(chat, key, is_new) && self.talks[i].resolves_failure(key, is_new) {
-                    self.talks[i].failed_receive = None;
-                    self.out.emit(Tell::NotReceived { chat, why: None });
+                if self.refresh(chat, key, is_new) {
+                    self.received_row(chat, key, is_new);
                 }
             }
             Ok(Event::Delivered(key)) => {
@@ -285,14 +296,10 @@ impl Worker<'_> {
                     chat,
                     why: Some(reason(error)),
                 });
-                self.talks[i].failed_receive = Some(ReceiveFailure {
-                    check: uncertain.then_some(key),
-                    opened: false,
-                });
+                self.talks[i].missed(key, uncertain);
                 if uncertain && let Ok(Some((pos, entry))) = self.profile.history.locate(key) {
                     self.show(chat, pos, entry, true);
-                    self.talks[i].failed_receive = None;
-                    self.out.emit(Tell::NotReceived { chat, why: None });
+                    self.received_row(chat, key, false);
                 }
                 self.disconnect(i);
             }

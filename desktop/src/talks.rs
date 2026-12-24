@@ -71,6 +71,10 @@ impl Talk {
         self.saving.is_some()
     }
 
+    pub fn missed_message(&self) -> bool {
+        self.not_received.is_some()
+    }
+
     /// A refused text comes first, because it needs an answer.
     pub fn trouble(&self) -> Option<Trouble> {
         let refused = self.refused.map(Trouble::Sending);
