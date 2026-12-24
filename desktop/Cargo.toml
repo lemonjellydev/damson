@@ -1,0 +1,32 @@
+[package]
+name = "damson-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+rust-version = "1.95"
+publish = false
+
+[[bin]]
+name = "damson"
+path = "src/main.rs"
+
+[dependencies]
+damson-core = { path = "..", default-features = false, features = ["encrypted-history"] }
+damson-transport = { path = "../transport" }
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys"] }
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+# `unstable-winit-030` gives access to the real window, for splitting, corners and stacking.
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "accessibility", "compat-1-2", "renderer-software", "unstable-winit-030"] }
+image = { version = "=0.25.10", default-features = false, features = ["ico"] }
+# The computer's time zone. Slint uses the same package.
+chrono = { version = "=0.4.46", default-features = false, features = ["clock"] }
+
+[build-dependencies]
+slint-build = "=1.19.1"
+
+[lints.rust]
+# Slint's generated code needs an exception for itself, so this can't be `forbid`.
+unsafe_code = "deny"
+
+# A package of its own, with its own lockfile.
+[workspace]

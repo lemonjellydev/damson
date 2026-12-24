@@ -1,0 +1,261 @@
+// What the window shows and the colors it uses.
+
+// A row of the list: a chat, or somebody who asks to be a friend.
+export struct ChatItem {
+    id: string,
+    name: string,
+    // Stands in for a picture.
+    initial: string,
+    // "play", "online", "offline", or "asks" for a request
+    state: string,
+    doing: string,
+    // One or two words for the shelf.
+    brief: string,
+    unread: int,
+}
+
+export struct Line {
+    // "text", "day", or "lost" for a damaged one
+    kind: string,
+    text: styled-text,
+    label: string,
+    mine: bool,
+    space: length,
+    // "sending", "delivered" or nothing
+    mark: string,
+    // Why it may not have arrived.
+    note: string,
+    // The first of a run says who wrote it and when.
+    first: bool,
+    name: string,
+    clock: string,
+}
+
+// A profile on this computer.
+export struct ProfileItem {
+    id: string,
+    name: string,
+    initial: string,
+}
+
+export global Art {
+    in property <float> scale: 1;
+    pure callback logo(size: length, scale: float) -> image;
+    pure callback person(size: length, scale: float) -> image;
+}
+
+// Surfaces are flat and neutral. Plum marks the title bar, own messages, what is unread or chosen,
+// and the main button.
+export global Skin {
+    in property <bool> dark;
+    out property <color> edge: #2a1c2c;
+    out property <color> band: #4e3450;
+    out property <color> band-text: #f3ecf3;
+    out property <color> accent: #875089;
+    out property <color> accent-text: dark ? #dcb2dd : #6b3a6e;
+    out property <color> side: dark ? #2a272b : #e4e2de;
+    out property <color> page: dark ? #353236 : #f6f5f2;
+    out property <color> line: dark ? #4c484e : #c9c6c1;
+    out property <color> text: dark ? #eeebef : #1d1a1e;
+    out property <color> dim: dark ? #b0aab2 : #5f5a62;
+    // What somebody is playing. Everything else they do is written in the color for details.
+    out property <color> play: dark ? #83cf7b : #26692b;
+    public pure function tone(state: string) -> color {
+        return state == "play" ? play : state == "asks" ? accent-text : dim;
+    }
+    // Around pictures and on status dots: there and not there.
+    public pure function sign(state: string) -> color {
+        return state == "online" || state == "play" ? (dark ? #5fb957 : #45a045)
+            : (dark ? #746f78 : #a19c97);
+    }
+    // Under the mouse, and while pressed or switched on.
+    out property <color> touch: dark ? #ffffff12 : #0000000d;
+    out property <color> press: dark ? #ffffff24 : #0000001c;
+    out property <color> pick: accent;
+    out property <color> pick-hover: #965b98;
+    out property <color> pick-pressed: #6f4071;
+    out property <color> pick-edge: #55305a;
+    out property <color> button: dark ? #47434a : #ffffff;
+    out property <color> button-hover: dark ? #535056 : #edebe7;
+    out property <color> field: dark ? #242126 : #ffffff;
+    out property <color> problem: dark ? #ff9d66 : #a33a00;
+}
+
+// What the chat shows. Both windows carry a copy, so the chat can move between them.
+export global Talk {
+    // "talk", "add", "request" or "settings"
+    in property <string> page: "add";
+    in property <string> id;
+    in property <string> name;
+    in property <string> initial;
+    in property <string> state;
+    in property <string> doing;
+    in property <bool> verified;
+    in property <bool> joined;
+    in property <[Line]> lines;
+    // Messages as short lines, with the names beside them and without pictures.
+    in property <bool> compact;
+    in property <bool> typing;
+    // The end of the conversation is on the screen.
+    in-out property <bool> at-end: true;
+    callback looked();
+    // Counts up with every press of the right button in this window.
+    in property <int> right-clicks;
+    in-out property <string> draft;
+    // The draft was edited: the selection before that, and where the cursor is now.
+    callback typed(string, int, int, int);
+    // A text can go out right now.
+    in property <bool> ready;
+    // Stands in the empty text field.
+    in property <string> hint;
+    // What is wrong: a headline, an explanation, and a button that helps.
+    in property <string> problem;
+    in property <string> problem-note;
+    in property <string> problem-action;
+    callback help(string);
+    // There are older messages, and whether they are on their way.
+    in property <bool> more;
+    in property <bool> loading;
+    // How many lines were added above, and a count of how often that happened.
+    in property <int> above;
+    in property <int> grown;
+    // Counts up when the list should go to the newest message.
+    in property <int> newest;
+    callback older();
+    callback submit();
+    // There is a chat to go back to.
+    in property <bool> can-go-back;
+    callback back();
+    callback split-or-join();
+    callback grab();
+    // An entry of the friend's menu.
+    callback do(string);
+    out property <string> title: page == "add" ? "Add Friend" : page == "settings" ? "Settings" : name;
+}
+
+// Adding friends.
+export global Invite {
+    // My code in groups, and as it is copied.
+    in property <string> shown;
+    in property <string> code;
+    in property <string> expires;
+    // Why there is no code, or who used my last one.
+    in property <string> news;
+    in property <bool> alarming;
+    // My request is on its way, or why it failed.
+    in property <bool> waiting;
+    in property <string> problem;
+    // When the person who asks used my code, and whether my answer is on its way.
+    in property <string> asked;
+    in property <bool> answering;
+    callback create();
+    callback revoke();
+    callback join(string);
+    callback answer(bool);
+}
+
+// The version and the terms of use.
+export global About {
+    in property <string> version;
+    // Paragraphs of the license, and of the notes on software and fonts by others.
+    in property <[string]> license;
+    in property <[string]> others;
+}
+
+// The settings and what they are now.
+export global Options {
+    // 1 for the side list, 2 for the shelf on top
+    in property <int> layout: 1;
+    in property <int> zoom: 100;
+    // The part that is open, a place in `names`.
+    in property <int> part;
+    callback choose(string, int);
+    out property <[string]> names: ["Appearance", "About"];
+}
+
+// The profile that is open.
+export global Mine {
+    in property <string> name;
+    in property <string> initial;
+    // "Online" or "Offline"
+    in property <string> standing: "Offline";
+    // An entry of my menu.
+    callback do(string);
+}
+
+// The menu that is open. "-" is a line. A picked entry goes to whoever opened it.
+export global Menu {
+    in-out property <bool> open;
+    in-out property <length> x;
+    in-out property <length> y;
+    in-out property <string> from;
+    in-out property <[string]> entries;
+    // The entry that is marked.
+    in-out property <string> on;
+    // What the menu is about, for whoever opened it.
+    in-out property <string> about;
+    in-out property <string> picked;
+    in-out property <int> times;
+    // What one can do with a friend, the same wherever the menu opens.
+    public pure function friend(state: string) -> [string] {
+        return state == "offline" && Mine.standing == "Online" ? ["Profile", "Connect Again"] : ["Profile"];
+    }
+    public function show(from: string, x: length, y: length, entries: [string], on: string) {
+        self.from = from; self.x = x; self.y = y; self.entries = entries; self.on = on; self.open = true;
+    }
+}
+
+// Choosing a profile after the start.
+export global Start {
+    in property <bool> open: true;
+    // The profiles are known.
+    in property <bool> known;
+    in property <[ProfileItem]> profiles;
+    // One of them is being opened.
+    in property <bool> busy;
+    in property <string> problem;
+    callback pick(string);
+    callback create(string);
+}
+
+// The friend on the card, which opens where I clicked.
+export global Person {
+    in-out property <bool> open;
+    in-out property <length> x;
+    in-out property <length> y;
+    in property <string> name;
+    in property <string> initial;
+    in property <string> state;
+    in property <string> standing;
+    in property <string> message;
+    in property <string> doing;
+    in property <bool> verified;
+    // Comparing values: mine in groups, and what came of it.
+    in-out property <bool> comparing;
+    in property <string> shown;
+    in property <string> outcome;
+    in property <bool> waiting;
+    callback look(string);
+    callback compare();
+    callback verify(string);
+    // "Write" or "Connect Again"
+    callback do(string);
+    public function show(who: string, x: length, y: length) { self.x = x; self.y = y; self.look(who); }
+}
+
+// The name of the button under the mouse.
+export global Tip {
+    in-out property <string> text;
+    in-out property <length> x;
+    in-out property <length> y;
+    public function show(text: string, x: length, y: length) { self.text = text; self.x = x; self.y = y; }
+}
+
+// Asks before something that can't be undone.
+export global Question {
+    in-out property <bool> open;
+    in property <string> headline;
+    in property <string> text;
+    in property <string> action;
+    callback yes();
+}

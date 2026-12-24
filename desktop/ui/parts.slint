@@ -1,0 +1,421 @@
+// Small parts used everywhere: text, buttons, fields and the title bar.
+import { Art, Menu, Question, Skin, Tip } from "shared.slint";
+
+export component Label inherits Text {
+    // Bold text of 12 px loses the dots on its i.
+    font-size: root.font-weight > 500 ? 13px : 12px;
+    color: Skin.text;
+    vertical-alignment: center;
+}
+
+// Stands for a person. The frame shows whether they are there.
+export component Portrait inherits Rectangle {
+    in property <string> initial;
+    in property <string> state;
+    in property <length> rim: root.plain ? 0px : 2px;
+    // Without the frame.
+    in property <bool> plain;
+    in property <int> unread;
+    border-radius: 4px;
+    background: root.plain ? transparent : Skin.sign(root.state);
+    Rectangle {
+        x: root.rim; y: root.rim;
+        width: root.width - 2 * root.rim; height: root.height - 2 * root.rim;
+        border-radius: root.plain ? 4px : 2px;
+        background: Skin.dark ? #454148 : #d3d0cc;
+        Label {
+            width: parent.width; height: parent.height;
+            horizontal-alignment: center;
+            text: root.initial;
+            font-size: round(root.height * 0.45 / 1px) * 1px;
+            color: root.state == "offline" ? Skin.dim.transparentize(0.4) : Skin.dim;
+        }
+    }
+    if root.unread > 0: Rectangle {
+        x: parent.width - self.width + 5px; y: -5px;
+        width: max(16px, count.preferred-width + 8px); height: 16px;
+        border-radius: 3px;
+        border-width: 1px;
+        border-color: white;
+        background: Skin.accent;
+        count := Label { width: parent.width; y: 1px; height: 14px; horizontal-alignment: center; text: root.unread > 99 ? "99+" : root.unread; color: white; font-weight: 700; }
+    }
+}
+
+export component FrameButton inherits Rectangle {
+    in property <string> kind;
+    in property <string> label;
+    callback clicked();
+    width: 24px;
+    height: 20px;
+    border-radius: 2px;
+    background: area.pressed && area.has-hover ? #ffffff40 : area.has-hover ? #ffffff24 : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    area := TouchArea { clicked => { root.clicked(); } }
+    if root.kind == "minimize": Rectangle { x: 8px; y: 12px; width: 8px; height: 2px; background: Skin.band-text; }
+    if root.kind == "maximize": Rectangle {
+        x: 8px; y: 5px; width: 9px; height: 9px;
+        border-width: 1px;
+        border-color: Skin.band-text;
+        Rectangle { y: 1px; height: 1px; background: Skin.band-text; }
+    }
+    if root.kind == "close": Path {
+        x: 8px; y: 5px; width: 9px; height: 9px;
+        viewbox-width: 9; viewbox-height: 9;
+        commands: "M0.8 0.8L8.2 8.2M8.2 0.8L0.8 8.2";
+        stroke: Skin.band-text;
+        stroke-width: 1.6px;
+    }
+}
+
+export component Band inherits Rectangle {
+    in property <string> title;
+    in property <bool> logo;
+    in property <bool> can-maximize: true;
+    callback grab();
+    callback minimize();
+    callback maximize();
+    callback shut();
+    height: 28px;
+    background: Skin.band;
+    accessible-role: groupbox;
+    accessible-label: root.title;
+    TouchArea {
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down { root.grab(); }
+        }
+        double-clicked => { if root.can-maximize { root.maximize(); } }
+    }
+    if root.logo: Image {
+        x: 12px; y: 7px;
+        width: 16px;
+        height: 16px;
+        source: Art.logo(self.width, Art.scale);
+        image-fit: fill;
+        image-rendering: pixelated;
+    }
+    Label {
+        x: root.logo ? 34px : 12px; y: 2px;
+        width: root.width - self.x - 80px;
+        height: 24px;
+        text: root.title;
+        color: Skin.band-text;
+        font-size: 13px;
+        font-weight: 700;
+        overflow: elide;
+    }
+    HorizontalLayout {
+        x: root.width - self.width - 6px;
+        y: 5px;
+        width: self.preferred-width;
+        height: 20px;
+        FrameButton { kind: "minimize"; label: "Minimize"; clicked => { root.minimize(); } }
+        if root.can-maximize: FrameButton { kind: "maximize"; label: "Maximize"; clicked => { root.maximize(); } }
+        FrameButton { kind: "close"; label: "Close"; clicked => { root.shut(); } }
+    }
+}
+
+export component ThinBar inherits Rectangle {
+    in property <length> content;
+    in property <length> view;
+    in property <length> offset;
+    // Only shows while it is used.
+    in property <bool> quiet;
+    callback scroll-to(length);
+    private property <length> track: max(1px, root.height - thumb.height);
+    private property <length> hidden: max(1px, root.content - root.view);
+    width: 8px;
+    visible: root.content > root.view + 1px;
+    thumb := Rectangle {
+        x: root.width - self.width - 1px;
+        width: 4px;
+        height: max(24px, root.height * min(1, root.view / max(1px, root.content)));
+        y: min(1, max(0, root.offset / root.hidden)) * root.track;
+        border-radius: 2px;
+        background: area.pressed || area.has-hover ? Skin.dim : root.quiet ? transparent : Skin.line.mix(Skin.dim, 0.7);
+    }
+    area := TouchArea {
+        property <length> start;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down { self.start = root.offset; }
+        }
+        moved => {
+            if self.pressed {
+                root.scroll-to(min(root.hidden, max(0px, self.start + (self.mouse-y - self.pressed-y) / root.track * root.hidden)));
+            }
+        }
+    }
+}
+
+export component TextButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    // The chosen one of several, or the main button of a page.
+    in property <bool> on;
+    callback clicked();
+    width: text.preferred-width + 22px;
+    height: 26px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: root.on ? Skin.pick-edge : Skin.dim.mix(Skin.line, 0.25);
+    background: root.on ? (area.pressed ? Skin.pick-pressed : area.has-hover ? Skin.pick-hover : Skin.pick)
+        : area.pressed ? Skin.line : area.has-hover ? Skin.button-hover : Skin.button;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    area := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    scope := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.clicked(); return accept; }
+            reject
+        }
+    }
+    if scope.has-focus: Rectangle { x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px; border-width: 1px; border-color: root.on ? white : Skin.accent; border-radius: 2px; }
+    text := Label {
+        width: parent.width; height: parent.height - 1px;
+        text: root.label;
+        horizontal-alignment: center;
+        color: root.on ? white : root.enabled ? Skin.text : Skin.dim;
+    }
+}
+
+export component Glyph inherits Rectangle {
+    in property <string> kind;
+    in property <color> ink;
+    width: 16px;
+    height: 16px;
+    if root.kind != "more": Path {
+        width: root.width; height: root.height;
+        viewbox-width: 16; viewbox-height: 16;
+        fill-rule: evenodd;
+        fill: root.ink;
+        commands: root.kind == "gear" ? "M6.67 3.18L6.80 1.00L9.20 1.00L9.33 3.18L10.46 3.65L12.10 2.20L13.80 3.90L12.35 5.54L12.82 6.67L15.00 6.80L15.00 9.20L12.82 9.33L12.35 10.46L13.80 12.10L12.10 13.80L10.46 12.35L9.33 12.82L9.20 15.00L6.80 15.00L6.67 12.82L5.54 12.35L3.90 13.80L2.20 12.10L3.65 10.46L3.18 9.33L1.00 9.20L1.00 6.80L3.18 6.67L3.65 5.54L2.20 3.90L3.90 2.20L5.54 3.65ZM10.3 8A2.3 2.3 0 1 0 5.7 8A2.3 2.3 0 1 0 10.3 8Z"
+        : root.kind == "warn" ? "M8 1.6L15 14H1ZM7.2 6V10.2H8.8V6ZM7.2 11.4V12.9H8.8V11.4Z"
+        : root.kind == "send" ? "M1.5 2L15 8L1.5 14L4 8.7L10 8L4 7.3Z"
+        : "";
+    }
+    if root.kind != "more": Path {
+        width: root.width; height: root.height;
+        viewbox-width: 16; viewbox-height: 16;
+        stroke: root.ink;
+        stroke-width: 1.5px;
+        stroke-line-cap: round;
+        commands: root.kind == "search" ? "M11 7A4.3 4.3 0 1 1 2.4 7A4.3 4.3 0 1 1 11 7M9.8 10.2L13.8 14.2"
+        : root.kind == "sort" ? "M2 4H14M2 8H10.5M2 12H7"
+        : root.kind == "close" ? "M3.5 3.5L12.5 12.5M12.5 3.5L3.5 12.5"
+        : root.kind == "back" ? "M10 2.8L4.8 8L10 13.2"
+        : root.kind == "check" ? "M2.5 8.5L6.3 12.2L13.5 3.8"
+        : root.kind == "brush" ? "M14 2L7.9 8.3M6.2 8.4C4.4 8.4 3.6 9.6 3.5 11C3.4 12.2 2.8 13 1.8 13.5C4.4 14.4 8.4 13.8 8.4 10.6C8.4 9.3 7.4 8.4 6.2 8.4Z"
+        : root.kind == "about" ? "M14.5 8A6.5 6.5 0 1 1 1.5 8A6.5 6.5 0 1 1 14.5 8M8 7.4V11.4M8 4.7V5"
+        : "";
+    }
+    if root.kind == "more": Rectangle {
+        for i in 3: Rectangle { x: 2px + i * 5px; y: 7px; width: 2px; height: 2px; background: root.ink; }
+    }
+}
+
+// The search field above the list.
+export component Field inherits Rectangle {
+    in property <string> hint: "Find a chat";
+    callback search(string);
+    height: 28px;
+    border-radius: 4px;
+    background: Skin.field;
+    border-width: 1px;
+    border-color: find.has-focus ? Skin.accent : Skin.dim.mix(Skin.line, 0.35);
+    clip: true;
+    Glyph { x: 7px; y: 6px; kind: "search"; ink: Skin.dim; }
+    if find.text == "": Label { x: 30px; y: 0px; height: 27px; text: root.hint; color: Skin.dim; }
+    find := TextInput {
+        x: 30px; y: 6px; height: 16px; width: parent.width - 38px;
+        font-size: 12px;
+        color: Skin.text;
+        text-cursor-width: 1px;
+        selection-background-color: Skin.accent;
+        selection-foreground-color: white;
+        single-line: true;
+        accessible-role: text-input;
+        accessible-label: root.hint;
+        edited => { root.search(self.text); }
+    }
+}
+
+// Takes the chat out of the window, or puts it back.
+export component SplitButton inherits Rectangle {
+    in property <bool> joined;
+    callback clicked();
+    private property <color> ink: area.has-hover ? Skin.text : Skin.dim;
+    width: 26px;
+    height: 24px;
+    border-radius: 3px;
+    background: area.pressed ? Skin.press : area.has-hover ? Skin.touch : transparent;
+    accessible-role: button;
+    accessible-label: root.joined ? "Pop out" : "Join";
+    accessible-action-default => { root.clicked(); }
+    area := TouchArea {
+        clicked => { Tip.text = ""; root.clicked(); }
+        changed has-hover => {
+            if self.has-hover { Tip.show(root.accessible-label, root.absolute-position.x + root.width / 2, root.absolute-position.y + root.height + 7px); }
+            else { Tip.text = ""; }
+        }
+    }
+    if root.joined: Rectangle { x: 5px; y: 8px; width: 11px; height: 10px; border-width: 1px; border-color: root.ink; }
+    if root.joined: Rectangle {
+        x: 10px; y: 5px; width: 11px; height: 9px; border-width: 1px; border-color: root.ink; background: Skin.page;
+        Rectangle { y: 1px; height: 2px; background: root.ink; }
+    }
+    if !root.joined: Rectangle {
+        x: 5px; y: 6px; width: 16px; height: 12px; border-width: 1px; border-color: root.ink;
+        Rectangle { y: 1px; height: 2px; background: root.ink; }
+        Rectangle { x: 5px; width: 1px; background: root.ink; }
+    }
+}
+
+// A drawn symbol to press. Its name shows while the mouse is on it.
+export component GlyphButton inherits Rectangle {
+    in property <string> glyph;
+    in property <string> label;
+    in property <bool> on;
+    in property <bool> faded;
+    in property <bool> above;
+    in property <color> ink: Skin.dim;
+    callback clicked();
+    out property <bool> hover: area.has-hover;
+    width: 28px;
+    height: 28px;
+    border-radius: 4px;
+    background: area.pressed || root.on ? Skin.press : area.has-hover ? Skin.touch : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: !root.faded;
+    accessible-action-default => { if !root.faded { root.clicked(); } }
+    area := TouchArea {
+        enabled: !root.faded;
+        clicked => { Tip.text = ""; root.clicked(); }
+        changed has-hover => {
+            if self.has-hover { Tip.show(root.label, root.absolute-position.x + root.width / 2, root.absolute-position.y + (root.above ? -28px : root.height + 5px)); }
+            else if Tip.text == root.label { Tip.text = ""; }
+        }
+    }
+    scope := FocusScope {
+        enabled: !root.faded;
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.clicked(); return accept; }
+            reject
+        }
+    }
+    if scope.has-focus: Rectangle { border-width: 1px; border-color: Skin.accent; border-radius: 4px; }
+    if root.glyph != "add": Glyph { x: round((parent.width - 16px) / 2px) * 1px; y: round((parent.height - 16px) / 2px) * 1px; kind: root.glyph; ink: root.faded ? root.ink.transparentize(0.55) : area.has-hover || root.on ? Skin.text : root.ink; }
+    // This one is painted.
+    if root.glyph == "add": Image { x: 3px; y: 3px; width: 22px; height: 22px; source: Art.person(self.width, Art.scale); image-fit: fill; image-rendering: pixelated; }
+}
+
+// The mark for a status.
+export component Dot inherits Rectangle {
+    in property <bool> on;
+    width: 9px;
+    height: 9px;
+    border-radius: 4.5px;
+    // Not there is a ring, so it differs in more than its color.
+    border-width: root.on ? 0px : 2px;
+    border-color: Skin.sign(root.on ? "online" : "offline");
+    background: root.on ? Skin.sign("online") : transparent;
+}
+
+// A line of text to fill in.
+export component Line1 inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> hint;
+    in property <string> label;
+    in property <bool> tall;
+    callback accepted();
+    height: root.tall ? 58px : 28px;
+    border-radius: 4px;
+    background: Skin.field;
+    border-width: 1px;
+    border-color: input.has-focus ? Skin.accent : Skin.dim.mix(Skin.line, 0.35);
+    clip: true;
+    if input.text == "": Label { x: input.x; y: 6px; height: 15px; text: root.hint; color: Skin.dim; }
+    input := TextInput {
+        x: 9px; y: 6px; height: parent.height - 10px; width: parent.width - self.x - 8px;
+        font-size: 12px;
+        color: Skin.text;
+        selection-background-color: Skin.accent;
+        selection-foreground-color: white;
+        single-line: !root.tall;
+        wrap: root.tall ? word-wrap : no-wrap;
+        accessible-role: text-input;
+        accessible-label: root.label;
+        accepted => { root.accepted(); }
+    }
+}
+
+export component MenuLayer inherits Rectangle {
+    if Tip.text != "" && !Menu.open: Rectangle {
+        x: max(3px, min(Tip.x - self.width / 2, root.width - self.width - 3px)); y: Tip.y;
+        width: tip.preferred-width + 16px; height: 23px;
+        border-radius: 4px;
+        background: #150d17;
+        tip := Label { width: parent.width; height: 22px; horizontal-alignment: center; text: Tip.text; color: #f4eef5; }
+    }
+    private property <length> each: 24px;
+    if Menu.open: TouchArea {
+        clicked => { Menu.open = false; }
+        pointer-event(event) => { if event.button == PointerEventButton.right && event.kind == PointerEventKind.down { Menu.open = false; } }
+    }
+    if Menu.open: Rectangle {
+        x: max(4px, min(Menu.x, root.width - self.width - 4px));
+        y: max(4px, min(Menu.y, root.height - self.height - 4px));
+        width: max(130px, list.preferred-width + 2px); height: min(list.preferred-height, min(360px, root.height - 8px));
+        background: Skin.field;
+        border-width: 1px;
+        border-color: Skin.dim;
+        border-radius: 5px;
+        flick := Flickable {
+        interactive: false;
+        content-height: list.preferred-height;
+        list := VerticalLayout {
+            padding: 4px;
+            for entry in Menu.entries: Rectangle {
+                height: entry == "-" ? 9px : root.each;
+                min-width: name.preferred-width + 48px;
+                private property <bool> state: entry == "Online" || entry == "Offline";
+                border-radius: 3px;
+                background: entry != "-" && over.has-hover ? Skin.accent : transparent;
+                accessible-role: button;
+                accessible-label: entry;
+                over := TouchArea {
+                    enabled: entry != "-";
+                    clicked => { Menu.picked = entry; Menu.open = false; Menu.times += 1; }
+                }
+                if entry == "-": Rectangle { x: 6px; y: 4px; width: parent.width - 12px; height: 1px; background: Skin.line; }
+                if state: Dot { x: 9px; y: 7px; on: entry == "Online"; }
+                if !state && Menu.on == entry: Path { x: 8px; y: 7px; width: 10px; height: 10px; viewbox-width: 10; viewbox-height: 10; commands: "M1 5.5L4 8.5L9 2"; stroke: over.has-hover ? white : Skin.accent-text; stroke-width: 1.8px; }
+                name := Label { x: 26px; y: 0px; height: parent.height - 1px; text: entry == "-" ? "" : entry; color: over.has-hover ? white : Skin.text; font-weight: Menu.on == entry ? 700 : 400; }
+            }
+        }
+        }
+        ThinBar { x: parent.width - 9px; y: 3px; height: parent.height - 6px; content: list.preferred-height; view: parent.height; offset: -flick.content-y; scroll-to(to) => { flick.content-y = -to; } }
+    }
+    if Question.open: TouchArea {
+        Rectangle { background: #0a050c80; }
+        box := Rectangle {
+            width: min(340px, root.width - 24px); height: asks.preferred-height + 100px;
+            border-radius: 6px; border-width: 1px; border-color: #180f1a;
+            background: Skin.page;
+            Label { x: 18px; y: 16px; width: parent.width - 36px; height: 20px; text: Question.headline; font-size: 15px; font-weight: 700; overflow: elide; }
+            asks := Text { x: 18px; y: 42px; width: parent.width - 36px; text: Question.text; font-size: 12px; color: Skin.text; wrap: word-wrap; }
+            HorizontalLayout {
+                x: parent.width - self.width - 18px; y: parent.height - 42px; width: self.preferred-width; height: 26px; spacing: 6px;
+                TextButton { label: Question.action == "" ? "OK" : "Cancel"; clicked => { Question.open = false; } }
+                if Question.action != "": TextButton { label: Question.action; on: true; clicked => { Question.open = false; Question.yes(); } }
+            }
+        }
+    }
+}

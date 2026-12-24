@@ -1,0 +1,343 @@
+// The pages that open in place of the conversation, and the start page.
+import { About, Art, Invite, Options, Skin, Start, Talk } from "shared.slint";
+import { Glyph, Label, Line1, Portrait, TextButton, ThinBar } from "parts.slint";
+import { Head, Paragraph, Well } from "head.slint";
+
+component Title inherits Label {
+    height: 18px;
+    font-size: 13px;
+    font-weight: 700;
+}
+
+// A page that scrolls when it doesn't fit.
+component Sheet inherits Rectangle {
+    in property <length> tall;
+    in property <length> most: 440px;
+    clip: true;
+    flick := Flickable {
+        content-width: self.width;
+        content-height: root.tall;
+        interactive: false;
+        Rectangle {
+            x: 20px; y: 0px;
+            width: min(root.most, root.width - 40px); height: root.tall;
+            @children
+        }
+    }
+    ThinBar {
+        x: parent.width - self.width - 1px; y: 2px; height: parent.height - 4px;
+        content: flick.content-height; view: flick.height; offset: -flick.content-y;
+        scroll-to(to) => { flick.content-y = -to; }
+    }
+}
+
+export component AddPage inherits Rectangle {
+    Head { title: "Add Friend"; can-go-back: Talk.can-go-back; }
+    Well { y: 48px; height: parent.height - 48px;
+    Sheet {
+        x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px;
+        most: 400px;
+        tall: all.preferred-height + 32px;
+        all := VerticalLayout {
+            y: 16px; height: self.preferred-height;
+            spacing: 8px;
+            Title { text: "Invite a friend"; }
+            Paragraph { text: "Send a code any way you like. It works once."; }
+            if Invite.code == "": HorizontalLayout { alignment: start; TextButton { height: 28px; label: "Create Code"; clicked => { Invite.create(); } } }
+            if Invite.code != "": Rectangle {
+                height: code.preferred-height + 16px;
+                border-radius: 4px;
+                background: Skin.field;
+                border-width: 1px;
+                border-color: Skin.line;
+                code := TextInput {
+                    x: 9px; y: 8px; width: parent.width - 18px; height: self.preferred-height;
+                    text: Invite.shown;
+                    read-only: true;
+                    single-line: false;
+                    wrap: word-wrap;
+                    font-size: 13px;
+                    color: Skin.text;
+                    selection-background-color: Skin.accent;
+                    selection-foreground-color: white;
+                    accessible-role: text-input;
+                    accessible-label: "Your code";
+                }
+            }
+            if Invite.code != "": HorizontalLayout {
+                spacing: 6px; alignment: start;
+                TextButton { label: "Copy Code"; on: true; clicked => { copied.text = Invite.code; copied.select-all(); copied.copy(); copied.text = ""; } }
+                TextButton { label: "Revoke"; clicked => { Invite.revoke(); } }
+                Rectangle { width: 6px; }
+                Label { text: Invite.expires; color: Skin.dim; }
+            }
+            if Invite.news != "": Paragraph { text: Invite.news; color: Invite.alarming ? Skin.problem : Skin.text; }
+            Rectangle { height: 13px; Rectangle { y: 6px; height: 1px; background: Skin.line; } }
+            Title { text: "Got a code?"; }
+            entry := Line1 { hint: "Paste it here"; label: "Your friend's code"; }
+            HorizontalLayout {
+                alignment: start;
+                TextButton { height: 28px; label: "Send Request"; enabled: entry.text != "" && !Invite.waiting; clicked => { Invite.join(entry.text); } }
+            }
+            Paragraph {
+                text: Invite.waiting ? "Request sent. Waiting for your friend to accept it."
+                    : Invite.problem != "" ? Invite.problem
+                    : "Your friend has to accept the request before you can chat.";
+                color: !Invite.waiting && Invite.problem != "" ? Skin.problem : Skin.dim;
+            }
+        }
+    }
+    // Text goes to the clipboard through a field that nobody sees.
+    copied := TextInput { visible: false; width: 1px; height: 1px; }
+    }
+}
+
+export component RequestPage inherits Rectangle {
+    Head { portrait: true; title: Talk.name; under: "Wants to be friends"; can-go-back: Talk.can-go-back; }
+    Well { y: 48px; height: parent.height - 48px;
+    VerticalLayout {
+        x: 21px; y: 17px;
+        width: min(400px, parent.width - 42px); height: self.preferred-height;
+        spacing: 12px;
+        Label { height: 16px; text: Invite.asked; }
+        Paragraph { text: Invite.answering ? "Sending your answer. This can take a moment." : "Accept only if you know who this is. You can chat as soon as both sides have saved the friendship."; }
+        HorizontalLayout {
+            spacing: 8px; alignment: start;
+            TextButton { height: 28px; label: "Accept"; on: !Invite.answering; enabled: !Invite.answering; clicked => { Invite.answer(true); } }
+            TextButton { height: 28px; label: "Decline"; enabled: !Invite.answering; clicked => { Invite.answer(false); } }
+        }
+    } }
+}
+
+// ---- settings
+
+component Thumb inherits Rectangle {
+    in property <string> label;
+    in property <bool> on;
+    in property <color> paper: Skin.page;
+    callback clicked();
+    width: 112px;
+    height: 88px;
+    accessible-role: radio-button;
+    accessible-label: root.label;
+    accessible-checked: root.on;
+    accessible-action-default => { root.clicked(); }
+    area := TouchArea { clicked => { root.clicked(); } }
+    Rectangle {
+        x: 0px; y: 0px; width: 112px; height: 70px;
+        border-width: 2px;
+        border-color: root.on ? Skin.accent : area.has-hover ? Skin.line : transparent;
+        border-radius: 5px;
+    }
+    Rectangle {
+        x: 4px; y: 4px; width: 104px; height: 62px;
+        border-radius: 3px;
+        background: root.paper;
+        border-width: 1px;
+        border-color: Skin.dim.mix(Skin.line, 0.5);
+        clip: true;
+        @children
+    }
+    Label { y: 72px; height: 15px; horizontal-alignment: center; text: root.label; font-weight: root.on ? 700 : 400; }
+}
+
+component Bar inherits Rectangle { height: 5px; border-radius: 2.5px; background: Skin.line; }
+
+// Stands for a picture of a person.
+component Face inherits Rectangle { height: self.width; border-radius: 2px; background: Skin.dim.mix(Skin.line, 0.45); }
+
+// A window in small: the chats and the page beside or below them.
+component Mini inherits Rectangle {
+    in property <bool> top;
+    background: Skin.side;
+    Rectangle {
+        x: root.top ? 0px : 30px; y: root.top ? 26px : 0px; width: parent.width - self.x; height: parent.height - self.y; background: Skin.page;
+        Rectangle { x: 0px; y: 0px; width: root.top ? parent.width : 1px; height: root.top ? 1px : parent.height; background: Skin.line; }
+        Bar { x: 9px; y: 10px; width: 40px; }
+        Bar { x: 9px; y: 20px; width: 28px; }
+    }
+    for i in 4: Face {
+        x: root.top ? 6px + i * 19px : 9px; y: root.top ? 6px : 6px + i * 14px;
+        width: root.top ? 14px : 11px;
+    }
+}
+
+component Choice inherits VerticalLayout {
+    in property <string> title;
+    spacing: 7px;
+    Title { text: root.title; }
+    HorizontalLayout { spacing: 8px; alignment: start; @children }
+}
+
+component Appearance inherits VerticalLayout {
+    spacing: 14px;
+    Choice {
+        title: "Where your chats are";
+        Thumb { label: "Side list"; on: Options.layout == 1; clicked => { Options.choose("layout", 1); } Mini { } }
+        Thumb { label: "On top"; on: Options.layout == 2; clicked => { Options.choose("layout", 2); } Mini { top: true; } }
+    }
+    Choice {
+        title: "How messages look";
+        Thumb {
+            label: "List"; on: !Talk.compact; clicked => { Options.choose("compact", 0); }
+            for i in 2: Rectangle {
+                y: 7px + i * 26px; height: 24px;
+                Face { x: 7px; y: 0px; width: 16px; }
+                Bar { x: 29px; y: 1px; width: 22px; background: Skin.dim; }
+                Bar { x: 29px; y: 10px; width: i == 0 ? 62px : 48px; }
+            }
+        }
+        Thumb {
+            label: "Compact"; on: Talk.compact; clicked => { Options.choose("compact", 1); }
+            for wide[i] in [58px, 42px, 50px, 30px]: Rectangle {
+                y: 10px + i * 11px; height: 5px;
+                if i == 0 || i == 2: Bar { x: 29px - self.width; y: 0px; width: i == 0 ? 20px : 16px; background: Skin.dim; }
+                Bar { x: 35px; y: 0px; width: wide; }
+            }
+        }
+    }
+    Choice {
+        title: "Light or dark";
+        for dark in [false, true]: Thumb {
+            label: dark ? "Dark" : "Light"; on: Skin.dark == dark; paper: dark ? #353236 : #f6f5f2;
+            clicked => { Options.choose("dark", dark ? 1 : 0); }
+            Rectangle { x: 0px; width: 30px; background: dark ? #2a272b : #e4e2de; Rectangle { x: 29px; width: 1px; background: dark ? #4c484e : #c9c6c1; } }
+            Label { x: 30px; width: parent.width - 30px; height: parent.height; horizontal-alignment: center; text: "Abc"; font-size: 16px; color: dark ? #eeebef : #1d1a1e; }
+        }
+    }
+    Choice {
+        title: "Size of everything";
+        for size in [100, 125, 150]: Thumb {
+            label: size + "%"; on: Options.zoom == size; clicked => { Options.choose("zoom", size); }
+            Label { width: 104px; height: 62px; horizontal-alignment: center; text: "Abc"; font-size: 15px * size / 100; }
+        }
+    }
+}
+
+component AboutPart inherits Rectangle {
+    private property <bool> others;
+    clip: true;
+    Image {
+        x: 20px; y: 14px;
+        width: 64px;
+        height: 64px;
+        source: Art.logo(self.width, Art.scale);
+        image-fit: fill;
+        image-rendering: pixelated;
+    }
+    Label { x: 98px; y: 24px; height: 20px; text: "Damson"; font-size: 18px; font-weight: 700; }
+    Label { x: 98px; y: 48px; height: 14px; text: "Version " + About.version; color: Skin.dim; }
+    terms := Paragraph {
+        x: 20px; y: 90px;
+        width: min(420px, parent.width - 40px); height: self.preferred-height;
+        text: "Copyright © 2026 Damson contributors\nYou may share and change Damson under the GNU General Public License, version 3. It comes without any warranty.";
+    }
+    HorizontalLayout {
+        x: 20px; y: terms.y + terms.height + 12px; width: self.preferred-width; spacing: 4px;
+        TextButton { label: "License"; on: !root.others; clicked => { root.others = false; flick.content-y = 0px; } }
+        TextButton { label: "Other Software"; on: root.others; clicked => { root.others = true; flick.content-y = 0px; } }
+    }
+    line := Rectangle { y: terms.y + terms.height + 46px; height: 1px; background: Skin.line; }
+    flick := Flickable {
+        y: line.y + 1px; height: max(0px, parent.height - self.y);
+        content-width: self.width;
+        content-height: text.preferred-height;
+        interactive: false;
+        text := VerticalLayout {
+            x: 20px; width: min(560px, root.width - 40px);
+            padding-top: 12px; padding-bottom: 12px; spacing: 8px;
+            for part in root.others ? About.others : About.license: Paragraph { text: part; color: Skin.text; }
+        }
+    }
+    ThinBar {
+        x: parent.width - self.width - 1px; y: flick.y + 2px; height: max(0px, flick.height - 4px);
+        content: flick.content-height; view: flick.height; offset: -flick.content-y;
+        scroll-to(to) => { flick.content-y = -to; }
+    }
+}
+
+// The parts of the settings.
+export component Parts inherits Rectangle {
+    in property <bool> bare;
+    // In the order of the names.
+    private property <[string]> symbols: ["brush", "about"];
+    clip: true;
+    for name[part] in Options.names: Rectangle {
+        y: 6px + part * 34px; height: 34px;
+        private property <bool> on: Options.part == part;
+        accessible-role: tab;
+        accessible-label: name;
+        accessible-item-selected: self.on;
+        accessible-action-default => { Options.choose("part", part); }
+        area := TouchArea { clicked => { Options.choose("part", part); } }
+        background: self.on ? Skin.page : area.has-hover ? Skin.touch : transparent;
+        Glyph { x: root.bare ? round((parent.width - 18px) / 2px) * 1px : 15px; y: 8px; width: 18px; height: 18px; kind: root.symbols[part]; ink: Skin.accent-text; }
+        if !root.bare: Label { x: 46px; height: parent.height - 1px; text: name; font-size: 13px; color: Skin.text; }
+    }
+}
+
+export component SettingsPage inherits Rectangle {
+    // The parts are in the list's place, unless there is none.
+    private property <bool> beside: Talk.joined && Options.layout == 1;
+    private property <length> side: root.beside ? 0px : root.width < 440px ? 52px : 156px;
+    Head { title: Options.names[Options.part]; can-go-back: true; }
+    Well { y: 48px; height: parent.height - 48px;
+        if !root.beside: Parts { x: 1px; y: 1px; width: root.side; height: parent.height - 2px; bare: root.side < 100px; }
+        if !root.beside: Rectangle { x: root.side; y: 1px; width: 1px; height: parent.height - 2px; background: Skin.line; }
+        if Options.part == 1: AboutPart { x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px; }
+        if Options.part == 0: Sheet {
+            x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px;
+            tall: all.preferred-height + 36px;
+            all := Appearance { y: 18px; height: self.preferred-height; }
+        }
+    }
+}
+
+// ---- the start
+
+// Who uses Damson: a profile on this computer, or a new one.
+export component StartPage inherits Rectangle {
+    private property <bool> some: Start.profiles.length > 0;
+    background: Skin.page;
+    Sheet {
+        x: max(0px, round((parent.width - self.width) / 2px) * 1px); width: min(parent.width, 340px);
+        height: parent.height;
+        tall: max(self.height, all.preferred-height + 40px);
+        all := VerticalLayout {
+            y: max(20px, round((parent.height - self.height) * 0.42 / 1px) * 1px); height: self.preferred-height;
+            spacing: 8px;
+            Rectangle {
+                height: 78px;
+                Image { y: 0px; width: 64px; height: 64px; source: Art.logo(self.width, Art.scale); image-fit: fill; image-rendering: pixelated; }
+            }
+            if Start.known && root.some: Title { text: "Choose your profile"; }
+            for profile in Start.profiles: Rectangle {
+                height: 50px;
+                accessible-role: button;
+                accessible-label: profile.name;
+                accessible-enabled: !Start.busy;
+                accessible-action-default => { if !Start.busy { Start.pick(profile.id); } }
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: Skin.line;
+                background: over.pressed ? Skin.line : over.has-hover ? Skin.button-hover : Skin.button;
+                over := TouchArea { enabled: !Start.busy; clicked => { Start.pick(profile.id); } }
+                Portrait { x: 9px; y: 7px; width: 36px; height: 36px; plain: true; initial: profile.initial; }
+                Label { x: 57px; height: parent.height - 1px; width: parent.width - 67px; text: profile.name; font-size: 15px; font-weight: 700; overflow: elide; }
+            }
+            if Start.known && root.some: Rectangle { height: 9px; }
+            if Start.known: Title { text: root.some ? "Or create a new one" : "Create your profile"; }
+            if Start.known: Paragraph { text: "Your friends see this name."; }
+            if Start.known: Rectangle {
+                height: 28px;
+                function create() { if name.text != "" && !Start.busy { Start.create(name.text); } }
+                name := Line1 { x: 0px; width: parent.width - 86px; hint: "Your name"; label: "Your name"; accepted => { parent.create(); } }
+                TextButton { x: parent.width - 80px; width: 80px; height: 28px; label: "Create"; on: name.text != "" && !Start.busy; enabled: name.text != "" && !Start.busy; clicked => { parent.create(); } }
+            }
+            Paragraph {
+                text: Start.problem != "" ? Start.problem : !Start.known ? "Looking for profiles" : Start.busy ? "Opening" : " ";
+                color: Start.problem != "" ? Skin.problem : Skin.dim;
+            }
+        }
+    }
+}

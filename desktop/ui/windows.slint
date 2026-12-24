@@ -1,0 +1,374 @@
+// The list of chats in its two layouts, and the two windows.
+import "../fonts/Scada-Regular.ttf";
+import "../fonts/Scada-Bold.ttf";
+import { About, Art, ChatItem, Invite, Line, Menu, Mine, Options, Person, ProfileItem, Question, Skin, Start, Talk, Tip } from "shared.slint";
+import { Band, Field, GlyphButton, Label, MenuLayer, Portrait, ThinBar } from "parts.slint";
+import { Pane } from "chat.slint";
+import { PersonLayer } from "person.slint";
+import { Parts, StartPage } from "pages.slint";
+
+export { About, Art, ChatItem, Invite, Line, Menu, Mine, Options, Person, ProfileItem, Question, Skin, Start, Talk, Tip }
+
+component Pick inherits Rectangle {
+    in property <ChatItem> item;
+    in property <bool> selected;
+    out property <bool> hover: area.has-hover;
+    callback pick();
+    accessible-role: list-item;
+    accessible-label: item.name + ", " + item.doing + (item.unread > 0 ? ", " + item.unread + " unread" : "");
+    accessible-item-selected: root.selected;
+    accessible-action-default => { root.pick(); }
+    area := TouchArea {
+        clicked => { root.pick(); }
+        pointer-event(event) => {
+            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down && item.state != "asks" {
+                Menu.show("friend", self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, Menu.friend(item.state), "");
+                Menu.about = item.id;
+            }
+        }
+    }
+}
+
+// Everybody in one column. Offline friends are rows like all others.
+component Column inherits Rectangle {
+    in property <[ChatItem]> chats;
+    in property <int> selected;
+    in property <bool> narrow;
+    in property <bool> searching;
+    callback pick(string);
+    private property <length> row-height: 50px;
+    // Only the rows on the screen exist, however long the list is.
+    private property <int> top: max(0, floor(-flick.content-y / root.row-height) - 1);
+    clip: true;
+    // Keeps the chosen friend in view when the arrow keys move past the edge.
+    changed selected => {
+        if root.selected >= 0 {
+            if root.selected * root.row-height + flick.content-y < 0px {
+                flick.content-y = -root.selected * root.row-height;
+            } else if (root.selected + 1) * root.row-height + flick.content-y > flick.height {
+                flick.content-y = flick.height - (root.selected + 1) * root.row-height;
+            }
+        }
+    }
+    if root.chats.length == 0 && !root.narrow: Label { x: 14px; y: 8px; height: 16px; text: root.searching ? "Nothing found" : "No friends yet"; color: Skin.dim; }
+    over := TouchArea {
+        flick := Flickable {
+            content-height: root.chats.length * root.row-height;
+            interactive: false;
+            for n in min(root.chats.length - root.top, ceil(root.height / root.row-height) + 3): row := Pick {
+                private property <int> i: root.top + n;
+                x: 0px; y: self.i * root.row-height;
+                width: root.width; height: root.row-height;
+                item: root.chats[self.i];
+                selected: self.i == root.selected;
+                pick => { root.pick(row.item.id); }
+                // The chosen chat runs into its page.
+                Rectangle {
+                    background: row.selected ? Skin.page : row.hover ? Skin.touch : transparent;
+                }
+                Portrait {
+                    x: root.narrow ? 12px : 11px; y: 7px; width: 36px; height: 36px;
+                    initial: row.item.initial; state: row.item.state; unread: row.item.unread;
+                }
+                if !root.narrow: Label {
+                    x: 57px; y: 8px; height: 19px; width: parent.width - 70px;
+                    text: row.item.name;
+                    color: Skin.text;
+                    font-size: 15px;
+                    font-weight: 700;
+                    overflow: elide;
+                }
+                if !root.narrow: Label {
+                    x: 57px; y: 26px; height: 14px; width: parent.width - 70px;
+                    text: row.item.doing;
+                    font-size: 11px;
+                    color: Skin.tone(row.item.state);
+                    overflow: elide;
+                }
+            }
+        }
+        // Out of the way until the mouse is over the list.
+        ThinBar {
+            quiet: !over.has-hover;
+            x: parent.width - self.width; height: parent.height;
+            content: flick.content-height; view: flick.height; offset: -flick.content-y;
+            scroll-to(to) => { flick.content-y = -to; }
+        }
+    }
+}
+
+// Me, with my connection and the settings.
+component Me inherits Rectangle {
+    in property <bool> narrow;
+    // The menu opens above.
+    in property <bool> above;
+    callback settings();
+    height: root.narrow ? 84px : 50px;
+    if root.above: Rectangle { y: 0px; height: 1px; background: Skin.line; }
+    function choose() {
+        Menu.show("me", root.absolute-position.x, root.above ? root.absolute-position.y - 93px : root.absolute-position.y + root.height + 4px, ["Online", "Offline", "-", "Open Another Profile"], Mine.standing == "Offline" ? "Offline" : "Online");
+    }
+    face := TouchArea {
+        x: 3px; y: 3px; width: root.narrow ? parent.width - 6px : gear.x - 6px; height: 44px;
+        clicked => { root.choose(); }
+        accessible-role: button;
+        accessible-label: Mine.name + ", " + Mine.standing;
+        accessible-action-default => { self.clicked(); }
+        Rectangle { border-radius: 4px; background: face.has-hover ? Skin.touch : transparent; }
+        Portrait { x: root.narrow ? round((parent.width - 36px) / 2px) * 1px : 8px; y: 4px; width: 36px; height: 36px; initial: Mine.initial; state: Mine.standing == "Online" ? "online" : "offline"; }
+        if !root.narrow: Label { x: 54px; y: 5px; height: 19px; width: parent.width - 57px; text: Mine.name; color: Skin.text; font-size: 15px; font-weight: 700; overflow: elide; }
+        if !root.narrow: Label { x: 54px; y: 23px; height: 14px; text: Mine.standing; font-size: 11px; color: Skin.dim; }
+    }
+    gear := GlyphButton {
+        x: root.narrow ? round((parent.width - 28px) / 2px) * 1px : parent.width - self.width - 6px; y: root.narrow ? 50px : 11px;
+        above: root.above; glyph: "gear"; label: "Settings"; on: Talk.page == "settings"; clicked => { root.settings(); }
+    }
+}
+
+// Finding a chat, their order, and adding a friend.
+component Finder inherits HorizontalLayout {
+    in property <string> order;
+    in property <[string]> orders;
+    callback search(string);
+    callback add();
+    height: 28px;
+    spacing: 2px;
+    Field { hint: "Find a chat"; search(text) => { root.search(text); } }
+    sort := GlyphButton { glyph: "sort"; label: "Sort"; clicked => { Menu.show("sort", sort.absolute-position.x, sort.absolute-position.y + 32px, root.orders, root.order); } }
+    GlyphButton { glyph: "add"; label: "Add Friend"; on: Talk.page == "add"; clicked => { root.add(); } }
+}
+
+// Friends stand on a shelf above the conversation.
+component Shelf inherits Rectangle {
+    in property <[ChatItem]> chats;
+    in property <int> selected;
+    in property <bool> searching;
+    callback pick(string);
+    // Always whole friends, so nobody is cut off at the edge.
+    private property <int> fits: max(1, floor((root.width - 12px) / 88px));
+    private property <length> place: root.chats.length <= root.fits ? 88px : floor((root.width - 12px) / root.fits / 1px) * 1px;
+    private property <length> hidden: max(0px, (root.chats.length - root.fits) * root.place);
+    // Where the wheel has got to between two friends.
+    private property <length> wanted;
+    private property <int> first: max(0, floor(-flick.content-x / root.place) - 1);
+    clip: true;
+    function show(x: length) {
+        root.wanted = min(root.hidden, max(0px, x));
+        flick.content-x = -round(root.wanted / root.place) * root.place;
+    }
+    changed fits => { root.show(root.wanted); }
+    changed selected => {
+        if root.selected >= 0 {
+            if root.selected * root.place < root.wanted { root.show(root.selected * root.place); }
+            else if (root.selected + 1 - root.fits) * root.place > root.wanted { root.show((root.selected + 1 - root.fits) * root.place); }
+        }
+    }
+    if root.chats.length == 0: Label { x: 21px; y: 14px; height: 16px; text: root.searching ? "Nothing found" : "No friends yet"; color: Skin.dim; }
+    // An ordinary mouse wheel moves the shelf sideways.
+    over := TouchArea {
+        scroll-event(event) => {
+            root.show(root.wanted - event.delta-x - event.delta-y);
+            accept
+        }
+        flick := Flickable {
+            x: 6px; width: root.fits * root.place;
+            content-width: root.chats.length * root.place;
+            interactive: false;
+            for n in min(root.chats.length - root.first, ceil(root.width / root.place) + 3): cell := Pick {
+                private property <int> i: root.first + n;
+                private property <length> size: 44px;
+                x: self.i * root.place; y: 0px;
+                width: root.place; height: root.height;
+                item: root.chats[self.i];
+                selected: self.i == root.selected;
+                pick => { root.pick(cell.item.id); }
+                Rectangle {
+                    background: cell.selected ? Skin.page : cell.hover ? Skin.touch : transparent;
+                }
+                Portrait {
+                    x: round((parent.width - cell.size) / 2px) * 1px; y: 12px;
+                    width: cell.size; height: cell.size;
+                    initial: cell.item.initial; state: cell.item.state; unread: cell.item.unread;
+                }
+                Label { x: 7px; y: 60px; width: parent.width - 14px; height: 17px; horizontal-alignment: center; text: cell.item.name; color: Skin.text; font-size: 13px; font-weight: 700; overflow: elide; }
+                Label { x: 7px; y: 76px; width: parent.width - 14px; height: 14px; horizontal-alignment: center; text: cell.item.brief; font-size: 11px; color: Skin.tone(cell.item.state); overflow: elide; }
+            }
+        }
+    }
+    // Always there when there are more friends than fit.
+    if root.hidden > 0px: Rectangle {
+        x: 6px - flick.content-x / flick.content-width * flick.width; y: parent.height - 4px;
+        width: flick.width * flick.width / flick.content-width; height: 3px;
+        border-radius: 1.5px;
+        background: over.has-hover ? Skin.dim : Skin.dim.transparentize(0.6);
+    }
+}
+
+export component MainWindow inherits Window {
+    in property <[ChatItem]> chats;
+    // Position in `chats`, or -1.
+    in property <int> selected: -1;
+    // 1 for the side list, 2 for the shelf on top
+    in property <int> layout: 1;
+    in property <string> order;
+    in property <[string]> orders;
+    in property <bool> searching;
+    // Core is saving and disconnecting before the program ends.
+    in property <bool> closing;
+    callback add();
+    callback settings();
+    // Room for the friends, including the frame. The window keeps this much when the chat splits off.
+    out property <length> keep: root.layout == 2 ? 133px : root.wide;
+    private property <length> block: root.width < 600px ? 190px : 250px;
+    callback sort(string);
+    callback friend(string, string);
+    private property <int> times: Menu.times;
+    changed times => {
+        if Menu.from == "me" { Mine.do(Menu.picked); }
+        if Menu.from == "sort" { root.sort(Menu.picked); }
+        if Menu.from == "friend" { if Menu.picked == "Profile" { Person.show(Menu.about, Menu.x, Menu.y); } else { root.friend(Menu.about, Menu.picked); } }
+    }
+    private property <bool> joined: Talk.joined;
+    private property <bool> narrow: root.joined && root.width < 560px;
+    private property <length> wide: 246px;
+    private property <length> side: !root.joined ? root.width - 2px : root.narrow ? 60px : root.wide - 1px;
+    // The parts of the settings take the place of the chats.
+    private property <bool> parts: root.joined && Talk.page == "settings";
+    callback pick(string);
+    callback search(string);
+    callback step(int);
+    callback grab();
+    callback minimize();
+    callback maximize();
+    callback shut();
+
+    // Tells several open profiles apart in the taskbar.
+    title: Mine.name == "" ? "Damson" : Mine.name + " - Damson";
+    no-frame: true;
+    resize-border-width: 5px;
+    background: Skin.edge;
+    preferred-width: 860px;
+    preferred-height: 620px;
+    min-width: 220px;
+    min-height: 134px;
+    default-font-family: "Scada";
+    default-font-size: 12px;
+
+    Rectangle {
+        background: Skin.side;
+        x: 1px; y: 1px;
+        width: root.width - 2px;
+        height: root.height - 2px;
+
+        Band {
+            x: 0px; y: 0px;
+            title: "Damson";
+            logo: true;
+            can-maximize: root.joined;
+            grab => { root.grab(); }
+            minimize => { root.minimize(); }
+            maximize => { root.maximize(); }
+            shut => { root.shut(); }
+        }
+
+        if !Start.open && root.joined && root.layout == 1: Rectangle { x: root.side; y: 28px; width: 1px; height: parent.height - 28px; background: Skin.line; }
+        if !Start.open && root.joined && root.layout == 2: Rectangle { y: 131px; height: 1px; background: Skin.line; }
+        if !Start.open: keys := FocusScope {
+            x: 0px; y: 28px;
+            width: root.layout == 2 ? parent.width : root.side;
+            height: root.layout == 2 ? 104px : parent.height - 28px;
+            key-pressed(event) => {
+                if event.text == Key.UpArrow || event.text == Key.LeftArrow { root.step(-1); return accept; }
+                if event.text == Key.DownArrow || event.text == Key.RightArrow { root.step(1); return accept; }
+                reject
+            }
+            if root.layout == 1 && !root.narrow && !root.parts: Finder { x: 7px; y: 9px; width: parent.width - 13px; order: root.order; orders: root.orders; search(text) => { root.search(text); } add => { root.add(); } }
+            if root.layout == 1 && root.narrow && !root.parts: GlyphButton { x: 16px; y: 9px; glyph: "add"; label: "Add Friend"; on: Talk.page == "add"; clicked => { root.add(); } }
+            if root.layout == 1 && root.parts: Parts {
+                x: 0px; y: 4px; width: parent.width + 1px; height: parent.height - self.y - me.height;
+                bare: root.narrow;
+            }
+            if root.layout == 1 && !root.parts: Column {
+                x: 0px; y: 46px;
+                width: parent.width + 1px;
+                height: parent.height - self.y - me.height;
+                chats: root.chats; selected: root.selected; narrow: root.narrow; searching: root.searching;
+                pick(id) => { keys.focus(); root.pick(id); }
+            }
+            me := Me {
+                x: root.layout == 2 ? parent.width - self.width : 0px; y: root.layout == 2 ? 2px : parent.height - self.height;
+                width: root.layout == 2 ? root.block + 6px : parent.width;
+                narrow: root.narrow && root.layout == 1; above: root.layout == 1;
+                settings => { root.settings(); }
+            }
+            if root.layout == 2: Shelf {
+                x: 0px; y: 0px; height: 104px;
+                width: parent.width - root.block - 12px;
+                chats: root.chats; selected: root.selected; searching: root.searching;
+                pick(id) => { keys.focus(); root.pick(id); }
+            }
+            if root.layout == 2: Finder { x: parent.width - self.width - 6px; y: 60px; width: root.block; order: root.order; orders: root.orders; search(text) => { root.search(text); } add => { root.add(); } }
+        }
+
+        if !Start.open && root.joined: Pane {
+            x: root.layout == 2 ? 0px : root.side + 1px;
+            y: root.layout == 2 ? 132px : 28px;
+            width: parent.width - self.x;
+            height: parent.height - self.y;
+        }
+        if Start.open: StartPage { x: 0px; y: 28px; height: parent.height - 28px; }
+    }
+    PersonLayer { }
+    MenuLayer { }
+    // Nothing can be changed anymore.
+    if root.closing: TouchArea {
+        Rectangle { background: #0a050c80; }
+        Rectangle {
+            width: ending.preferred-width + 36px; height: 40px;
+            border-radius: 6px; border-width: 1px; border-color: #180f1a;
+            background: Skin.page;
+            ending := Label { text: "Saving before Damson closes"; font-size: 13px; }
+        }
+    }
+}
+
+export component ChatWindow inherits Window {
+    callback grab();
+    callback minimize();
+    callback maximize();
+    callback shut();
+
+    title: Talk.title;
+    no-frame: true;
+    resize-border-width: 5px;
+    background: Skin.edge;
+    preferred-width: 614px;
+    preferred-height: 620px;
+    min-width: 280px;
+    min-height: 240px;
+    default-font-family: "Scada";
+    default-font-size: 12px;
+
+    Rectangle {
+        background: Skin.side;
+        x: 1px; y: 1px;
+        width: root.width - 2px;
+        height: root.height - 2px;
+        Band {
+            x: 0px; y: 0px;
+            title: "Damson";
+            logo: true;
+            grab => { root.grab(); }
+            minimize => { root.minimize(); }
+            maximize => { root.maximize(); }
+            shut => { root.shut(); }
+        }
+        Pane {
+            x: 0px; y: 28px;
+            width: parent.width;
+            height: parent.height - 28px;
+        }
+    }
+    PersonLayer { }
+    MenuLayer { }
+}

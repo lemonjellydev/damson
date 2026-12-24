@@ -1,0 +1,69 @@
+// The top of the chat side.
+import { Menu, Person, Skin, Talk } from "shared.slint";
+import { GlyphButton, Label, Portrait, SplitButton } from "parts.slint";
+
+// Pulling it takes the chat out of the window.
+export component Head inherits Rectangle {
+    // Shows the friend and what one can do with them.
+    in property <bool> person;
+    in property <bool> portrait: root.person;
+    in property <string> title;
+    in property <string> under;
+    in property <color> under-color: Skin.dim;
+    in property <bool> can-go-back;
+    private property <length> from: root.portrait ? 65px : root.can-go-back ? 40px : 21px;
+    private property <int> times: Menu.times;
+    function profile() { Person.show(Talk.id, root.absolute-position.x + 21px, root.absolute-position.y + 46px); }
+    changed times => {
+        if Menu.from == "chat" { if Menu.picked == "Profile" { root.profile(); } else { Talk.do(Menu.picked); } }
+    }
+    y: 0px;
+    height: 48px;
+    background: Skin.page;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Skin.line; }
+    TouchArea {
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down { Talk.grab(); }
+        }
+        mouse-cursor: move;
+    }
+    if root.can-go-back: GlyphButton { x: 6px; y: 9px; glyph: "back"; label: "Back"; clicked => { Talk.back(); } }
+    if root.portrait: Portrait { x: root.can-go-back ? 40px : 21px; y: 6px; width: 35px; height: 35px; initial: Talk.initial; state: Talk.state; }
+    name := Label { x: root.from + (root.portrait && root.can-go-back ? 19px : 0px); y: root.under == "" ? 13px : 5px; height: 21px; width: min(self.preferred-width, max(0px, tools.x - self.x - 8px)); text: root.title; color: Skin.text; font-size: 17px; font-weight: 700; overflow: elide; }
+    if root.person && who.has-hover: Rectangle { x: name.x; y: 25px; width: name.width; height: 1px; background: Skin.text; }
+    if root.person && Talk.verified && name.x + name.width + 60px < tools.x: Label { x: name.x + name.width + 9px; y: 9px; height: 15px; text: "Verified"; font-size: 11px; color: Skin.dim; }
+    Label { x: name.x; y: 25px; height: 15px; width: max(0px, tools.x - self.x - 8px); text: root.under; color: root.under-color; font-size: 11px; overflow: elide; }
+    // The picture and the name open the profile.
+    who := TouchArea {
+        enabled: root.person;
+        x: 21px; width: root.person ? name.x + name.width - 21px : 0px;
+        mouse-cursor: pointer;
+        clicked => { root.profile(); }
+        accessible-role: button;
+        accessible-label: "Profile";
+        accessible-enabled: root.person;
+        accessible-action-default => { if root.person { root.profile(); } }
+    }
+    tools := HorizontalLayout {
+        x: parent.width - self.width - 8px; y: 9px;
+        width: self.preferred-width;
+        height: 28px;
+        spacing: 3px;
+        if root.person: more := GlyphButton {
+            glyph: "more"; label: "More";
+            clicked => { Menu.show("chat", more.absolute-position.x - 80px, more.absolute-position.y + 32px, Menu.friend(Talk.state), ""); }
+        }
+        VerticalLayout { alignment: center; SplitButton { joined: Talk.joined; clicked => { Talk.split-or-join(); } } }
+    }
+}
+
+// The page below the top.
+export component Well inherits Rectangle {
+    background: Skin.page;
+}
+
+export component Paragraph inherits Text {
+    font-size: 12px;
+    color: Skin.dim;
+    wrap: word-wrap;
+}

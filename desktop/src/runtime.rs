@@ -1,0 +1,478 @@
+//! Serial ownership of the open profile and its connections. The window
+//! exchanges bounded commands and events without blocking on storage or I/O.
+mod delivery;
+mod keychain;
+mod network;
+mod profile;
+mod vault;
+
+use crate::link::*;
+use damson_core::{history::Key, sqlite::Cursor};
+use damson_transport::{
+    Session,
+    pairing::{self, Contact},
+};
+use delivery::{Check, problem};
+use network::{Dial, Offer, deadline};
+use profile::{Catalog, Opened};
+use std::collections::{HashSet, VecDeque};
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub struct Handle {
+    commands: SyncSender<Ask>,
+    events: Receiver<Tell>,
+}
+
+impl Handle {
+    pub fn send(&self, ask: Ask) -> Result<(), ()> {
+        self.commands.try_send(ask).map_err(|_| ())
+    }
+    pub fn try_recv(&self) -> Result<Tell, TryRecvError> {
+        self.events.try_recv()
+    }
+}
+
+struct Output {
+    events: SyncSender<Tell>,
+    wake: Box<dyn Fn() + Send>,
+}
+impl Output {
+    fn emit(&self, event: Tell) {
+        if self.events.send(event).is_ok() {
+            (self.wake)();
+        }
+    }
+}
+
+pub fn start(wake: impl Fn() + Send + 'static) -> Handle {
+    let (commands, rx) = mpsc::sync_channel(64);
+    let (tx, events) = mpsc::sync_channel(64);
+    thread::spawn(move || {
+        let output = Output {
+            events: tx,
+            wake: Box::new(wake),
+        };
+        let root = std::env::home_dir().map(|dir| dir.join("Library/Application Support/Damson"));
+        run(root.as_deref(), rx, &output);
+        output.emit(Tell::Stopped);
+    });
+    Handle { commands, events }
+}
+
+fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
+    let load = || {
+        root.ok_or(ProfileProblem::StorageUnavailable)
+            .and_then(|p| Catalog::load(p.to_owned()))
+    };
+    let mut catalog = load();
+    out.emit(Tell::Profiles(
+        catalog.as_ref().map(Catalog::list).unwrap_or_default(),
+    ));
+    if let Err(e) = &catalog {
+        out.emit(Tell::NotOpened(*e));
+    }
+    let (id, opened) = loop {
+        let Ok(ask) = rx.recv() else { return };
+        if ask == Ask::Shutdown {
+            return;
+        }
+        if catalog.is_err() {
+            catalog = load();
+        }
+        let result = match &mut catalog {
+            Ok(c) => match ask {
+                Ask::OpenProfile(id) => c.open(id).map(|p| (id, p)),
+                Ask::CreateProfile(name) => c.create(name.trim()),
+                _ => continue,
+            },
+            Err(e) => Err(*e),
+        };
+        match result {
+            Ok(open) => break open,
+            Err(e) => out.emit(Tell::NotOpened(e)),
+        }
+    };
+    let Ok(catalog) = catalog else { return };
+    out.emit(Tell::Opened(opened.profile(id)));
+    let mut worker = Worker {
+        profile: opened,
+        root: &catalog.root,
+        out,
+        talks: Vec::new(),
+        online: true,
+        offer: None,
+        joining: None,
+        request_id: 0,
+        turn: 0,
+    };
+    for i in 0..worker.profile.friends().len() {
+        let id = ChatId(i as u64);
+        let mut talk = Talk::new();
+        if worker.profile.friend(id).active {
+            match worker
+                .profile
+                .history
+                .ordered_page(worker.profile.friend(id).peer, None)
+            {
+                Ok(page) => talk.last = page.rows.last().map(|r| RowId(r.0)),
+                Err(e) => out.emit(Tell::NoHistory {
+                    chat: id,
+                    why: problem(e),
+                }),
+            }
+        }
+        worker.talks.push(talk);
+    }
+    out.emit(Tell::Connection(Connection::Online));
+    worker.chats();
+    let mut delay = Duration::ZERO;
+    loop {
+        match rx.recv_timeout(delay) {
+            Ok(Ask::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+            Ok(ask) => worker.command(ask),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        delay = worker.poll();
+    }
+}
+
+struct Talk {
+    session: Option<Session>,
+    listener: Option<Offer>,
+    dial: Option<Dial>,
+    retry: Instant,
+    last: Option<RowId>,
+    paged: bool,
+    older: Option<Cursor>,
+    unread: VecDeque<RowId>,
+    sending: HashSet<Key>,
+    checking: Option<Check>,
+    failed_receive: Option<Key>,
+    reconnecting: bool,
+}
+impl Talk {
+    fn new() -> Self {
+        Self {
+            session: None,
+            listener: None,
+            dial: None,
+            retry: Instant::now(),
+            last: None,
+            paged: false,
+            older: None,
+            unread: VecDeque::new(),
+            sending: HashSet::new(),
+            checking: None,
+            failed_receive: None,
+            reconnecting: false,
+        }
+    }
+}
+struct Worker<'a> {
+    root: &'a Path,
+    profile: Opened,
+    out: &'a Output,
+    talks: Vec<Talk>,
+    online: bool,
+    offer: Option<Offer>,
+    joining: Option<Dial>,
+    request_id: u64,
+    turn: usize,
+}
+
+impl Worker<'_> {
+    fn chats(&self) {
+        let mut list = Vec::new();
+        for (i, f) in self
+            .profile
+            .friends()
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.active)
+        {
+            let t = &self.talks[i];
+            let presence = if t.session.is_some() {
+                Presence::Online
+            } else if self.online && t.reconnecting {
+                Presence::Reconnecting
+            } else {
+                Presence::Offline
+            };
+            list.push(Chat {
+                id: ChatId(i as u64),
+                name: f.name.clone(),
+                presence,
+                playing: None,
+                status: String::new(),
+                verified: f.verified,
+                typing: false,
+                unread: t.unread.len() as u32,
+            });
+        }
+        list.sort_by_key(|chat| std::cmp::Reverse(self.talks[chat.id.0 as usize].last));
+        self.out.emit(Tell::Chats(list));
+    }
+
+    fn command(&mut self, ask: Ask) {
+        let chat = match &ask {
+            Ask::Open(id)
+            | Ask::Older(id)
+            | Ask::Compare(id)
+            | Ask::Reconnect(id)
+            | Ask::Send { chat: id, .. }
+            | Ask::Seen { chat: id, .. }
+            | Ask::Verify { chat: id, .. } => Some(*id),
+            _ => None,
+        };
+        if let Some(id) = chat
+            && !self
+                .profile
+                .friends()
+                .get(id.0 as usize)
+                .is_some_and(|f| f.active)
+        {
+            return;
+        }
+        match ask {
+            Ask::GoOnline | Ask::GoOffline => {
+                self.online = ask == Ask::GoOnline;
+                if !self.online {
+                    self.revoke();
+                    if self.joining.take().is_some() {
+                        self.out.emit(Tell::Joined(Err(CodeProblem::Uncertain)));
+                    }
+                }
+                for i in 0..self.talks.len() {
+                    if !self.online {
+                        self.disconnect(i);
+                    }
+                    self.talks[i].retry = Instant::now();
+                }
+                self.out.emit(Tell::Connection(if self.online {
+                    Connection::Online
+                } else {
+                    Connection::Offline
+                }));
+                self.chats();
+            }
+            Ask::Reconnect(id) if self.online => {
+                let t = &mut self.talks[id.0 as usize];
+                t.retry = Instant::now();
+                t.reconnecting = true;
+                self.chats();
+            }
+            Ask::Open(id) => {
+                self.recheck(id);
+                self.page(id, false);
+            }
+            Ask::Older(id) => self.page(id, true),
+            Ask::Seen { chat, through } => {
+                let items = &mut self.talks[chat.0 as usize].unread;
+                let before = items.len();
+                items.retain(|row| *row > through);
+                if items.len() != before {
+                    self.chats();
+                }
+            }
+            Ask::Send { chat, ticket, text } => self.send(chat, ticket, text),
+            Ask::Invite => self.invite(),
+            Ask::Revoke => self.revoke(),
+            Ask::Join(code) => {
+                let dial = if self.online && self.joining.is_none() && code.len() <= 256 {
+                    let text = code.replace(' ', "");
+                    Dial::new(&text, &self.profile.identity).ok()
+                } else {
+                    None
+                };
+                if dial.is_some() {
+                    self.joining = dial;
+                } else {
+                    self.out.emit(Tell::Joined(Err(CodeProblem::NotValid)));
+                }
+            }
+            Ask::Answer { request, accept } => {
+                let result = self
+                    .offer
+                    .as_mut()
+                    .and_then(|o| o.answer(request, accept).ok());
+                let how = match result {
+                    Some(Some(contact)) => self
+                        .connect(contact, None)
+                        .map(Answered::Accepted)
+                        .unwrap_or(Answered::Uncertain),
+                    Some(None) => Answered::Declined,
+                    None => Answered::Uncertain,
+                };
+                self.out.emit(Tell::Answered { request, how });
+                if let Some(offer) = &self.offer {
+                    self.out.emit(Tell::Requests(offer.requests()));
+                }
+            }
+            Ask::Compare(chat) => self.out.emit(Tell::Comparison {
+                chat,
+                value: vault::hex(&self.profile.friend(chat).local[..]),
+            }),
+            Ask::Verify { chat, value } => {
+                let result = self.profile.verify(chat, &value.replace(' ', ""));
+                if result.is_err() {
+                    self.out.emit(Tell::NoHistory {
+                        chat,
+                        why: Problem::StorageUnavailable,
+                    });
+                }
+                self.chats();
+                self.out.emit(Tell::Verification {
+                    chat,
+                    matched: result.unwrap_or(false),
+                });
+            }
+            Ask::Reconnect(_) | Ask::Shutdown | Ask::CreateProfile(_) | Ask::OpenProfile(_) => {}
+        }
+    }
+    fn invite(&mut self) {
+        self.revoke();
+        if self.online
+            && let Ok(mut offer) = Offer::new(&self.profile.identity)
+            && let Ok(code) = offer.code()
+        {
+            self.offer = Some(offer);
+            self.out.emit(Tell::Invitation(Some(Invitation {
+                code,
+                expires: network::now() + pairing::LIFETIME.as_secs() as i64,
+            })));
+        } else {
+            self.out.emit(Tell::NoInvitation(Problem::NotConnected));
+        }
+    }
+    fn revoke(&mut self) {
+        if self.offer.take().is_some() {
+            self.out.emit(Tell::Requests(Vec::new()));
+            self.out.emit(Tell::Invitation(None));
+        }
+    }
+
+    fn connect(&mut self, contact: Contact, known: Option<ChatId>) -> Result<ChatId, CodeProblem> {
+        let id = if let Some(id) = known {
+            if self.profile.friend(id).public != contact.public_key() {
+                return Err(CodeProblem::Uncertain);
+            }
+            id
+        } else {
+            let id = self
+                .profile
+                .stage(&contact)
+                .map_err(|_| CodeProblem::Uncertain)?;
+            if self.talks.len() == id.0 as usize {
+                self.talks.push(Talk::new());
+            }
+            self.talks[id.0 as usize] = Talk::new();
+            id
+        };
+        let session = contact
+            .start_chat(self.profile.friend(id).peer, deadline())
+            .map_err(|_| CodeProblem::Uncertain)?;
+        self.profile
+            .activate(id)
+            .map_err(|_| CodeProblem::Uncertain)?;
+        let talk = &mut self.talks[id.0 as usize];
+        talk.session = Some(session);
+        talk.listener = None;
+        talk.dial = None;
+        talk.reconnecting = false;
+        self.chats();
+        Ok(id)
+    }
+
+    fn reconnect(&mut self, i: usize) {
+        let t = &mut self.talks[i];
+        let id = ChatId(i as u64);
+        let f = self.profile.friend(id);
+        if let Some(offer) = &mut t.listener {
+            if !offer.live() {
+                t.listener = None;
+                return;
+            }
+            if let Ok(contact) = offer.resume(&f.public) {
+                t.listener = None;
+                let _ = self.connect(contact, Some(id));
+            }
+        } else if let Some(job) = &mut t.dial {
+            if let Some(result) = job.poll() {
+                t.dial = None;
+                t.retry = Instant::now() + Duration::from_secs(2);
+                if let Ok(contact) = result {
+                    let _ = self.connect(contact, Some(id));
+                }
+            }
+        } else if Instant::now() >= t.retry {
+            t.retry = Instant::now() + Duration::from_secs(1);
+            // Give each pair exactly one listener, independent of who invited whom.
+            if self.profile.identity.public_key() < f.public.as_slice() {
+                t.listener = Offer::publish(self.root, &self.profile.identity, f).ok();
+            } else {
+                t.dial = Dial::reconnect(self.root, &self.profile.identity, f);
+            }
+            if t.reconnecting && t.dial.is_none() {
+                t.reconnecting = false;
+                self.chats();
+            }
+        }
+    }
+
+    fn poll(&mut self) -> Duration {
+        if !self.online {
+            return Duration::from_secs(60);
+        }
+        if let Some(offer) = &mut self.offer {
+            if !offer.live() {
+                self.revoke();
+            } else if offer.poll(&mut self.request_id) {
+                self.out.emit(Tell::Requests(offer.requests()));
+            }
+        }
+        if let Some(result) = self.joining.as_mut().and_then(Dial::poll) {
+            self.joining = None;
+            let result = result.and_then(|contact| self.connect(contact, None));
+            self.out.emit(Tell::Joined(result));
+        }
+        let count = self.talks.len();
+        let mut active = false;
+        for offset in 0..count {
+            let i = (self.turn + offset) % count;
+            if self.talks[i].session.is_some() {
+                if self.receive(i) {
+                    self.turn = i + 1;
+                    return Duration::ZERO;
+                }
+                active = true;
+            }
+        }
+        // A quiet friend must not delay another friend's handshake. Return
+        // to the command queue after any expensive reconnect operation.
+        let budget = Instant::now() + Duration::from_millis(5);
+        for _ in 0..count {
+            let i = self.turn % count;
+            self.turn = i + 1;
+            if self.talks[i].session.is_none() {
+                self.reconnect(i);
+                if Instant::now() >= budget {
+                    return Duration::ZERO;
+                }
+            }
+        }
+        if active
+            || self.joining.is_some()
+            || self.offer.is_some()
+            || self.talks.iter().any(|t| t.dial.is_some())
+        {
+            Duration::from_millis(32)
+        } else if count > 0 {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(60)
+        }
+    }
+}

@@ -28,6 +28,17 @@ cargo test --locked --manifest-path transport/Cargo.toml
 cargo clippy --locked --manifest-path transport/Cargo.toml --all-targets -- -D warnings
 ```
 
+The desktop app uses Slint and the macOS Security framework. Building it
+requires the Xcode command line tools. The desktop has its own lockfile.
+Run the following checks after changes to the app or its local libraries.
+
+```sh
+cargo fmt --manifest-path desktop/Cargo.toml --check
+cargo test --locked --manifest-path desktop/Cargo.toml
+cargo clippy --locked --manifest-path desktop/Cargo.toml --all-targets -- -D warnings
+cargo build --locked --release --manifest-path desktop/Cargo.toml
+```
+
 ## Changes
 
 Keep changes focused. Include a regression test for bug fixes and update

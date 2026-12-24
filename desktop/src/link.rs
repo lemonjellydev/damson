@@ -1,0 +1,287 @@
+//! What the window and the messaging core say to each other. No toolkit types, and no peer or
+//! message IDs: chats, messages and requests are named by numbers that mean nothing outside the
+//! running program.
+//!
+//! Types that hold message texts, invitation codes or comparison values have no `Debug`, so none of
+//! them ends up in an error message or a log by accident.
+
+/// Names a profile on this computer.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ProfileId(pub u64);
+
+/// Names a conversation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ChatId(pub u64);
+
+/// Increases in local display order within one chat. Gaps are allowed.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct RowId(pub u64);
+
+/// Chosen by the window to recognize the answer to a text it submitted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Ticket(pub u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RequestId(pub u64);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Profile {
+    pub id: ProfileId,
+    pub name: String,
+}
+
+/// Why a profile wasn't created or opened.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProfileProblem {
+    /// Another running Damson has it open.
+    InUse,
+    NameNotValid,
+    DiskFull,
+    StorageUnavailable,
+    KeysUnavailable,
+    /// An older version of the program saved the messages, and this one can't read them.
+    OlderHistory,
+    /// A newer version of the program saved the messages.
+    NewerHistory,
+    IncompleteHistory,
+}
+
+/// My own connection. A friend's is their `Presence`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Connection {
+    Offline,
+    Online,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Presence {
+    Online,
+    /// The connection broke and core is trying to restore it.
+    Reconnecting,
+    Offline,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Playing {
+    pub game: String,
+    pub minutes: u32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Chat {
+    pub id: ChatId,
+    pub name: String,
+    pub presence: Presence,
+    pub playing: Option<Playing>,
+    /// What the friend wrote about themselves. May be empty.
+    pub status: String,
+    pub verified: bool,
+    pub typing: bool,
+    pub unread: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Delivery {
+    Sending,
+    /// The message may have arrived.
+    Unconfirmed,
+    Delivered,
+    /// The saved confirmation belongs to something else. Counts as unconfirmed.
+    Mismatched,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum Body {
+    Theirs(String),
+    Mine(String, Delivery),
+    /// The record is damaged. Only its place is known.
+    Unreadable,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct Row {
+    pub id: RowId,
+    /// When this computer saved it, in UTC seconds. Only for display, never for the order.
+    pub at: Option<i64>,
+    pub body: Body,
+}
+
+/// A recovered insert can arrive after newer rows. Reopening or confirming a known
+/// message must update that same position in both the worker and the window.
+pub fn put(rows: &mut Vec<Row>, row: Row) {
+    match rows.binary_search_by_key(&row.id, |known| known.id) {
+        Ok(at) => rows[at] = row,
+        Err(at) => rows.insert(at, row),
+    }
+}
+
+/// Why a text wasn't sent or messages can't be shown.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Problem {
+    NotConnected,
+    Empty,
+    TooLong,
+    DiskFull,
+    StorageBusy,
+    StorageUnavailable,
+    KeysUnavailable,
+    /// An older version of the program saved the messages, and this one can't read them.
+    OlderHistory,
+    /// A newer version of the program saved the messages.
+    NewerHistory,
+    IncompleteHistory,
+    /// The saved message is damaged. It is neither sent again nor confirmed.
+    DamagedRecord,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CodeProblem {
+    /// Mistyped, expired, revoked or used. Core doesn't say which.
+    NotValid,
+    Declined,
+    /// It isn't known whether both sides saved the friendship.
+    Uncertain,
+}
+
+/// What became of my answer to a request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Answered {
+    /// Both sides saved the friendship.
+    Accepted(ChatId),
+    Declined,
+    /// It isn't known whether both sides saved the friendship.
+    Uncertain,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct Invitation {
+    pub code: String,
+    /// In UTC seconds.
+    pub expires: i64,
+}
+
+/// Somebody used my invitation and waits for my answer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Request {
+    pub id: RequestId,
+    pub name: String,
+    pub at: i64,
+}
+
+/// From the window to core. Nothing here waits for an answer.
+#[derive(Clone, Eq, PartialEq)]
+pub enum Ask {
+    /// Creates a profile with this name and opens it. 1 to 32 characters after trimming spaces,
+    /// without control characters or direction overrides.
+    CreateProfile(String),
+    /// One profile for as long as the program runs. Opening it also goes online.
+    OpenProfile(ProfileId),
+    GoOnline,
+    GoOffline,
+    /// Try this friend again now.
+    Reconnect(ChatId),
+    /// The newest page.
+    Open(ChatId),
+    /// The page before the oldest one that was handed out.
+    Older(ChatId),
+    /// Everything up to this message was on the screen in a focused window. Only for the local
+    /// count of unread messages.
+    Seen {
+        chat: ChatId,
+        through: RowId,
+    },
+    Send {
+        chat: ChatId,
+        ticket: Ticket,
+        text: String,
+    },
+    Invite,
+    Revoke,
+    Join(String),
+    Answer {
+        request: RequestId,
+        accept: bool,
+    },
+    /// Asks for my value, which the friend enters on their side.
+    Compare(ChatId),
+    /// The value that the friend read out, without spaces. It differs from mine.
+    Verify {
+        chat: ChatId,
+        value: String,
+    },
+    /// Save, disconnect and say `Stopped`.
+    Shutdown,
+}
+
+/// From core to the window.
+#[derive(Clone, Eq, PartialEq)]
+pub enum Tell {
+    /// The profiles on this computer, once after the start and whenever they change.
+    Profiles(Vec<Profile>),
+    Opened(Profile),
+    /// Nothing is open. The person can try again or choose another one.
+    NotOpened(ProfileProblem),
+    Connection(Connection),
+    /// In the order they are shown: the newest message on top, then chats without messages. Core
+    /// orders them, because a computer's clock can jump.
+    Chats(Vec<Chat>),
+    /// `older` says whether it belongs above the rows that are already there.
+    Page {
+        chat: ChatId,
+        rows: Vec<Row>,
+        older: bool,
+        more: bool,
+    },
+    /// Insert or update a row in local display order.
+    Row {
+        chat: ChatId,
+        row: Row,
+    },
+    /// The text is saved. The draft can go.
+    Saved {
+        chat: ChatId,
+        ticket: Ticket,
+    },
+    /// Nothing was saved or sent. The draft stays.
+    Refused {
+        chat: ChatId,
+        ticket: Ticket,
+        why: Problem,
+    },
+    /// It isn't known yet whether the text was saved. `Saved` or `Refused` follows. Until then the
+    /// draft stays and nothing else can be sent in this chat.
+    Checking {
+        chat: ChatId,
+        ticket: Ticket,
+    },
+    NoHistory {
+        chat: ChatId,
+        why: Problem,
+    },
+    /// A message of this friend couldn't be saved and wasn't confirmed to them. `None` clears it.
+    NotReceived {
+        chat: ChatId,
+        why: Option<Problem>,
+    },
+    Invitation(Option<Invitation>),
+    NoInvitation(Problem),
+    Requests(Vec<Request>),
+    Answered {
+        request: RequestId,
+        how: Answered,
+    },
+    /// The chat appears only after both sides saved the friendship.
+    Joined(Result<ChatId, CodeProblem>),
+    /// My value for this friend.
+    Comparison {
+        chat: ChatId,
+        value: String,
+    },
+    /// Whether the friend's value was right. If not, they no longer count as verified.
+    Verification {
+        chat: ChatId,
+        matched: bool,
+    },
+    /// Everything is closed. The program can end.
+    Stopped,
+}

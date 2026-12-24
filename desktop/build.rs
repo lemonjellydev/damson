@@ -1,0 +1,91 @@
+use std::{env, error::Error, fs, path::Path};
+
+fn main() -> Result<(), Box<dyn Error>> {
+    if env::var_os("CARGO_CFG_TARGET_OS").as_deref() == Some("macos".as_ref()) {
+        println!("cargo:rerun-if-changed=src/runtime/keychain.c");
+        let object = Path::new(&env::var("OUT_DIR")?).join("keychain.o");
+        let arch = match env::var("CARGO_CFG_TARGET_ARCH")?.as_str() {
+            "aarch64" => "arm64",
+            "x86_64" => "x86_64",
+            _ => return Err("unsupported macOS architecture".into()),
+        };
+        let status = std::process::Command::new("/usr/bin/clang")
+            .args([
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-arch",
+                arch,
+                "-O2",
+                "-c",
+                "src/runtime/keychain.c",
+                "-o",
+            ])
+            .arg(&object)
+            .status()?;
+        if !status.success() {
+            return Err("cannot build Keychain support".into());
+        }
+        println!("cargo:rustc-link-arg={}", object.display());
+        println!("cargo:rustc-link-lib=framework=CoreFoundation");
+        println!("cargo:rustc-link-lib=framework=Security");
+    }
+    // The same widgets on every system.
+    let config = slint_build::CompilerConfiguration::new().with_style("fluent".into());
+    slint_build::compile_with_config("ui/windows.slint", config)?;
+    if env::var_os("CARGO_CFG_WINDOWS").is_some() {
+        const ICON: &str = "logo/damson.ico";
+        println!("cargo:rerun-if-changed={ICON}");
+        let file = Path::new(&env::var("OUT_DIR")?).join("icon.res");
+        let resources = resources(&fs::read(ICON)?).ok_or("damaged icon file")?;
+        fs::write(&file, resources)?;
+        println!("cargo:rustc-link-arg-bins={}", file.display());
+    }
+    Ok(())
+}
+
+/// Turns an icon file into a compiled resource file, which Microsoft's linker and LLD put into the
+/// program. Explorer and `windows.rs` find the icon there under the number 1.
+fn resources(ico: &[u8]) -> Option<Vec<u8>> {
+    const ICON: u16 = 3;
+    const ICON_GROUP: u16 = 14;
+    let (head, rest) = ico.split_at_checked(6)?;
+    let count = u16::from_le_bytes([head[4], head[5]]);
+    if head[..4] != [0, 0, 1, 0] || count == 0 {
+        return None;
+    }
+    let list = rest.as_chunks::<16>().0.get(..count.into())?;
+    // Every resource file starts with an empty entry.
+    let mut out = entry(0, 0, &[]);
+    let mut group = head.to_vec();
+    for (number, about) in (1..=count).zip(list) {
+        let (parts, _) = about.as_chunks::<4>();
+        let [size, start] = [parts[2], parts[3]].map(|part| u32::from_le_bytes(part) as usize);
+        out.extend(entry(ICON, number, ico.get(start..)?.get(..size)?));
+        // The group lists the pictures by number instead of by their place in the file.
+        group.extend(&about[..12]);
+        group.extend(number.to_le_bytes());
+    }
+    out.extend(entry(ICON_GROUP, 1, &group));
+    Some(out)
+}
+
+fn entry(kind: u16, number: u16, data: &[u8]) -> Vec<u8> {
+    const HEADER: u32 = 32;
+    // Movable and discardable, as resource compilers set it. Current systems ignore it.
+    let flags: u16 = if kind == 0 { 0 } else { 0x1010 };
+    let mut out = Vec::new();
+    out.extend((data.len() as u32).to_le_bytes());
+    out.extend(HEADER.to_le_bytes());
+    // 0xFFFF says that a number follows instead of a name.
+    for part in [0xFFFF, kind, 0xFFFF, number] {
+        out.extend(part.to_le_bytes());
+    }
+    out.extend([0; 4]);
+    out.extend(flags.to_le_bytes());
+    out.extend([0; 10]);
+    out.extend(data);
+    out.resize(out.len().next_multiple_of(4), 0);
+    out
+}

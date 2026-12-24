@@ -1,0 +1,876 @@
+//! What the program knows and how it gets onto the screen: my profile, chats, conversations, adding
+//! friends and settings.
+
+use crate::link::{Ask, ChatId, Profile, ProfileId, RequestId};
+use crate::runtime::Handle;
+use crate::talks::{Change, Compared, Joining, Talks};
+use crate::windows::{Drag, Place, Which, show_scale};
+use crate::{
+    ChatItem, ChatWindow, Invite, Line, MainWindow, Mine, Options, Person, ProfileItem, Question,
+    Skin, Start, Talk, clock, view,
+};
+use slint::winit_030::WinitWindowAccessor;
+use slint::winit_030::winit::window::WindowLevel;
+use slint::{ComponentHandle, Global, Model, ModelRc, VecModel};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::sync::mpsc::TryRecvError;
+use std::time::Duration;
+
+/// How long core may take to save and disconnect before the program ends anyway.
+const ENDING: Duration = Duration::from_secs(10);
+
+/// Between two tries to reach core while it is busy.
+const BUSY: Duration = Duration::from_millis(50);
+
+/// What the chat side shows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Page {
+    /// Without any chat, this is the page for adding a friend.
+    Talk,
+    Add,
+    Request(RequestId),
+    Settings,
+}
+
+/// A row of the list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Item {
+    Chat(ChatId),
+    Request(RequestId),
+}
+
+/// Reads the ID that `view::list` gave a row.
+pub fn item(id: &str) -> Option<Item> {
+    let number = |id: &str| id.parse().ok();
+    match id.split_at_checked(1)? {
+        ("c", id) => number(id).map(|id| Item::Chat(ChatId(id))),
+        ("r", id) => number(id).map(|id| Item::Request(RequestId(id))),
+        _ => None,
+    }
+}
+
+pub struct App {
+    pub main: MainWindow,
+    pub chat: ChatWindow,
+    pub list: Rc<VecModel<ChatItem>>,
+    pub lines: Rc<VecModel<Line>>,
+    core: Handle,
+    /// What core hasn't taken yet, in order.
+    asks: VecDeque<Ask>,
+    /// Core has ended by itself. Nothing can be saved or sent anymore.
+    broken: bool,
+    /// The program is about to end.
+    closing: bool,
+    pub talks: Talks,
+    /// The conversation that is open, or that comes back after another page.
+    pub current: Option<ChatId>,
+    pub page: Page,
+    /// The conversation whose lines are in the list.
+    pub listed: Option<ChatId>,
+    /// The friend on the card, and the window it is in.
+    pub looking: Option<(ChatId, Which)>,
+    find: String,
+    /// The window that has the keyboard.
+    pub focused: Option<Which>,
+    /// The expiry of my code is counted down on the screen.
+    counting: bool,
+    /// Interface size in percent, on top of the display's own scaling.
+    pub zoom: i32,
+    /// 1 for the side list, 2 for the shelf on top.
+    pub layout: i32,
+    compact: bool,
+    pub place: Place,
+    /// Size of the split chat at 100% scaling, for the next time it joins.
+    pub chat_size: (f32, f32),
+    /// Last known place of the pointer on the screen.
+    pub pointer: (i32, i32),
+    pub drag: Option<Drag>,
+    /// The dragged chat sits at its place beside the list and joins when it is let go.
+    pub snapped: bool,
+    newest: i32,
+    grown: i32,
+}
+
+impl App {
+    pub fn new(
+        main: MainWindow,
+        chat: ChatWindow,
+        list: Rc<VecModel<ChatItem>>,
+        lines: Rc<VecModel<Line>>,
+        core: Handle,
+    ) -> Self {
+        Self {
+            main,
+            chat,
+            list,
+            lines,
+            core,
+            asks: VecDeque::new(),
+            broken: false,
+            closing: false,
+            talks: Talks::default(),
+            current: None,
+            page: Page::Talk,
+            listed: None,
+            looking: None,
+            find: String::new(),
+            focused: None,
+            counting: false,
+            zoom: 100,
+            layout: 1,
+            compact: false,
+            place: Place::Inside,
+            chat_size: (614.0, 620.0),
+            pointer: (0, 0),
+            drag: None,
+            snapped: false,
+            newest: 0,
+            grown: 0,
+        }
+    }
+}
+
+thread_local! {
+    pub static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+pub fn ask_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
+    // Changing a window can report back while it is still being changed. Those reports only
+    // repeat what is already known, so they are skipped.
+    APP.with(|app| app.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+pub fn with_app(f: impl FnOnce(&mut App)) {
+    ask_app(f);
+}
+
+/// Runs after the current window event, because windows can't be changed in the middle of one.
+pub fn soon(f: impl FnOnce(&mut App) + Send + 'static) {
+    let _ = slint::invoke_from_event_loop(move || with_app(f));
+}
+
+pub fn later(after: Duration, f: impl FnOnce(&mut App) + 'static) {
+    slint::Timer::single_shot(after, move || with_app(f));
+}
+
+impl App {
+    /// Both windows carry a copy of the conversation, so it can move between them.
+    pub fn talks(&self) -> [Talk<'_>; 2] {
+        [Talk::get(&self.main), Talk::get(&self.chat)]
+    }
+
+    pub fn options(&self) -> [Options<'_>; 2] {
+        [Options::get(&self.main), Options::get(&self.chat)]
+    }
+
+    /// The button opens the settings and closes them again.
+    pub fn settings(&mut self) {
+        self.show_page(match self.page {
+            Page::Settings if self.place != Place::Closed => Page::Talk,
+            _ => Page::Settings,
+        });
+    }
+
+    // ---- core
+
+    pub fn ask(&mut self, ask: impl Into<Option<Ask>>) {
+        if let Some(ask) = ask.into()
+            && !self.broken
+        {
+            self.asks.push_back(ask);
+            // Otherwise a later try is already on its way.
+            if self.asks.len() == 1 {
+                self.hand_over();
+            }
+        }
+    }
+
+    /// Core takes a limited number at a time.
+    fn hand_over(&mut self) {
+        while let Some(ask) = self.asks.front() {
+            if self.core.send(ask.clone()).is_err() {
+                later(BUSY, |app| {
+                    // If core has ended, this finds out.
+                    app.listen_to_core();
+                    app.hand_over();
+                });
+                return;
+            }
+            self.asks.pop_front();
+        }
+    }
+
+    /// Takes everything core has said since the last time.
+    pub fn listen_to_core(&mut self) {
+        loop {
+            match self.core.try_recv() {
+                Ok(tell) => {
+                    self.keep_draft();
+                    let change = self.talks.hear(tell);
+                    self.show_change(&change);
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => return self.lose_core(),
+            }
+        }
+    }
+
+    /// Core has ended without being asked to.
+    fn lose_core(&mut self) {
+        if self.closing {
+            let _ = slint::quit_event_loop();
+        }
+        if self.broken || self.closing {
+            return;
+        }
+        self.broken = true;
+        self.asks.clear();
+        self.talks.lose_core();
+        self.show_me();
+        self.show_talk();
+        self.question(
+            "Damson has to be restarted",
+            "It stopped working. Saved messages are safe. Copy the text you haven't sent before \
+             you quit.",
+            "Quit",
+        );
+    }
+
+    fn question(&self, headline: &str, text: &str, action: &str) {
+        let question = Question::get(&self.main);
+        question.set_headline(headline.into());
+        question.set_text(text.into());
+        question.set_action(action.into());
+        question.set_open(true);
+        self.main.window().set_minimized(false);
+    }
+
+    /// Asks first if text would be lost.
+    pub fn quit(&mut self) {
+        self.keep_draft();
+        let names = self.talks.unsent().join(", ");
+        if names.is_empty() {
+            self.finish();
+        } else {
+            let text = format!("Your unsent text to {names} will be lost.");
+            self.question("Quit Damson?", &text, "Quit");
+        }
+    }
+
+    /// Ends the program once core has saved everything and disconnected.
+    pub fn finish(&mut self) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
+        if self.broken {
+            let _ = slint::quit_event_loop();
+            return;
+        }
+        self.ask(Ask::Shutdown);
+        self.main.set_closing(true);
+        let _ = self.chat.hide();
+        later(ENDING, |_| drop(slint::quit_event_loop()));
+    }
+
+    pub fn show_change(&mut self, change: &Change) {
+        if change.stopped {
+            // Unasked, it is as if core had ended by itself.
+            return self.lose_core();
+        }
+        if change.me {
+            self.show_me();
+        }
+        if change.chats {
+            let known = |id: &ChatId| self.talks.chat(*id).is_some();
+            if self.current.filter(known).is_none() {
+                self.current = self.talks.chats.first().map(|c| c.id);
+                self.ask(self.current.map(Ask::Open));
+            }
+            self.show_list();
+        }
+        // Another chat must never open under the text that somebody is typing.
+        let adding = matches!(self.page, Page::Add | Page::Request(_));
+        if let Page::Request(id) = self.page
+            && !self.talks.answering(id)
+            && !self.talks.requests.iter().any(|r| r.id == id)
+        {
+            self.page = Page::Talk;
+        }
+        match change.joined.filter(|_| adding) {
+            Some(chat) => self.open(chat),
+            // This page says what to do about it.
+            None if adding && self.talks.uncertain.is_some() => self.page = Page::Add,
+            None => {}
+        }
+        self.show_talk();
+        self.show_person();
+        // They may have started or stopped typing.
+        if change.chats || (change.talk.is_some() && change.talk == self.current) {
+            self.show_lines(change.older);
+            if change.sent {
+                self.show_newest();
+            }
+        }
+        if change.invite {
+            self.show_invite();
+        }
+        self.look();
+    }
+
+    // ---- my profile
+
+    pub fn create_profile(&mut self, name: &str) {
+        let ask = self.talks.me.create(name);
+        self.ask(ask);
+        self.show_me();
+    }
+
+    /// `id` is the number of a profile.
+    pub fn open_profile(&mut self, id: &str) {
+        let ask = id.parse().ok().map(ProfileId);
+        let ask = ask.and_then(|id| self.talks.me.open(id));
+        self.ask(ask);
+        self.show_me();
+    }
+
+    fn show_me(&self) {
+        let me = &self.talks.me;
+        let start = Start::get(&self.main);
+        start.set_open(me.opened.is_none());
+        start.set_known(me.profiles.is_some());
+        start.set_busy(me.busy);
+        start.set_problem(match me.problem {
+            _ if self.broken => "Damson has to be restarted.".into(),
+            Some(problem) => view::profile_problem(problem).into(),
+            None => "".into(),
+        });
+        let shown = |p: &Profile| ProfileItem {
+            id: p.id.0.to_string().into(),
+            name: p.name.as_str().into(),
+            initial: view::initial(&p.name).into(),
+        };
+        let profiles = me.profiles.iter().flatten().map(shown);
+        start.set_profiles(ModelRc::from(Rc::new(profiles.collect::<VecModel<_>>())));
+        let name = self.my_name();
+        for mine in [Mine::get(&self.main), Mine::get(&self.chat)] {
+            mine.set_name(name.into());
+            mine.set_initial(view::initial(name).into());
+            mine.set_standing(view::connection(me.connection).into());
+        }
+    }
+
+    fn my_name(&self) -> &str {
+        self.talks.me.opened.as_ref().map_or("", |p| &p.name)
+    }
+
+    /// An entry of my menu.
+    pub fn my_menu(&mut self, what: &str) {
+        match what {
+            "Online" => self.ask(Ask::GoOnline),
+            "Offline" => self.ask(Ask::GoOffline),
+            _ => self.open_another(),
+        }
+    }
+
+    /// Each running Damson has one profile open, so another profile needs another one.
+    fn open_another(&self) {
+        let another = std::env::current_exe().and_then(|path| {
+            std::process::Command::new(path)
+                .stdin(std::process::Stdio::null())
+                .spawn()
+        });
+        match another {
+            // Waiting for its end lets the system forget it.
+            Ok(mut another) => drop(std::thread::spawn(move || another.wait())),
+            Err(_) => {
+                let headline = "Damson can't be opened again";
+                let text = "Your computer didn't allow it. Open Damson like you did this one.";
+                self.question(headline, text, "");
+            }
+        }
+    }
+
+    // ---- chats and conversations
+
+    pub fn focus(&mut self, which: Which, focused: bool) {
+        if focused {
+            self.focused = Some(which);
+        } else if self.focused == Some(which) {
+            self.focused = None;
+        }
+        self.look();
+    }
+
+    /// Reports the conversation as seen if its end is on the screen in the focused window.
+    pub fn look(&mut self) {
+        let (which, talk) = match self.place {
+            Place::Inside => (Which::Main, Talk::get(&self.main)),
+            Place::Outside => (Which::Chat, Talk::get(&self.chat)),
+            Place::Closed => return,
+        };
+        let on_screen = self.focused == Some(which) && talk.get_at_end();
+        if let (true, Page::Talk, Some(chat)) = (on_screen, self.page, self.current) {
+            let ask = self.talks.seen(chat);
+            self.ask(ask);
+        }
+    }
+
+    /// The message under the pointer, if there is one, opens its menu.
+    pub fn right_click(&mut self, which: Which) {
+        let [main, chat] = self.talks();
+        let talk = if which == Which::Main { main } else { chat };
+        talk.set_right_clicks(talk.get_right_clicks() + 1);
+    }
+
+    /// The text field is the newest version of the draft.
+    pub fn keep_draft(&mut self) {
+        let [main, chat] = self.talks();
+        let here = if self.place == Place::Outside {
+            chat
+        } else {
+            main
+        };
+        let draft = here.get_draft().into();
+        // The other pages have no text field, and the last draft is already kept.
+        if let (Page::Talk, Some(chat)) = (self.page, self.current) {
+            self.talks.talk(chat).write(draft);
+        }
+    }
+
+    /// The text field was edited. `selected` is the selection before that, in bytes.
+    pub fn typed(&mut self, draft: &str, selected: (i32, i32), cursor: i32) {
+        let Some(chat) = self.current else { return };
+        let at = |place: i32| usize::try_from(place).unwrap_or(0);
+        let (from, to) = (at(selected.0), at(selected.1));
+        let selected = from.min(to)..from.max(to);
+        self.talks
+            .talk(chat)
+            .edit(draft.into(), selected, at(cursor));
+    }
+
+    pub fn open(&mut self, chat: ChatId) {
+        self.current = Some(chat);
+        self.page = Page::Talk;
+        self.ask(Ask::Open(chat));
+        self.show_list();
+        self.show_talk();
+        self.show_lines(false);
+        self.show_newest();
+    }
+
+    /// `id` is a row of the list.
+    pub fn pick(&mut self, id: &str) {
+        self.keep_draft();
+        match item(id) {
+            Some(Item::Request(request)) => self.show_page(Page::Request(request)),
+            Some(Item::Chat(chat)) => {
+                self.open(chat);
+                self.bring_chat();
+            }
+            None => {}
+        }
+    }
+
+    pub fn show_page(&mut self, page: Page) {
+        self.keep_draft();
+        self.page = page;
+        self.show_list();
+        self.show_talk();
+        self.show_invite();
+        self.bring_chat();
+    }
+
+    pub fn bring_chat(&mut self) {
+        match self.place {
+            Place::Closed => soon(App::join),
+            // Bring it to the front without taking the keyboard from the list.
+            Place::Outside => {
+                self.chat.window().with_winit_window(|w| {
+                    w.set_window_level(WindowLevel::AlwaysOnTop);
+                    w.set_window_level(WindowLevel::Normal);
+                });
+            }
+            Place::Inside => {}
+        }
+    }
+
+    /// Moves through the rows that are shown, not through those a search hides.
+    pub fn step(&mut self, by: i32) {
+        let shown = self.list.row_count() as i32;
+        if shown > 0 {
+            let next = match self.main.get_selected() {
+                -1 => 0,
+                now => (now + by).clamp(0, shown - 1),
+            };
+            if let Some(chat) = self.list.row_data(next as usize) {
+                self.pick(&chat.id);
+            }
+        }
+    }
+
+    pub fn search(&mut self, find: &str) {
+        self.find = find.into();
+        self.main.set_searching(!find.trim().is_empty());
+        self.show_list();
+    }
+
+    pub fn sort(&mut self, order: &str) {
+        self.main.set_order(order.into());
+        self.show_list();
+    }
+
+    pub fn show_list(&self) {
+        let order = self.main.get_order();
+        self.list
+            .set_vec(view::list(&self.talks, &self.find, &order));
+        self.show_selected();
+    }
+
+    pub fn show_selected(&self) {
+        let selected = match (self.page, self.current) {
+            (Page::Talk, Some(chat)) => Some(Item::Chat(chat)),
+            (Page::Request(request), _) => Some(Item::Request(request)),
+            _ => None,
+        };
+        let selected = selected.filter(|_| self.place != Place::Closed);
+        let at = selected.and_then(|s| self.list.iter().position(|row| item(&row.id) == Some(s)));
+        self.main.set_selected(at.map_or(-1, |at| at as i32));
+    }
+
+    /// What one can do with a friend from a menu or the card.
+    pub fn friend(&mut self, chat: ChatId, what: &str) {
+        if what == "Write" {
+            self.keep_draft();
+            self.open(chat);
+            self.bring_chat();
+        } else {
+            self.ask(Ask::Reconnect(chat));
+        }
+    }
+
+    /// The button of the notice above the text field.
+    pub fn help(&mut self, what: &str) {
+        if what == view::GO_ONLINE {
+            self.ask(Ask::GoOnline);
+        } else if let Some(chat) = self.current {
+            self.ask(Ask::Reconnect(chat));
+        }
+    }
+
+    pub fn show_talk(&mut self) {
+        self.show_selected();
+        let chat = self.current.and_then(|id| self.talks.chat(id)).cloned();
+        let connection = self.talks.me.connection;
+        let (mut page, mut name, mut state) = ("add", String::new(), "offline");
+        let (mut doing, mut verified, mut typing) = (String::new(), false, false);
+        let (mut draft, mut more, mut loading) = (String::new(), false, false);
+        let (mut notice, mut ready) = (view::Notice::default(), false);
+        if let Some(chat) = &chat {
+            (page, name, state) = ("talk", chat.name.clone(), view::state(chat));
+            (doing, verified, typing) = (view::doing(chat), chat.verified, chat.typing);
+            let talk = self.talks.talk(chat.id);
+            talk.draft().clone_into(&mut draft);
+            (more, loading) = (talk.more, talk.loading);
+            notice = view::notice(self.broken, connection, chat, talk);
+            ready = view::ready(self.broken, connection, chat, talk);
+        }
+        let hint = if state == "offline" && notice.action.is_empty() {
+            format!("{name} is offline. You can send when they are back.")
+        } else {
+            format!("Write to {name}")
+        };
+        match self.page {
+            Page::Talk => {}
+            Page::Add => page = "add",
+            Page::Settings => page = "settings",
+            Page::Request(id) => {
+                let asks = self.talks.requests.iter().find(|r| r.id == id);
+                (page, state) = ("request", "asks");
+                // It can be gone while my answer is on its way.
+                if let Some(asks) = asks {
+                    name.clone_from(&asks.name);
+                } else {
+                    name = Talk::get(&self.main).get_name().into();
+                }
+            }
+        }
+        // Without a chat, only the settings and a request lead somewhere else.
+        let can_go_back = chat.is_some() || !matches!(self.page, Page::Talk | Page::Add);
+        for talk in self.talks() {
+            talk.set_page(page.into());
+            talk.set_id(
+                self.current
+                    .map_or("".into(), |c| format!("c{}", c.0).into()),
+            );
+            talk.set_initial(view::initial(&name).into());
+            talk.set_name(name.as_str().into());
+            talk.set_state(state.into());
+            talk.set_doing(doing.as_str().into());
+            talk.set_verified(verified);
+            talk.set_typing(typing);
+            talk.set_ready(ready);
+            talk.set_hint(hint.as_str().into());
+            talk.set_more(more);
+            talk.set_loading(loading);
+            talk.set_problem(notice.headline.into());
+            talk.set_problem_note(notice.detail.as_str().into());
+            talk.set_problem_action(notice.action.into());
+            talk.set_compact(self.compact);
+            talk.set_joined(self.place == Place::Inside);
+            talk.set_can_go_back(can_go_back);
+            // Setting the same text again would move the cursor.
+            if talk.get_draft() != draft.as_str() {
+                talk.set_draft(draft.as_str().into());
+            }
+        }
+    }
+
+    pub fn show_newest(&mut self) {
+        self.newest += 1;
+        for talk in self.talks() {
+            talk.set_newest(self.newest);
+        }
+    }
+
+    /// Changes only the lines that differ, so the list keeps its place.
+    pub fn show_lines(&mut self, older: bool) {
+        let Some(chat) = self.current else { return };
+        let friend = self.talks.chat(chat).map(|c| c.name.clone());
+        let friend = friend.unwrap_or_default();
+        let rows = &self.talks.talk(chat).rows;
+        let mut new = view::lines(rows, clock::now(), &chrono::Local);
+        view::roll(&mut new, self.my_name(), &friend, self.compact);
+        if self.listed != Some(chat) {
+            self.listed = Some(chat);
+            self.lines.set_vec(new);
+            return;
+        }
+        let old = self.lines.row_count();
+        let same = |o: usize, n: usize| self.lines.row_data(o).as_ref() == Some(&new[n]);
+        let most = old.min(new.len());
+        let front = (0..most).take_while(|&i| same(i, i)).count();
+        let ends = |i: usize| same(old - 1 - i, new.len() - 1 - i);
+        let back = (0..most - front).take_while(|&i| ends(i)).count();
+        // Between the two, lines are matched from their end, because older ones come in above.
+        let (gone, came) = (old - front - back, new.len() - front - back);
+        let shared = gone.min(came);
+        for i in 0..shared {
+            let (o, n) = (front + gone - 1 - i, front + came - 1 - i);
+            self.lines.set_row_data(o, new[n].clone());
+        }
+        for _ in shared..gone {
+            self.lines.remove(front);
+        }
+        for line in new[front..front + came - shared].iter().rev() {
+            self.lines.insert(front, line.clone());
+        }
+        if older && came > shared {
+            self.grown += 1;
+            for talk in self.talks() {
+                talk.set_above((came - shared) as i32);
+                talk.set_grown(self.grown);
+            }
+        }
+    }
+
+    pub fn older(&mut self) {
+        if let Some(chat) = self.current {
+            let ask = self.talks.older(chat);
+            self.ask(ask);
+            self.show_talk();
+        }
+    }
+
+    pub fn submit(&mut self) {
+        self.keep_draft();
+        if let (Page::Talk, Some(chat)) = (self.page, self.current) {
+            let ask = self.talks.submit(chat);
+            self.ask(ask);
+            self.show_talk();
+        }
+    }
+
+    // ---- the card about a friend
+
+    fn person(&self, window: Which) -> Person<'_> {
+        match window {
+            Which::Main => Person::get(&self.main),
+            Which::Chat => Person::get(&self.chat),
+        }
+    }
+
+    pub fn look_at(&mut self, id: &str, window: Which) {
+        let Some(Item::Chat(chat)) = item(id) else {
+            return;
+        };
+        self.looking = Some((chat, window));
+        self.person(window).set_comparing(false);
+        self.show_person();
+        self.person(window).set_open(true);
+    }
+
+    pub fn compare(&mut self) {
+        if let Some((chat, window)) = self.looking {
+            self.talks.talk(chat).compared = Compared::Idle;
+            self.ask(Ask::Compare(chat));
+            self.person(window).set_comparing(true);
+            self.show_person();
+        }
+    }
+
+    pub fn verify(&mut self, value: &str) {
+        if let Some((chat, _)) = self.looking {
+            let ask = self.talks.verify(chat, value);
+            self.ask(ask);
+            self.show_person();
+        }
+    }
+
+    fn show_person(&mut self) {
+        let Some((id, window)) = self.looking else {
+            return;
+        };
+        let Some(chat) = self.talks.chat(id).cloned() else {
+            return self.person(window).set_open(false);
+        };
+        let talk = self.talks.talk(id);
+        let (value, compared) = (talk.value.clone(), talk.compared);
+        let person = self.person(window);
+        // It was right, so the card shows "verified" instead.
+        if person.get_waiting() && compared == Compared::Idle {
+            person.set_comparing(false);
+        }
+        let playing = view::state(&chat) == "play";
+        person.set_name(chat.name.as_str().into());
+        person.set_initial(view::initial(&chat.name).into());
+        person.set_state(view::state(&chat).into());
+        person.set_standing(view::standing(&chat).into());
+        person.set_message(chat.status.as_str().into());
+        person.set_doing(
+            if playing {
+                view::doing(&chat)
+            } else {
+                "".into()
+            }
+            .into(),
+        );
+        person.set_verified(chat.verified);
+        person.set_shown(view::grouped(&value).into());
+        person.set_outcome(view::compared(compared, &chat.name).into());
+        person.set_waiting(compared == Compared::Waiting);
+    }
+
+    // ---- adding friends
+
+    pub fn invites(&self) -> [Invite<'_>; 2] {
+        [Invite::get(&self.main), Invite::get(&self.chat)]
+    }
+
+    pub fn show_invite(&mut self) {
+        let invitation = self.talks.invitation.as_ref();
+        let expires = invitation.and_then(|i| view::expires(i.expires, clock::now()));
+        let code = invitation.filter(|_| expires.is_some());
+        let code = code.map_or("", |i| &i.code);
+        let asked = match self.page {
+            Page::Request(id) => self.talks.requests.iter().find(|r| r.id == id),
+            _ => None,
+        };
+        let asked = asked.map(|r| view::asked(r.at, &chrono::Local));
+        let answering = matches!(self.page, Page::Request(id) if self.talks.answering(id));
+        let (news, alarming) = match (&self.talks.uncertain, self.talks.no_invitation) {
+            (Some(name), _) => (view::uncertain(name), true),
+            (None, Some(problem)) => (view::no_code(problem), true),
+            _ => {
+                let newest = self.talks.requests.last();
+                let used = |name| format!("{name} used your code. Open their request to answer.");
+                let news = newest.map(|r| used(&r.name)).unwrap_or_default();
+                (news, false)
+            }
+        };
+        for invite in self.invites() {
+            invite.set_code(code.into());
+            invite.set_shown(view::grouped(code).into());
+            invite.set_expires(expires.as_deref().unwrap_or_default().into());
+            invite.set_news(news.as_str().into());
+            invite.set_alarming(alarming);
+            invite.set_asked(asked.as_deref().unwrap_or_default().into());
+            invite.set_answering(answering);
+            invite.set_waiting(self.talks.joining == Joining::Waiting);
+            invite.set_problem(view::joining(self.talks.joining).into());
+        }
+        if expires.is_some() && !self.counting {
+            self.counting = true;
+            later(Duration::from_secs(1), |app| {
+                app.counting = false;
+                app.show_invite();
+            });
+        }
+    }
+
+    pub fn invite(&mut self) {
+        let ask = self.talks.invite();
+        self.ask(ask);
+        self.show_invite();
+    }
+
+    pub fn join_with(&mut self, code: &str) {
+        let ask = self.talks.join(code);
+        self.ask(ask);
+        self.show_invite();
+    }
+
+    pub fn answer(&mut self, accept: bool) {
+        if let Page::Request(request) = self.page {
+            let ask = self.talks.answer(request, accept);
+            self.ask(ask);
+            self.show_invite();
+        }
+    }
+
+    // ---- settings
+
+    pub fn choose(&mut self, what: &str, value: i32) {
+        match what {
+            "layout" => self.choose_layout(value.clamp(1, 2)),
+            "zoom" => {
+                self.zoom = value.clamp(100, 200);
+                for options in self.options() {
+                    options.set_zoom(self.zoom);
+                }
+                show_scale(self);
+            }
+            "compact" => {
+                self.compact = value == 1;
+                self.show_talk();
+                self.show_lines(false);
+            }
+            "dark" => {
+                Skin::get(&self.main).set_dark(value == 1);
+                Skin::get(&self.chat).set_dark(value == 1);
+            }
+            "part" => {
+                for options in self.options() {
+                    options.set_part(value);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_leads_to_its_chat_or_request() {
+        assert_eq!(item("c12"), Some(Item::Chat(ChatId(12))));
+        assert_eq!(item("r3"), Some(Item::Request(RequestId(3))));
+        for odd in ["", "c", "x1", "c-1", "é1", "r1a"] {
+            assert_eq!(item(odd), None, "{odd}");
+        }
+    }
+}

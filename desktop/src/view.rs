@@ -1,0 +1,625 @@
+//! Turns what the window knows into what it shows.
+
+use crate::clock::Moment;
+use crate::link::{
+    Body, Chat, CodeProblem, Connection, Delivery, Presence, Problem, ProfileProblem, Row,
+};
+use crate::talks::{Compared, Joining, Talk, Talks, Trouble};
+use crate::{ChatItem, Line};
+use chrono::TimeZone;
+use slint::StyledText;
+
+/// A pause of this many seconds gets a new time in the conversation.
+const PAUSE: i64 = 5 * 60;
+
+/// "play", "online" or "offline"
+pub fn state(chat: &Chat) -> &'static str {
+    match chat.presence {
+        Presence::Offline | Presence::Reconnecting => "offline",
+        _ if chat.playing.is_some() => "play",
+        Presence::Online => "online",
+    }
+}
+
+pub fn doing(chat: &Chat) -> String {
+    match (&chat.playing, chat.presence) {
+        (_, Presence::Offline) => "offline".into(),
+        (_, Presence::Reconnecting) => "reconnecting".into(),
+        (Some(playing), _) => format!("{}, {}", playing.game, duration(playing.minutes)),
+        (None, _) if !chat.status.is_empty() => chat.status.clone(),
+        (None, Presence::Online) => "online".into(),
+    }
+}
+
+/// Whether they are there, for their card.
+pub fn standing(chat: &Chat) -> &'static str {
+    match chat.presence {
+        Presence::Online => "Online",
+        Presence::Reconnecting => "Reconnecting",
+        Presence::Offline => "Offline",
+    }
+}
+
+fn duration(minutes: u32) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+/// Stands in for a missing picture.
+pub fn initial(name: &str) -> String {
+    let first = name.trim().chars().next();
+    first
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_default()
+}
+
+/// The orders of the list. The first is the one core gives.
+pub const ORDERS: [&str; 3] = ["Newest first", "Online first", "By name"];
+
+/// Requests first, then the chats.
+pub fn list(talks: &Talks, find: &str, order: &str) -> Vec<ChatItem> {
+    let find = find.trim().to_lowercase();
+    let wanted = |name: &str| name.to_lowercase().contains(&find);
+    let requests = talks.requests.iter().map(|r| ChatItem {
+        id: format!("r{}", r.id.0).into(),
+        name: r.name.as_str().into(),
+        initial: initial(&r.name).into(),
+        state: "asks".into(),
+        doing: "wants to be friends".into(),
+        brief: "asks".into(),
+        ..Default::default()
+    });
+    let chats = talks.chats.iter().map(|c| ChatItem {
+        id: format!("c{}", c.id.0).into(),
+        name: c.name.as_str().into(),
+        initial: initial(&c.name).into(),
+        state: state(c).into(),
+        doing: doing(c).into(),
+        brief: match (&c.playing, state(c)) {
+            (Some(playing), "play") => playing.game.as_str().into(),
+            (_, state) => state.into(),
+        },
+        unread: i32::try_from(c.unread).unwrap_or(i32::MAX),
+    });
+    let mut chats: Vec<_> = chats.collect();
+    // Sorting keeps the order of equal rows.
+    if order == ORDERS[1] {
+        chats.sort_by_key(|c| c.state == "offline");
+    } else if order == ORDERS[2] {
+        chats.sort_by_cached_key(|c| c.name.to_lowercase());
+    }
+    let all = requests.chain(chats);
+    all.filter(|f| wanted(&f.name)).collect()
+}
+
+/// The conversation as lines, with one for each new day. "Delivered" is marked once, at my newest
+/// message. Whatever isn't delivered is always marked.
+pub fn lines(rows: &[Row], now: i64, zone: &impl TimeZone) -> Vec<Line> {
+    let newest = rows.iter().rposition(|r| matches!(r.body, Body::Mine(..)));
+    let now = Moment::new(zone, now);
+    let mut lines = Vec::with_capacity(rows.len() + 8);
+    let mut before: Option<Moment> = None;
+    for (i, row) in rows.iter().enumerate() {
+        let at = row.at.and_then(|at| Moment::new(zone, at));
+        let mut first = false;
+        if let Some(at) = at {
+            if before.is_none_or(|b| !b.is_same_day(at)) {
+                lines.push(Line {
+                    kind: "day".into(),
+                    label: at.day(now).into(),
+                    ..Default::default()
+                });
+                first = true;
+            }
+            first |= before.is_none_or(|b| at.seconds_since(b) >= PAUSE);
+            before = Some(at);
+        }
+        let (text, mine, delivery) = match &row.body {
+            Body::Theirs(text) => (text, false, None),
+            Body::Mine(text, delivery) => (text, true, Some(*delivery)),
+            Body::Unreadable => {
+                lines.push(Line {
+                    kind: "lost".into(),
+                    label: "This message can't be read.".into(),
+                    ..Default::default()
+                });
+                continue;
+            }
+        };
+        let (mark, note) = match delivery {
+            Some(Delivery::Sending) => ("sending", ""),
+            Some(Delivery::Delivered) if newest == Some(i) => ("delivered", ""),
+            Some(Delivery::Unconfirmed) => ("", "Not confirmed. It may have arrived."),
+            Some(Delivery::Mismatched) => {
+                ("", "Not confirmed. The saved confirmation doesn't match.")
+            }
+            _ => ("", ""),
+        };
+        lines.push(Line {
+            kind: "text".into(),
+            // Plain text only: a message must never be read as markup.
+            text: StyledText::from_plain_text(text),
+            label: text.as_str().into(),
+            clock: at.map(Moment::time).unwrap_or_default().into(),
+            mark: mark.into(),
+            note: note.into(),
+            mine,
+            first,
+            ..Default::default()
+        });
+    }
+    lines
+}
+
+/// Says who wrote each message, and groups them into runs.
+pub fn roll(lines: &mut [Line], me: &str, friend: &str, compact: bool) {
+    // Who wrote last, unless a new day came after it.
+    let mut last = None;
+    for (i, line) in lines.iter_mut().enumerate() {
+        if line.kind != "text" {
+            last = None;
+            line.space = if i == 0 { 6.0 } else { 12.0 };
+            continue;
+        }
+        line.name = if line.mine { me } else { friend }.into();
+        line.first |= last != Some(line.mine);
+        line.space = match (line.first, compact) {
+            (true, false) => 12.0,
+            (true, true) => 7.0,
+            (false, false) => 2.0,
+            (false, true) => 0.0,
+        };
+        last = Some(line.mine);
+    }
+}
+
+/// How long my code still works. `None` once it is over. Both times are in UTC seconds.
+pub fn expires(at: i64, now: i64) -> Option<String> {
+    let left = at.saturating_sub(now);
+    (left > 0).then(|| format!("Expires in {}:{:02}", left / 60, left % 60))
+}
+
+/// When somebody used my code, if that is known.
+pub fn asked(at: i64, zone: &impl TimeZone) -> String {
+    Moment::new(zone, at).map_or("Used your code".into(), |at| {
+        format!("Used your code at {}", at.time())
+    })
+}
+
+fn why(problem: Problem) -> &'static str {
+    match problem {
+        Problem::NotConnected => "There is no connection.",
+        Problem::Empty => "Enter some text first.",
+        Problem::TooLong => "The text is too long. Please split it.",
+        Problem::DiskFull => "The disk is full.",
+        Problem::StorageBusy => "Saving takes longer than usual. Please try again.",
+        Problem::StorageUnavailable => "The files with your messages can't be reached.",
+        Problem::KeysUnavailable => {
+            "The key for your messages can't be reached. Unlock your computer's password store."
+        }
+        Problem::OlderHistory => {
+            "An older version of Damson saved them, and this one can't read them."
+        }
+        Problem::NewerHistory => "A newer version of Damson saved them. Please update.",
+        Problem::IncompleteHistory => "Some of the files with your messages are missing.",
+        Problem::DamagedRecord => "The saved message is damaged, so it won't be sent.",
+    }
+}
+
+/// What stands above the text field when something is wrong, and what one can do about it.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct Notice {
+    pub headline: &'static str,
+    pub detail: String,
+    pub action: &'static str,
+}
+
+pub const GO_ONLINE: &str = "Go Online";
+pub const TRY_NOW: &str = "Try Now";
+
+/// Whatever needs an answer comes first, then what keeps messages from going out.
+pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) -> Notice {
+    let say = |headline, detail: &str, action| Notice {
+        headline,
+        detail: detail.into(),
+        action,
+    };
+    if broken {
+        return say(
+            "Damson has to be restarted",
+            "Saved messages are safe. Copy the text you haven't sent.",
+            "",
+        );
+    }
+    if talk.checking() {
+        return say(
+            "Checking",
+            "Damson is making sure that your message was saved. You can keep writing.",
+            "",
+        );
+    }
+    match talk.trouble() {
+        Some(Trouble::Sending(problem)) => {
+            let detail = format!("{} Your text is still here.", why(problem));
+            return say("Not sent", &detail, "");
+        }
+        Some(Trouble::Receiving(problem)) => {
+            let headline = "A message can't be received";
+            let detail = format!("{} It isn't confirmed to {}.", why(problem), chat.name);
+            return say(headline, &detail, "");
+        }
+        _ => {}
+    }
+    match (connection, chat.presence) {
+        (Connection::Offline, _) => {
+            return say("You are offline", "You can keep writing.", GO_ONLINE);
+        }
+        (Connection::Online, Presence::Reconnecting) => {
+            let detail = "Trying again. You can keep writing.";
+            return say("Connection lost", detail, TRY_NOW);
+        }
+        _ => {}
+    }
+    match talk.trouble() {
+        Some(Trouble::History(problem)) => say("Messages can't be shown", why(problem), ""),
+        _ => Notice::default(),
+    }
+}
+
+/// Whether a text can go out right now.
+pub fn ready(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) -> bool {
+    !broken && connection == Connection::Online && state(chat) != "offline" && !talk.saving()
+}
+
+pub fn connection(connection: Connection) -> &'static str {
+    match connection {
+        Connection::Offline => "Offline",
+        Connection::Online => "Online",
+    }
+}
+
+pub fn profile_problem(problem: ProfileProblem) -> &'static str {
+    match problem {
+        ProfileProblem::InUse => "This profile is open in another Damson window.",
+        ProfileProblem::NameNotValid => {
+            "This name can't be used. It can have up to 32 characters, and no invisible ones."
+        }
+        ProfileProblem::DiskFull => "The disk is full.",
+        ProfileProblem::StorageUnavailable => "The files of this profile can't be reached.",
+        ProfileProblem::KeysUnavailable => {
+            "The key of this profile can't be reached. Unlock your computer's password store."
+        }
+        ProfileProblem::OlderHistory => {
+            "An older version of Damson saved this profile, and this one can't read it."
+        }
+        ProfileProblem::NewerHistory => {
+            "A newer version of Damson saved this profile. Please update."
+        }
+        ProfileProblem::IncompleteHistory => "Some of the files of this profile are missing.",
+    }
+}
+
+/// Why there is no code.
+pub fn no_code(problem: Problem) -> String {
+    format!("There is no code. {}", why(problem))
+}
+
+/// What became of the request I sent with somebody's code, if it needs saying.
+pub fn joining(joining: Joining) -> &'static str {
+    match joining {
+        Joining::Failed(CodeProblem::NotValid) => {
+            "This code doesn't work. It may be mistyped, expired or used. Ask for a new one."
+        }
+        Joining::Failed(CodeProblem::Declined) => "Your request was declined.",
+        Joining::Failed(CodeProblem::Uncertain) => {
+            "It isn't certain that both sides saved the friendship. If your friend doesn't \
+             appear in your list, ask for a new code."
+        }
+        Joining::Idle | Joining::Waiting => "",
+    }
+}
+
+/// When it isn't known whether my answer to a request was saved on both sides.
+pub fn uncertain(name: &str) -> String {
+    format!(
+        "It isn't certain that you and {name} both saved the friendship. If they don't appear in \
+         your list, send them a new code."
+    )
+}
+
+/// What came of comparing values with a friend.
+pub fn compared(compared: Compared, name: &str) -> String {
+    match compared {
+        Compared::Idle => String::new(),
+        Compared::Incomplete => {
+            format!("Enter all 64 characters that {name} reads to you: digits and letters to F.")
+        }
+        Compared::Own => {
+            format!("These are your own characters. Enter the ones that {name} reads to you.")
+        }
+        Compared::Waiting => "Comparing".into(),
+        Compared::Different => format!(
+            "They don't match. Compare them again. If they still differ, somebody else may be in \
+             between you and {name}, so don't trust this chat."
+        ),
+    }
+}
+
+/// A code or a value in groups of four, so it can be read out.
+pub fn grouped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 5 / 4);
+    for (i, letter) in text.chars().enumerate() {
+        if i > 0 && i % 4 == 0 {
+            out.push(' ');
+        }
+        out.push(letter);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::link::{Ask, ChatId, Playing, Request, RequestId, RowId, Tell};
+
+    const NOW: i64 = 1_798_145_400;
+
+    fn rows(list: &[(i64, Body)]) -> Vec<Row> {
+        let row = |(i, (at, body)): (usize, &(i64, Body))| Row {
+            id: RowId(i as u64),
+            at: Some(NOW + at),
+            body: body.clone(),
+        };
+        list.iter().enumerate().map(row).collect()
+    }
+
+    fn theirs() -> Body {
+        Body::Theirs("a".into())
+    }
+
+    fn mine(state: Delivery) -> Body {
+        Body::Mine("b".into(), state)
+    }
+
+    /// What is said besides the messages themselves.
+    fn marks(rows: &[Row]) -> Vec<String> {
+        let mut all = vec![];
+        for line in lines(rows, NOW, &chrono::Utc) {
+            if line.kind != "text" {
+                all.push(line.label.to_string());
+            }
+            let marks = [&line.mark, &line.note];
+            all.extend(
+                marks
+                    .iter()
+                    .filter(|m| !m.is_empty())
+                    .map(ToString::to_string),
+            );
+        }
+        all
+    }
+
+    /// The first messages of runs, with the writer and the time.
+    fn firsts(rows: &[Row]) -> Vec<(bool, String, String)> {
+        let mut lines = lines(rows, NOW, &chrono::Utc);
+        roll(&mut lines, "Me", "Alpha", false);
+        let said = lines.iter().filter(|l| l.kind == "text");
+        said.map(|l| (l.first, l.name.to_string(), l.clock.to_string()))
+            .collect()
+    }
+
+    fn run(first: bool, name: &str, clock: &str) -> (bool, String, String) {
+        (first, name.into(), clock.into())
+    }
+
+    #[test]
+    fn a_run_ends_with_the_writer_the_day_or_a_pause() {
+        let day = 24 * 3600;
+        let rows = rows(&[
+            (-day, theirs()),
+            (0, theirs()),
+            (1, theirs()),
+            (2, mine(Delivery::Unconfirmed)),
+            (3, mine(Delivery::Delivered)),
+            (900, mine(Delivery::Delivered)),
+        ]);
+        assert_eq!(
+            firsts(&rows),
+            [
+                run(true, "Alpha", "8:50 PM"),
+                run(true, "Alpha", "8:50 PM"),
+                run(false, "Alpha", "8:50 PM"),
+                run(true, "Me", "8:50 PM"),
+                run(false, "Me", "8:50 PM"),
+                run(true, "Me", "9:05 PM"),
+            ]
+        );
+    }
+
+    #[test]
+    fn whatever_is_not_delivered_stays_marked() {
+        let rows = rows(&[
+            (0, mine(Delivery::Unconfirmed)),
+            (1, mine(Delivery::Mismatched)),
+            (2, mine(Delivery::Delivered)),
+            (3, mine(Delivery::Delivered)),
+            (4, theirs()),
+        ]);
+        let marks = marks(&rows);
+        assert_eq!(marks.len(), 4, "{marks:?}");
+        assert!(marks[1].starts_with("Not confirmed"));
+        assert!(marks[2].starts_with("Not confirmed"));
+        assert_eq!(marks[3], "delivered");
+        let sending = self::rows(&[(0, mine(Delivery::Sending))]);
+        assert_eq!(self::marks(&sending), ["Today", "sending"]);
+    }
+
+    #[test]
+    fn each_day_is_named_once() {
+        let day = 24 * 3600;
+        let rows = rows(&[
+            (-day, theirs()),
+            (0, theirs()),
+            (60, theirs()),
+            (900, theirs()),
+        ]);
+        assert_eq!(marks(&rows), ["Yesterday", "Today"]);
+    }
+
+    #[test]
+    fn a_damaged_message_keeps_its_place() {
+        let mut rows = rows(&[(0, theirs()), (0, Body::Unreadable), (0, theirs())]);
+        rows[1].at = None;
+        let lines = lines(&rows, NOW, &chrono::Utc);
+        let kinds: Vec<_> = lines.iter().map(|l| l.kind.as_str()).collect();
+        assert_eq!(kinds, ["day", "text", "lost", "text"]);
+    }
+
+    #[test]
+    fn impossible_times_are_left_out() {
+        let mut rows = rows(&[(0, theirs()), (0, theirs())]);
+        rows[0].at = Some(i64::MAX);
+        rows[1].at = Some(i64::MIN);
+        assert!(marks(&rows).is_empty());
+        assert_eq!(firsts(&rows)[0], run(true, "Alpha", ""));
+    }
+
+    #[test]
+    fn a_code_counts_down_and_ends() {
+        assert_eq!(expires(NOW + 899, NOW).unwrap(), "Expires in 14:59");
+        assert_eq!(expires(NOW + 5, NOW).unwrap(), "Expires in 0:05");
+        assert_eq!(expires(NOW, NOW), None);
+        assert_eq!(expires(i64::MIN, i64::MAX), None);
+        assert!(expires(i64::MAX, i64::MIN).is_some());
+    }
+
+    #[test]
+    fn a_huge_count_of_unread_messages_stays_positive() {
+        let mut talks = Talks::default();
+        talks.chats = vec![chat(1, "Alpha", Presence::Offline, None)];
+        talks.chats[0].unread = u32::MAX;
+        assert_eq!(list(&talks, "", "")[0].unread, i32::MAX);
+    }
+
+    fn chat(id: u64, name: &str, presence: Presence, game: Option<&str>) -> Chat {
+        Chat {
+            id: ChatId(id),
+            name: name.into(),
+            presence,
+            playing: game.map(|game| Playing {
+                game: game.into(),
+                minutes: 72,
+            }),
+            status: String::new(),
+            verified: false,
+            typing: false,
+            unread: 0,
+        }
+    }
+
+    #[test]
+    fn a_game_shows_only_while_the_friend_can_be_reached() {
+        let mut talks = Talks::default();
+        talks.chats = vec![
+            chat(1, "Alpha", Presence::Online, Some("Game One")),
+            chat(2, "Bravo", Presence::Reconnecting, Some("Game One")),
+        ];
+        let shown = list(&talks, "", "");
+        assert_eq!(shown[0].brief, "Game One");
+        assert_eq!(shown[1].brief, "offline");
+        assert_eq!(shown[1].doing, "reconnecting");
+    }
+
+    #[test]
+    fn requests_come_first_and_the_order_of_the_chats_stays() {
+        let mut talks = Talks::default();
+        talks.chats = vec![
+            chat(1, "Delta", Presence::Offline, None),
+            chat(2, "Bravo", Presence::Offline, None),
+            chat(3, "alpha", Presence::Online, Some("Game One")),
+            chat(4, "Charlie", Presence::Online, None),
+        ];
+        talks.requests = vec![Request {
+            id: RequestId(1),
+            name: "Echo".into(),
+            at: NOW,
+        }];
+        let names = |find: &str, order: &str| -> Vec<String> {
+            let found = list(&talks, find, order);
+            found.iter().map(|f| f.name.to_string()).collect()
+        };
+        let all = ["Echo", "Delta", "Bravo", "alpha", "Charlie"];
+        assert_eq!(names("", ORDERS[0]), all);
+        assert_eq!(names(" DEL", ""), ["Delta"]);
+        assert_eq!(names("ch", ""), ["Echo", "Charlie"]);
+        let online = ["Echo", "alpha", "Charlie", "Delta", "Bravo"];
+        assert_eq!(names("", ORDERS[1]), online);
+        let named = ["Echo", "alpha", "Bravo", "Charlie", "Delta"];
+        assert_eq!(names("", ORDERS[2]), named);
+        assert_eq!(list(&talks, "alpha", "")[0].doing, "Game One, 1 h 12 min");
+        assert_eq!(list(&talks, "delta", "")[0].doing, "offline");
+    }
+
+    #[test]
+    fn a_notice_names_what_needs_an_answer_first() {
+        let friend = |presence| chat(1, "Alpha", presence, None);
+        let (there, lost) = (friend(Presence::Online), friend(Presence::Reconnecting));
+        let id = there.id;
+        let mut talks = Talks::default();
+        let (on, off) = (Connection::Online, Connection::Offline);
+        let quiet = Notice::default();
+        assert_eq!(notice(false, on, &there, talks.talk(id)), quiet);
+        assert_eq!(notice(false, off, &there, talks.talk(id)).action, GO_ONLINE);
+        assert_eq!(notice(false, on, &lost, talks.talk(id)).action, TRY_NOW);
+        assert_eq!(notice(false, off, &lost, talks.talk(id)).action, GO_ONLINE);
+        let why = Problem::KeysUnavailable;
+        talks.hear(Tell::NoHistory { chat: id, why });
+        let headline = |talks: &mut Talks, c, chat| notice(false, c, chat, talks.talk(id)).headline;
+        assert_eq!(headline(&mut talks, on, &there), "Messages can't be shown");
+        assert_eq!(headline(&mut talks, on, &lost), "Connection lost");
+        let why = Some(Problem::DiskFull);
+        talks.hear(Tell::NotReceived { chat: id, why });
+        let received = "A message can't be received";
+        assert_eq!(headline(&mut talks, off, &lost), received);
+        talks.talk(id).write("a".into());
+        let Some(Ask::Send { chat, ticket, .. }) = talks.submit(id) else {
+            panic!("not sent");
+        };
+        talks.hear(Tell::Checking { chat, ticket });
+        assert_eq!(headline(&mut talks, on, &there), "Checking");
+        let why = Problem::DiskFull;
+        talks.hear(Tell::Refused { chat, ticket, why });
+        assert_eq!(headline(&mut talks, on, &there), "Not sent");
+        let broken = notice(true, on, &there, talks.talk(id));
+        assert_eq!(broken.headline, "Damson has to be restarted");
+    }
+
+    #[test]
+    fn nothing_goes_out_without_both_connections() {
+        let mut talks = Talks::default();
+        let talk = talks.talk(ChatId(1));
+        let mut friend = chat(1, "Alpha", Presence::Online, None);
+        assert!(ready(false, Connection::Online, &friend, talk));
+        assert!(!ready(true, Connection::Online, &friend, talk));
+        assert!(!ready(false, Connection::Offline, &friend, talk));
+        friend.presence = Presence::Reconnecting;
+        assert!(!ready(false, Connection::Online, &friend, talk));
+    }
+
+    #[test]
+    fn a_code_is_shown_in_groups_of_four() {
+        assert_eq!(grouped(""), "");
+        assert_eq!(grouped("0a1b"), "0a1b");
+        assert_eq!(grouped("0a1b2c3d4e"), "0a1b 2c3d 4e");
+    }
+
+    #[test]
+    fn a_name_of_any_kind_gives_an_initial() {
+        assert_eq!(initial("alpha"), "A");
+        assert_eq!(initial(" \u{436}\u{443}\u{43a}"), "\u{416}");
+        assert_eq!(initial(""), "");
+    }
+}

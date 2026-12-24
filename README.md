@@ -1,8 +1,30 @@
 # Damson
 
-Damson is a desktop messenger for gaming friends, currently in development.
-This repository contains the Rust libraries behind direct messaging.
-There is no desktop release yet.
+Damson is a desktop messenger for gaming friends. The current macOS
+prototype supports private text conversations between profiles on
+one computer. It works without a hosted account.
+
+## Desktop app
+
+Build and run the [desktop app](desktop/src/main.rs) with
+`cargo run --locked --release --manifest-path desktop/Cargo.toml`.
+See [build requirements](CONTRIBUTING.md#build-and-test).
+
+Each window group uses one local profile. Choose **Open Another Profile**
+from the profile menu to start another instance. Friends connect through
+**Add Friend**. Invitation codes expire after 15 minutes or one acceptance.
+A display name alone cannot identify someone. Compare verification values
+over a trusted channel.
+
+The app keeps friendships and encrypted history on this Mac. Profile keys
+are held in Keychain. Anyone able to open a profile in the same macOS
+account can read its conversations. There is no account recovery or
+backup service. Use disposable profiles and avoid sensitive information.
+
+Messages can be sent while both friends are online. A check mark means
+the other app saved the message and this app saved its receipt.
+If confirmation is missing, the message may have arrived. Reconnecting
+does not send it again.
 
 ## Messaging core
 
@@ -26,7 +48,7 @@ signing key. The TLS 1.3 handshake requires X25519MLKEM768, and messages
 use AES-256-GCM. Pairing uses a fresh invitation key. The requester
 discloses a public key and display name to the inviter before approval.
 
-Use disposable profiles. The separate prearranged certificate API exposes
+The separate prearranged certificate API exposes
 the listening certificate to a connecting peer before authentication.
 
 ## Development

@@ -1,0 +1,71 @@
+// A card about a friend. It opens beside whatever was clicked, in every part of the window.
+import { Mine, Person, Skin } from "shared.slint";
+import { Label, Line1, Portrait, TextButton } from "parts.slint";
+import { Paragraph } from "head.slint";
+
+// Each of us has a value and enters the one of the other.
+component Compare inherits VerticalLayout {
+    spacing: 8px;
+    Rectangle { height: 1px; background: Skin.line; }
+    Paragraph { text: "Read these to each other in a call or in person, not in this chat. Yours and theirs are different."; }
+    Label { height: 15px; text: "Read this to " + Person.name; font-weight: 700; overflow: elide; }
+    Text { text: Person.shown == "" ? "…" : Person.shown; font-size: 15px; color: Skin.text; wrap: word-wrap; accessible-role: text; accessible-label: "Your value: " + Person.shown; }
+    Label { height: 15px; text: "What " + Person.name + " reads to you"; font-weight: 700; overflow: elide; }
+    theirs := Line1 { tall: true; hint: "64 characters, with or without spaces"; label: "What your friend reads to you"; }
+    if Person.outcome != "": Paragraph { text: Person.outcome; color: Person.waiting ? Skin.dim : Skin.problem; }
+    HorizontalLayout {
+        spacing: 6px; alignment: start;
+        TextButton { label: "Compare"; on: true; enabled: theirs.text != "" && Person.shown != "" && !Person.waiting; clicked => { Person.verify(theirs.text); } }
+        TextButton { label: "Close"; clicked => { Person.comparing = false; } }
+    }
+}
+
+component Card inherits Rectangle {
+    width: 288px;
+    height: all.preferred-height;
+    background: Skin.field;
+    border-width: 1px;
+    border-color: Skin.dim;
+    border-radius: 8px;
+    accessible-role: groupbox;
+    accessible-label: Person.name;
+    // Clicks on the card stay here.
+    TouchArea { }
+    all := VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        Rectangle {
+            height: 64px;
+            Portrait { x: 0px; y: 0px; width: 64px; height: 64px; rim: 3px; border-radius: 6px; initial: Person.initial; state: Person.state; }
+            Label { x: 78px; y: 6px; height: 24px; width: parent.width - 78px; text: Person.name; font-size: 18px; font-weight: 700; overflow: elide; }
+            Label { x: 78px; y: 34px; height: 17px; width: parent.width - 78px; text: Person.standing + (Person.verified ? ", verified" : ""); color: Skin.dim; overflow: elide; }
+        }
+        if Person.message != "": Text { text: Person.message; color: Skin.text; font-size: 13px; wrap: word-wrap; }
+        if Person.doing != "": Label { height: 17px; text: Person.doing; color: Skin.play; overflow: elide; }
+        if Person.comparing: Compare { }
+        if !Person.comparing: HorizontalLayout {
+            spacing: 6px; alignment: start;
+            TextButton { label: "Message"; on: true; clicked => { Person.open = false; Person.do("Write"); } }
+            TextButton { label: Person.verified ? "Verify Again…" : "Verify…"; clicked => { Person.compare(); } }
+            if Person.state == "offline" && Mine.standing == "Online": TextButton { label: "Connect Again"; clicked => { Person.do("Connect Again"); } }
+        }
+    }
+}
+
+export component PersonLayer inherits Rectangle {
+    if Person.open: TouchArea {
+        clicked => { Person.open = false; }
+        pointer-event(event) => { if event.button == PointerEventButton.right && event.kind == PointerEventKind.down { Person.open = false; } }
+    }
+    if Person.open: keys := FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape { Person.open = false; return accept; }
+            reject
+        }
+        card := Card {
+            x: max(6px, min(Person.x, parent.width - self.width - 6px));
+            y: max(34px, min(Person.y, parent.height - self.height - 6px));
+        }
+    }
+}

@@ -1,0 +1,185 @@
+//! Damson's desktop window. `runtime` does the work behind it on its own thread.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod app;
+mod art;
+mod clock;
+mod dock;
+mod link;
+mod runtime;
+mod talks;
+mod view;
+mod windows;
+
+use app::{APP, App, Item, Page, item, soon, with_app};
+use link::Ask;
+use slint::winit_030::WinitWindowAccessor;
+use slint::{ComponentHandle, Global, ModelRc, VecModel};
+use std::rc::Rc;
+use windows::{Which, center, finish, listen, show_scale};
+
+slint::include_modules!();
+
+fn connect_art(art: Art) {
+    let pixels = |size: f32, scale: f32| (size * scale).round().max(0.0) as u32;
+    art.on_logo(move |size, scale| art::logo(pixels(size, scale)));
+    art.on_person(move |size, scale| art::person(pixels(size, scale)));
+}
+
+/// Called on core's thread after each message. If the window is busy, it is told again.
+fn wake() {
+    let _ = slint::invoke_from_event_loop(|| {
+        let busy = APP.with(|app| app.try_borrow_mut().is_err());
+        if busy {
+            wake();
+        } else {
+            with_app(App::listen_to_core);
+        }
+    });
+}
+
+fn connect_invite(invite: Invite) {
+    invite.on_create(|| with_app(App::invite));
+    invite.on_revoke(|| with_app(|app| app.ask(Ask::Revoke)));
+    invite.on_join(|code| with_app(|app| app.join_with(&code)));
+    invite.on_answer(|accept| with_app(|app| app.answer(accept)));
+}
+
+fn fill_about(about: About) {
+    const OTHERS: &str = "Slint draws the window. GNU General Public License, version 3.\n\
+        Swash and Parley Engine shape and draw the text. Apache License 2.0 or MIT License.\n\
+        Scada is the typeface. SIL Open Font License 1.1.";
+    let paragraphs = |text: &str| {
+        let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        ModelRc::from(Rc::new(lines.map(Into::into).collect::<VecModel<_>>()))
+    };
+    about.set_version(env!("CARGO_PKG_VERSION").into());
+    about.set_license(paragraphs(include_str!("../../LICENSE")));
+    about.set_others(paragraphs(OTHERS));
+}
+
+fn connect_talk(talk: Talk, lines: &Rc<VecModel<Line>>) {
+    talk.set_lines(ModelRc::from(Rc::clone(lines)));
+    talk.on_submit(|| with_app(App::submit));
+    talk.on_typed(|draft, from, to, cursor| {
+        with_app(|app| app.typed(&draft, (from, to), cursor));
+    });
+    talk.on_split_or_join(|| soon(App::split_or_join));
+    talk.on_grab(|| with_app(App::grab_talk));
+    talk.on_older(|| soon(App::older));
+    talk.on_looked(|| soon(App::look));
+    talk.on_back(|| soon(|app| app.show_page(Page::Talk)));
+    talk.on_help(|what| soon(move |app| app.help(&what)));
+    talk.on_do(|what| {
+        soon(move |app| {
+            if let Some(chat) = app.current {
+                app.friend(chat, &what);
+            }
+        });
+    });
+}
+
+fn connect_person(person: Person, window: Which) {
+    person.on_look(move |id| soon(move |app| app.look_at(&id, window)));
+    person.on_compare(|| soon(App::compare));
+    person.on_verify(|value| soon(move |app| app.verify(&value)));
+    person.on_do(|what| {
+        soon(move |app| {
+            if let Some((chat, _)) = app.looking {
+                app.friend(chat, &what);
+            }
+        });
+    });
+}
+
+/// Both windows have the same title bar, so they share its connections.
+macro_rules! connect_band {
+    ($window:expr, $which:expr) => {
+        $window.on_grab(|| with_app(|app| app.grab($which)));
+        $window.on_minimize(|| with_app(|app| app.window($which).set_minimized(true)));
+        $window.on_maximize(|| with_app(|app| app.maximize($which)));
+    };
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let selector = slint::BackendSelector::new()
+        .backend_name("winit".into())
+        // Sharp text only exists in the drawing done by the processor.
+        .renderer_name("software".into());
+    selector.select()?;
+    let (main, chat) = (MainWindow::new()?, ChatWindow::new()?);
+    let (list, lines) = (Rc::default(), Rc::default());
+    main.set_chats(ModelRc::from(Rc::clone(&list)));
+    connect_art(Art::get(&main));
+    connect_art(Art::get(&chat));
+    connect_talk(Talk::get(&main), &lines);
+    connect_talk(Talk::get(&chat), &lines);
+    connect_invite(Invite::get(&main));
+    connect_invite(Invite::get(&chat));
+    connect_person(Person::get(&main), Which::Main);
+    connect_person(Person::get(&chat), Which::Chat);
+    Start::get(&main).on_create(|name| with_app(|app| app.create_profile(&name)));
+    Start::get(&main).on_pick(|id| with_app(|app| app.open_profile(&id)));
+    Mine::get(&main).on_do(|what| soon(move |app| app.my_menu(&what)));
+    Question::get(&main).on_yes(|| soon(App::finish));
+    fill_about(About::get(&main));
+    fill_about(About::get(&chat));
+    connect_band!(main, Which::Main);
+    connect_band!(chat, Which::Chat);
+    main.on_add(|| soon(|app| app.show_page(Page::Add)));
+    main.on_shut(|| soon(App::quit));
+    chat.on_shut(|| soon(App::close_chat));
+    main.on_pick(|id| with_app(|app| app.pick(&id)));
+    main.on_step(|by| with_app(|app| app.step(by)));
+    main.on_settings(|| soon(App::settings));
+    main.set_orders(ModelRc::from(view::ORDERS.map(Into::into)));
+    main.set_order(view::ORDERS[0].into());
+    main.on_sort(|order| soon(move |app| app.sort(&order)));
+    main.on_friend(|id, what| {
+        soon(move |app| {
+            if let Some(Item::Chat(chat)) = item(&id) {
+                app.friend(chat, &what);
+            }
+        });
+    });
+    for options in [Options::get(&main), Options::get(&chat)] {
+        options.on_choose(|what, value| soon(move |app| app.choose(&what, value)));
+    }
+    main.on_search(|find| {
+        with_app(|app| app.search(&find));
+    });
+    main.window().on_close_requested(|| {
+        soon(App::quit);
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+    chat.window().on_close_requested(|| {
+        soon(App::close_chat);
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+    listen(main.window(), Which::Main);
+    listen(chat.window(), Which::Chat);
+
+    main.show()?;
+    let core = runtime::start(wake);
+    APP.set(Some(App::new(main, chat, list, lines, core)));
+    with_app(App::listen_to_core);
+    soon(|app| {
+        show_scale(app);
+        center(app);
+        app.main.window().with_winit_window(finish);
+    });
+    slint::run_event_loop_until_quit()?;
+    APP.set(None);
+    Ok(())
+}
+
+fn main() {
+    if let Err(error) = run() {
+        // The reason can name files of this computer, so only development builds show it.
+        if cfg!(debug_assertions) {
+            eprintln!("{error}");
+        }
+        eprintln!("Damson can't open its window on this computer.");
+        std::process::exit(1);
+    }
+}
