@@ -15,6 +15,16 @@ The default [SQLite adapter](src/sqlite.rs) requires a caller-supplied
 record protection implementation. Disable the `sqlite` feature to use
 the delivery logic without SQLite.
 
+## Local transport
+
+[`damson-transport`](transport/src/lib.rs) provides temporary invitations,
+mutual authentication and encrypted message exchange over loopback.
+Connections are limited to one computer. Contacts live in memory and
+callers supply the profile credentials.
+
+The transport is experimental. Use disposable identities. A listening
+peer can expose its certificate before authenticating the caller.
+
 ## Development
 
 See [Contributing](CONTRIBUTING.md) for build requirements and checks.

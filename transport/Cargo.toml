@@ -1,0 +1,16 @@
+[package]
+name = "damson-transport"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+damson-core = { path = "..", default-features = false }
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys"] }
+# Build the Windows assembly from source, even if a dependency enables prebuilt objects.
+aws-lc-sys = { version = "=0.48.0", default-features = false, features = ["disable-prebuilt-nasm"] }
+
+[lints.rust]
+unsafe_code = "forbid"

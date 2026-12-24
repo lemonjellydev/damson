@@ -1,0 +1,389 @@
+//! Blocking pairing and message exchange on loopback.
+//!
+//! Use [`pairing`] to establish an in-memory contact with a temporary
+//! invitation, or [`Session::open`] for peers with prearranged trust.
+//!
+//! Use a separate worker for each connection. Dispatch work only after
+//! authentication. Keep the same profile store for the entire session.
+
+pub mod pairing;
+mod tls;
+
+pub use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+pub use tls::{Identity, Role};
+
+use damson_core::MAX_TEXT_BYTES;
+use damson_core::history::History;
+use damson_core::{IncomingKey, MessageError, MessageKey, Outgoing, PeerId, frame::Frame, receive};
+use std::collections::HashMap;
+use std::io;
+use std::net::TcpStream;
+use std::time::Instant;
+
+// Bound the number of unconfirmed attempts held per live connection.
+// Pending attempts retain no text. Limit their combined payload to one
+// maximum message so both writers return to reading between large sends.
+const MAX_PENDING: usize = 64;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SendError<E> {
+    Closed,
+    /// Read pending receipts before trying to send the same draft again.
+    Busy,
+    Randomness,
+    /// Keep the submitted draft. Reconcile ambiguous storage errors using this key.
+    Rejected(MessageKey, MessageError<E>),
+    /// The insert succeeded. Do not retry the message on a new connection.
+    Unconfirmed(MessageKey, io::ErrorKind),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    Received { key: IncomingKey, is_new: bool },
+    Delivered(MessageKey),
+    IgnoredReceipt,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReceiveError<E> {
+    Closed(io::ErrorKind),
+    Incoming(IncomingKey, MessageError<E>),
+    /// The incoming message is already saved even if the receipt write failed.
+    ReceiptLost(IncomingKey, io::ErrorKind),
+    Confirmation(MessageKey, E),
+}
+
+struct Attempt {
+    outgoing: Outgoing,
+    deadline: Instant,
+    bytes: usize,
+}
+
+struct Pending {
+    peer: PeerId,
+    attempts: HashMap<u128, Attempt>,
+}
+
+impl Pending {
+    fn new(peer: PeerId) -> Self {
+        Self {
+            peer,
+            attempts: HashMap::new(),
+        }
+    }
+
+    fn limit(&self, deadline: Instant) -> Instant {
+        self.attempts
+            .values()
+            .map(|a| a.deadline)
+            .fold(deadline, Instant::min)
+    }
+
+    fn start<E>(
+        &mut self,
+        id: u128,
+        text: &str,
+        deadline: Instant,
+        insert: impl FnOnce(MessageKey, &str) -> Result<bool, E>,
+    ) -> Result<MessageKey, SendError<E>> {
+        let outstanding: usize = self.attempts.values().map(|a| a.bytes).sum();
+        if self.attempts.len() >= MAX_PENDING
+            || (text.len() <= MAX_TEXT_BYTES && outstanding + text.len() > MAX_TEXT_BYTES)
+        {
+            return Err(SendError::Busy);
+        }
+        let key = MessageKey {
+            recipient: self.peer,
+            message: id,
+        };
+        if self.attempts.contains_key(&id) {
+            return Err(SendError::Rejected(key, MessageError::IdConflict));
+        }
+        let attempt =
+            Outgoing::start(key, text, insert).map_err(|e| SendError::Rejected(key, e))?;
+        self.attempts.insert(
+            id,
+            Attempt {
+                outgoing: attempt,
+                deadline,
+                bytes: text.len(),
+            },
+        );
+        Ok(key)
+    }
+
+    fn confirm<E>(
+        &mut self,
+        id: u128,
+        save: impl FnOnce(MessageKey) -> Result<(), E>,
+    ) -> Result<Event, ReceiveError<E>> {
+        let Some(attempt) = self.attempts.get_mut(&id) else {
+            return Ok(Event::IgnoredReceipt);
+        };
+        let key = MessageKey {
+            recipient: self.peer,
+            message: id,
+        };
+        if !attempt
+            .outgoing
+            .confirm(self.peer, id, save)
+            .map_err(|e| ReceiveError::Confirmation(key, e))?
+        {
+            return Ok(Event::IgnoredReceipt);
+        }
+        self.attempts.remove(&id);
+        Ok(Event::Delivered(key))
+    }
+}
+
+/// A new connection always starts with an empty set of pending sends.
+/// Never attach a saved outgoing message or a receipt from another connection.
+/// Call `finish` on disconnect or any closed-session error, including a failed
+/// frame or receipt write. If one send expires the entire connection closes.
+/// This includes receipts queued but not processed by their deadline.
+#[must_use = "finish the session to resolve outstanding sends"]
+pub struct Session {
+    link: Option<tls::Link>,
+    pending: Pending,
+}
+
+impl Session {
+    /// Supply the peer ID and exact certificate together from the trusted profile.
+    /// The socket must be connected and both addresses must be loopback.
+    pub fn open(
+        stream: TcpStream,
+        role: Role,
+        identity: &Identity,
+        peer: PeerId,
+        expected: &CertificateDer<'_>,
+        deadline: Instant,
+    ) -> io::Result<Self> {
+        let link = tls::Link::open(stream, role, identity, expected, deadline)
+            .map_err(|e| io::Error::from(e.kind()))?;
+        Ok(Self {
+            link: Some(link),
+            pending: Pending::new(peer),
+        })
+    }
+
+    fn write(&mut self, frame: Frame, deadline: Instant) -> io::Result<()> {
+        let mut bytes = Vec::new();
+        frame.write_to(&mut bytes)?;
+        let link = self.link.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        link.write(&bytes, deadline)
+    }
+
+    /// Save before sending. On success, the message is still awaiting a receipt.
+    /// Keep a copy of the draft until its insert succeeds. Drive reads and
+    /// bound storage operations separately.
+    /// The earliest outstanding deadline limits all subsequent network I/O.
+    pub fn send<H: History>(
+        &mut self,
+        text: String,
+        deadline: Instant,
+        store: &mut H,
+    ) -> Result<MessageKey, SendError<H::Error>> {
+        let limit = self.pending.limit(deadline);
+        if self.link.is_none() || Instant::now() >= limit {
+            self.link.take();
+            return Err(SendError::Closed);
+        }
+        let mut bytes = [0; 16];
+        aws_lc_rs::rand::fill(&mut bytes).map_err(|_| SendError::Randomness)?;
+        let id = u128::from_be_bytes(bytes);
+        let key = self
+            .pending
+            .start(id, &text, deadline, |k, t| store.insert_outgoing(k, t))?;
+        if let Err(e) = self.write(Frame::Message { id, text }, limit) {
+            self.link.take();
+            return Err(SendError::Unconfirmed(key, e.kind()));
+        }
+        Ok(key)
+    }
+
+    /// Wait until a future instant for buffered plaintext, socket activity or EOF.
+    /// An expired wait skips the socket check. A quiet interval returns false
+    /// and leaves the session available for outgoing messages. On true, call
+    /// `next_event` with a separate deadline for a complete frame. Allow time
+    /// for TLS control records that can wake this wait without carrying a frame.
+    /// Expiring a pending send or an I/O error closes the session.
+    pub fn wait_readable(&mut self, until: Instant) -> io::Result<bool> {
+        let limit = self.pending.limit(until);
+        let link = self.link.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        let result = link.wait_readable(limit);
+        if self
+            .pending
+            .attempts
+            .values()
+            .any(|a| Instant::now() >= a.deadline)
+        {
+            self.link.take();
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        result.map_err(|e| {
+            self.link.take();
+            io::Error::from(e.kind())
+        })
+    }
+
+    /// Read one event. Use the same profile store as for sends. A failed
+    /// incoming write produces no receipt. The session closes after any I/O
+    /// failure, including a partial frame or a deadline without a response.
+    /// A failed receipt write can leave later receipts in the stream unread.
+    pub fn next_event<H: History>(
+        &mut self,
+        deadline: Instant,
+        store: &mut H,
+    ) -> Result<Event, ReceiveError<H::Error>> {
+        let limit = self.pending.limit(deadline);
+        let link = self
+            .link
+            .as_mut()
+            .ok_or(ReceiveError::Closed(io::ErrorKind::NotConnected))?;
+        let frame = link
+            .read(limit, |mut r| Frame::read_from(&mut r))
+            .map_err(|e| {
+                self.link.take();
+                ReceiveError::Closed(e.kind())
+            })?;
+        match frame {
+            Frame::Receipt { id } => self.pending.confirm(id, |key| store.save_confirmation(key)),
+            Frame::Message { id, text } => {
+                let sender = self.pending.peer;
+                let key = IncomingKey {
+                    sender,
+                    message: id,
+                };
+                let saved = receive(sender, id, &text, |k, t| store.insert_incoming(k, t))
+                    .map_err(|e| ReceiveError::Incoming(key, e))?;
+                if let Err(e) = self.write(Frame::Receipt { id: saved.receipt }, limit) {
+                    self.link.take();
+                    return Err(ReceiveError::ReceiptLost(key, e.kind()));
+                }
+                Ok(Event::Received {
+                    key,
+                    is_new: saved.is_new,
+                })
+            }
+        }
+    }
+
+    /// Return the keys to mark unconfirmed after disconnect. Reload any
+    /// ambiguous confirmation from storage before changing a displayed status.
+    pub fn finish(self) -> impl Iterator<Item = MessageKey> {
+        let peer = self.pending.peer;
+        self.pending
+            .attempts
+            .into_keys()
+            .map(move |message| MessageKey {
+                recipient: peer,
+                message,
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn start(pending: &mut Pending, id: u128, deadline: Instant) -> MessageKey {
+        pending
+            .start(id, "hello", deadline, |_, _| Ok::<_, ()>(true))
+            .unwrap()
+    }
+
+    #[test]
+    fn only_a_current_attempt_can_be_confirmed_once() {
+        let peer = PeerId(7);
+        let mut pending = Pending::new(peer);
+        let key = start(&mut pending, 1, Instant::now());
+        let unexpected = |_| -> Result<(), ()> { panic!("unexpected write") };
+        assert_eq!(pending.confirm(2, unexpected), Ok(Event::IgnoredReceipt));
+        assert_eq!(
+            Pending::new(peer).confirm(1, unexpected),
+            Ok(Event::IgnoredReceipt)
+        );
+        assert_eq!(
+            pending.confirm(1, |k| {
+                assert_eq!(k, key);
+                Ok::<_, ()>(())
+            }),
+            Ok(Event::Delivered(key))
+        );
+        assert_eq!(pending.confirm(1, unexpected), Ok(Event::IgnoredReceipt));
+        assert!(pending.attempts.is_empty());
+    }
+
+    #[test]
+    fn committed_sends_survive_collisions_and_uncertain_confirmations() {
+        let mut pending = Pending::new(PeerId(7));
+        let now = Instant::now();
+        let key = start(&mut pending, 2, now);
+        assert_eq!(
+            pending.start(2, "new", now, |_, _| -> Result<bool, ()> {
+                panic!("duplicate")
+            }),
+            Err(SendError::Rejected(key, MessageError::IdConflict))
+        );
+        assert_eq!(
+            pending.confirm(2, |_| Err("storage")),
+            Err(ReceiveError::Confirmation(key, "storage"))
+        );
+        assert_eq!(
+            pending.attempts[&2].outgoing.status(),
+            damson_core::Delivery::Unconfirmed
+        );
+        assert_eq!(
+            pending.confirm(2, |_| Ok::<_, ()>(())),
+            Ok(Event::Delivered(key))
+        );
+    }
+
+    #[test]
+    fn large_messages_require_draining_receipts_between_sends() {
+        let mut pending = Pending::new(PeerId(7));
+        let deadline = Instant::now();
+        let body = "x".repeat(MAX_TEXT_BYTES);
+        pending
+            .start(1, &body, deadline, |_, _| Ok::<_, ()>(true))
+            .unwrap();
+        assert_eq!(
+            pending.start(2, "a", deadline, |_, _| -> Result<bool, ()> {
+                panic!("busy")
+            }),
+            Err(SendError::Busy)
+        );
+        pending.confirm(1, |_| Ok::<_, ()>(())).unwrap();
+        pending
+            .start(2, &body, deadline, |_, _| Ok::<_, ()>(true))
+            .unwrap();
+    }
+
+    #[test]
+    fn bound_pending_work_and_preserve_the_earliest_deadline() {
+        let mut pending = Pending::new(PeerId(7));
+        let first = Instant::now() + Duration::from_secs(5);
+        let later = first + Duration::from_secs(5);
+        assert!(
+            pending
+                .start(0, "test", first, |_, _| Err("storage"))
+                .is_err()
+        );
+        assert!(pending.attempts.is_empty());
+        start(&mut pending, 0, first);
+        for id in 1..MAX_PENDING {
+            start(&mut pending, id as u128, later);
+        }
+        assert_eq!(pending.limit(later), first);
+        assert_eq!(
+            pending.start(100, "hello", later, |_, _| -> Result<bool, ()> {
+                panic!("full")
+            }),
+            Err(SendError::Busy)
+        );
+        pending.confirm(0, |_| Ok::<_, ()>(())).unwrap();
+        assert_eq!(pending.limit(later), later);
+        start(&mut pending, 100, later);
+    }
+}

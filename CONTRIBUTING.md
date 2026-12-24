@@ -16,6 +16,16 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --no-default-features -- -D warnings
 ```
 
+The transport has a separate lockfile. It uses rustls and builds AWS-LC
+from source. Install the [AWS-LC build prerequisites](https://aws.github.io/aws-lc-rs/requirements/).
+Run these checks for transport changes and changes to shared messaging behavior.
+
+```sh
+cargo fmt --manifest-path transport/Cargo.toml --check
+cargo test --locked --manifest-path transport/Cargo.toml
+cargo clippy --locked --manifest-path transport/Cargo.toml --all-targets -- -D warnings
+```
+
 ## Changes
 
 Keep changes focused. Include a regression test for bug fixes and update

@@ -1,0 +1,388 @@
+//! Full TLS handshakes for loopback pairing and chat.
+
+mod introduction;
+pub(super) use introduction::{Comparison, InvitationKey, connect};
+
+use rustls::client::Resumption;
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, aws_lc_rs};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::server::{NoServerSessionStorage, WebPkiClientVerifier};
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
+use rustls::{
+    ClientConfig, ClientConnection, Connection, HandshakeKind, NamedGroup, ProtocolVersion,
+    RootCertStore, ServerConfig, ServerConnection, SignatureScheme, Stream,
+};
+use std::io::{self, Read, Write};
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const PROTOCOL: &[u8] = b"damson/1";
+const NAME: &str = "damson.invalid";
+const SIGNATURE: SignatureScheme = SignatureScheme::ML_DSA_65;
+// The client's TLS handshake can finish before the server decides whether
+// to accept its certificate. Require this encrypted byte before sending data.
+const ACCEPTED: [u8; 1] = [1];
+
+#[derive(Clone, Copy)]
+pub enum Role {
+    Client,
+    Server,
+}
+
+/// Use temporary test credentials only. A listener presents its own
+/// certificate before the connecting peer has proved its identity.
+#[derive(Clone)]
+pub struct Identity {
+    key: Arc<SingleCertAndKey>,
+    pub(super) certificate: CertificateDer<'static>,
+}
+
+fn refused() -> io::Error {
+    io::ErrorKind::PermissionDenied.into()
+}
+
+fn provider() -> io::Result<Arc<CryptoProvider>> {
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768];
+    provider.cipher_suites = vec![aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384];
+    let entry = provider
+        .signature_verification_algorithms
+        .mapping
+        .iter()
+        .find(|(scheme, _)| *scheme == SIGNATURE)
+        .ok_or_else(refused)?;
+    provider.signature_verification_algorithms = WebPkiSupportedAlgorithms {
+        all: entry.1,
+        mapping: std::slice::from_ref(entry),
+    };
+    Ok(Arc::new(provider))
+}
+
+impl Identity {
+    /// Require a matching ML-DSA-65 key and certificate. Both roles use
+    /// the same fixed DNS name and explicit peer trust.
+    pub fn new(
+        certificate: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+    ) -> io::Result<Self> {
+        let provider = provider()?;
+        let certified = CertifiedKey::from_der(vec![certificate.clone()], key, &provider)
+            .map_err(|_| refused())?;
+        certified.keys_match().map_err(|_| refused())?;
+        certified
+            .key
+            .choose_scheme(&[SIGNATURE])
+            .ok_or_else(refused)?;
+        Ok(Self {
+            key: Arc::new(certified.into()),
+            certificate,
+        })
+    }
+
+    fn connection(
+        &self,
+        role: Role,
+        expected: &CertificateDer<'_>,
+        protocol: &[u8],
+    ) -> io::Result<Connection> {
+        if self.certificate.as_ref() == expected.as_ref() {
+            return Err(refused());
+        }
+        let provider = provider()?;
+        // Trust only the expected peer's self-signed certificate. In addition
+        // to normal TLS verification, check the exact leaf before use.
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(expected.clone().into_owned())
+            .map_err(|_| refused())?;
+        match role {
+            Role::Client => {
+                let config = ClientConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .map_err(|_| refused())?
+                    .with_root_certificates(roots)
+                    .with_client_cert_resolver(self.key.clone());
+                client_connection(config, protocol)
+            }
+            Role::Server => {
+                let verifier =
+                    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                        .clear_root_hint_subjects()
+                        .build()
+                        .map_err(|_| refused())?;
+                let config = ServerConfig::builder_with_provider(provider)
+                    .with_protocol_versions(&[&rustls::version::TLS13])
+                    .map_err(|_| refused())?
+                    .with_client_cert_verifier(verifier)
+                    .with_cert_resolver(self.key.clone());
+                server_connection(config, protocol)
+            }
+        }
+    }
+}
+
+fn client_connection(mut config: ClientConfig, protocol: &[u8]) -> io::Result<Connection> {
+    config.resumption = Resumption::disabled();
+    config.enable_sni = false;
+    config.alpn_protocols.push(protocol.to_vec());
+    let name = ServerName::try_from(NAME).map_err(|_| refused())?;
+    ClientConnection::new(Arc::new(config), name)
+        .map(Connection::Client)
+        .map_err(|_| refused())
+}
+fn server_connection(mut config: ServerConfig, protocol: &[u8]) -> io::Result<Connection> {
+    config.session_storage = Arc::new(NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
+    config.alpn_protocols.push(protocol.to_vec());
+    ServerConnection::new(Arc::new(config))
+        .map(Connection::Server)
+        .map_err(|_| refused())
+}
+
+fn validate(tls: &Connection, protocol: &[u8]) -> io::Result<()> {
+    if tls.is_handshaking()
+        || tls.protocol_version() != Some(ProtocolVersion::TLSv1_3)
+        || !matches!(
+            tls.handshake_kind(),
+            Some(HandshakeKind::Full | HandshakeKind::FullWithHelloRetryRequest)
+        )
+        || tls.negotiated_key_exchange_group().map(|g| g.name()) != Some(NamedGroup::X25519MLKEM768)
+        || tls.alpn_protocol() != Some(protocol)
+    {
+        return Err(refused());
+    }
+    Ok(())
+}
+
+// Reset the socket timeout to the remaining budget before every operation.
+// A slow trickle of partial records must not extend an absolute deadline.
+struct TimedSocket {
+    stream: TcpStream,
+    deadline: Instant,
+}
+impl TimedSocket {
+    fn remaining(&self) -> io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|t| !t.is_zero())
+            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
+
+    fn read_with(
+        &mut self,
+        mut read: impl FnMut(&mut TcpStream) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        loop {
+            let result = match self.stream.set_read_timeout(Some(self.remaining()?)) {
+                Ok(()) => read(&mut self.stream),
+                // After a reset, macOS can reject a timeout change while
+                // encrypted records are still waiting in the receive buffer.
+                // Only try an immediate read. Never reuse an earlier timeout.
+                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                    self.stream.set_nonblocking(true)?;
+                    let result = read(&mut self.stream);
+                    self.stream.set_nonblocking(false)?;
+                    result
+                }
+                Err(e) => return Err(e),
+            };
+            match result {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other.map_err(normalize_timeout),
+            }
+        }
+    }
+}
+
+fn normalize_timeout(e: io::Error) -> io::Error {
+    if e.kind() == io::ErrorKind::WouldBlock {
+        io::ErrorKind::TimedOut.into()
+    } else {
+        e
+    }
+}
+
+impl Read for TimedSocket {
+    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        self.read_with(|stream| stream.read(data))
+    }
+}
+
+impl Write for TimedSocket {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        loop {
+            self.stream.set_write_timeout(Some(self.remaining()?))?;
+            match self.stream.write(data) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other.map_err(normalize_timeout),
+            }
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+pub(super) struct Link {
+    tls: Connection,
+    socket: TimedSocket,
+}
+
+fn exact_peer(chain: Option<&[CertificateDer<'_>]>, expected: &CertificateDer<'_>) -> bool {
+    matches!(chain, Some([leaf]) if leaf.as_ref() == expected.as_ref())
+}
+
+impl Link {
+    pub(super) fn open(
+        stream: TcpStream,
+        role: Role,
+        identity: &Identity,
+        expected: &CertificateDer<'_>,
+        deadline: Instant,
+    ) -> io::Result<Self> {
+        let tls = identity.connection(role, expected, PROTOCOL)?;
+        let mut link = Self::handshake(stream, tls, PROTOCOL, deadline)?;
+        if !exact_peer(link.tls.peer_certificates(), expected) {
+            return Err(refused());
+        }
+        match role {
+            Role::Server => link.write(&ACCEPTED, deadline)?,
+            Role::Client => {
+                let mut ready = [0];
+                link.read(deadline, |r| r.read_exact(&mut ready))?;
+                if ready != ACCEPTED {
+                    return Err(refused());
+                }
+            }
+        }
+        link.socket.remaining()?;
+        Ok(link)
+    }
+
+    fn handshake(
+        stream: TcpStream,
+        mut tls: Connection,
+        protocol: &[u8],
+        deadline: Instant,
+    ) -> io::Result<Self> {
+        if !stream.local_addr()?.ip().is_loopback() || !stream.peer_addr()?.ip().is_loopback() {
+            return Err(refused());
+        }
+        stream.set_nonblocking(false)?;
+        let mut socket = TimedSocket { stream, deadline };
+        socket.remaining()?;
+        tls.complete_io(&mut socket)?;
+        socket.remaining()?;
+        validate(&tls, protocol)?;
+        Ok(Self { tls, socket })
+    }
+
+    pub(super) fn wait_readable(&mut self, until: Instant) -> io::Result<bool> {
+        match self.tls.reader().into_first_chunk() {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        // Peek without consuming a partial TLS record or starting a frame.
+        self.socket.deadline = until;
+        match self.socket.read_with(|stream| stream.peek(&mut [0])) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn read<T>(
+        &mut self,
+        deadline: Instant,
+        read: impl FnOnce(&mut dyn Read) -> io::Result<T>,
+    ) -> io::Result<T> {
+        self.socket.deadline = deadline;
+        self.socket.remaining()?;
+        let value = match &mut self.tls {
+            Connection::Client(tls) => read(&mut Stream::new(tls, &mut self.socket)),
+            Connection::Server(tls) => read(&mut Stream::new(tls, &mut self.socket)),
+        }?;
+        self.socket.remaining()?;
+        Ok(value)
+    }
+
+    pub(super) fn write(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+        self.socket.deadline = deadline;
+        self.socket.remaining()?;
+        // A maximum-length frame with its header exceeds rustls's default buffer.
+        for chunk in bytes.chunks(16 * 1024) {
+            self.tls.writer().write_all(chunk)?;
+            while self.tls.wants_write() {
+                if self.tls.write_tls(&mut self.socket)? == 0 {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+            }
+        }
+        self.socket.remaining()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // macOS may reject setsockopt after the other side closes with unread
+    // input. Bytes that arrived before that reset are still readable.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_queued_bytes_after_reset() -> io::Result<()> {
+        use std::net::{Ipv4Addr, TcpListener};
+        let timeout = Duration::from_secs(2);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut stream = TcpStream::connect_timeout(&listener.local_addr()?, timeout)?;
+        let (mut peer, _) = listener.accept()?;
+        peer.set_write_timeout(Some(timeout))?;
+        peer.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        stream.set_read_timeout(Some(timeout))?;
+        peer.write_all(&[1])?;
+        assert_eq!(stream.peek(&mut [0])?, 1);
+        stream.write_all(&[2])?;
+        assert_eq!(peer.peek(&mut [0])?, 1);
+        drop(peer);
+
+        let mut socket = TimedSocket {
+            stream,
+            deadline: Instant::now() + timeout,
+        };
+        let mut received = [0];
+        socket.read_exact(&mut received)?;
+        assert_eq!(received, [1]);
+        Ok(())
+    }
+
+    #[test]
+    fn accept_only_the_single_expected_leaf() {
+        let expected = CertificateDer::from(&[1, 2][..]);
+        let other = CertificateDer::from(&[1, 3][..]);
+        assert!(exact_peer(Some(std::slice::from_ref(&expected)), &expected));
+        assert!(!exact_peer(None, &expected));
+        assert!(!exact_peer(Some(&[]), &expected));
+        assert!(!exact_peer(Some(std::slice::from_ref(&other)), &expected));
+        assert!(!exact_peer(Some(&[expected.clone(), other]), &expected));
+    }
+
+    #[test]
+    fn offer_only_the_required_algorithms() {
+        let p = provider().unwrap();
+        assert_eq!(p.kx_groups.len(), 1);
+        assert_eq!(p.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
+        assert_eq!(p.cipher_suites.len(), 1);
+        assert_eq!(
+            p.cipher_suites[0].suite(),
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
+        );
+        assert_eq!(
+            p.signature_verification_algorithms.supported_schemes(),
+            [SignatureScheme::ML_DSA_65]
+        );
+    }
+}
