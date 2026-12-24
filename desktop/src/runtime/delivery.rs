@@ -1,6 +1,6 @@
 //! Derive every displayed delivery status from the current attempt and
 //! authenticated storage. Reconciliation is a read, never another send.
-use super::{Worker, deadline};
+use super::{ReceiveFailure, Worker, deadline};
 use crate::link::*;
 use damson_core::{
     MessageError,
@@ -204,10 +204,9 @@ impl Worker<'_> {
     }
     pub(super) fn recheck(&mut self, chat: ChatId) {
         let i = chat.0 as usize;
-        if let Some(key) = self.talks[i].failed_receive {
+        if let Some(key) = self.talks[i].failed_receive.as_ref().and_then(|f| f.check) {
             match self.profile.history.locate(key) {
-                // Absence confirms the loss. Keep the warning until a
-                // subsequent message arrives or this exact row is recovered.
+                // Opening a chat alone must not dismiss a lost message.
                 Ok(None) => {}
                 Ok(Some((pos, entry))) => {
                     self.show(chat, pos, entry, true);
@@ -262,7 +261,7 @@ impl Worker<'_> {
         match session.next_event(deadline(), &mut self.profile.history) {
             Ok(Event::Received { key, is_new }) => {
                 let key = Key::Incoming(key);
-                if self.refresh(chat, key, is_new) && self.talks[i].failed_receive.is_some() {
+                if self.refresh(chat, key, is_new) && self.talks[i].resolves_failure(key, is_new) {
                     self.talks[i].failed_receive = None;
                     self.out.emit(Tell::NotReceived { chat, why: None });
                 }
@@ -286,10 +285,11 @@ impl Worker<'_> {
                     chat,
                     why: Some(reason(error)),
                 });
-                self.talks[i].failed_receive = Some(key);
-                if let Ok(Some((pos, entry))) = self.profile.history.locate(key)
-                    && uncertain
-                {
+                self.talks[i].failed_receive = Some(ReceiveFailure {
+                    check: uncertain.then_some(key),
+                    opened: false,
+                });
+                if uncertain && let Ok(Some((pos, entry))) = self.profile.history.locate(key) {
                     self.show(chat, pos, entry, true);
                     self.talks[i].failed_receive = None;
                     self.out.emit(Tell::NotReceived { chat, why: None });

@@ -164,6 +164,13 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
     }
 }
 
+struct ReceiveFailure {
+    // Only an uncertain write can be reconciled by looking up its key.
+    // On a conflict, the stored row belongs to a different message.
+    check: Option<Key>,
+    opened: bool,
+}
+
 struct Talk {
     session: Option<Session>,
     listener: Option<Offer>,
@@ -175,10 +182,22 @@ struct Talk {
     unread: VecDeque<RowId>,
     sending: HashSet<Key>,
     checking: Option<Check>,
-    failed_receive: Option<Key>,
+    failed_receive: Option<ReceiveFailure>,
     reconnecting: bool,
 }
 impl Talk {
+    fn viewed(&mut self) {
+        if let Some(failure) = &mut self.failed_receive {
+            failure.opened = true;
+        }
+    }
+
+    fn resolves_failure(&self, key: Key, is_new: bool) -> bool {
+        self.failed_receive
+            .as_ref()
+            .is_some_and(|failure| failure.check == Some(key) || (failure.opened && is_new))
+    }
+
     fn new() -> Self {
         Self {
             session: None,
@@ -290,12 +309,15 @@ impl Worker<'_> {
                 self.chats();
             }
             Ask::Open(id) => {
+                self.talks[id.0 as usize].viewed();
                 self.recheck(id);
                 self.page(id, false);
             }
             Ask::Older(id) => self.page(id, true),
             Ask::Seen { chat, through } => {
-                let items = &mut self.talks[chat.0 as usize].unread;
+                let talk = &mut self.talks[chat.0 as usize];
+                talk.viewed();
+                let items = &mut talk.unread;
                 let before = items.len();
                 items.retain(|row| *row > through);
                 if items.len() != before {
@@ -450,7 +472,7 @@ impl Worker<'_> {
     }
 
     fn poll(&mut self) -> Duration {
-        let mut checking = false;
+        let mut checking = self.profile.retry_trust_reset();
         for i in 0..self.talks.len() {
             if self.talks[i].checking.is_some() {
                 self.retry_check(ChatId(i as u64));

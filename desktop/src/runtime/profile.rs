@@ -19,6 +19,7 @@ use damson_transport::{
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
@@ -312,6 +313,7 @@ pub(super) struct Opened {
     book: Book,
     pub identity: Identity,
     pub history: Store,
+    trust_retry: Option<Instant>,
     _guard: File,
 }
 
@@ -353,7 +355,8 @@ impl Opened {
             Store::open(&path, cipher)
         }
         .map_err(profile_error)?;
-        let opened = Self {
+        let mut opened = Self {
+            trust_retry: None,
             account,
             dir,
             key,
@@ -365,15 +368,32 @@ impl Opened {
         // A crash or failed write must never restore a verification that
         // was cleared during this session. Keep the durable state conservative
         // until all commands have finished and the profile closes cleanly.
-        if opened.friends().iter().any(|f| f.verified) {
-            opened.save()?;
+        if opened.friends().iter().any(|f| f.verified) && opened.save().is_err() {
+            // A profile write failure must not make readable history inaccessible.
+            // Suppress trust and defer comparisons until the reset is durable.
+            for f in &mut opened.book.friends {
+                f.verified = false;
+            }
+            opened.trust_retry = Some(Instant::now() + Duration::from_secs(1));
         }
         Ok(opened)
     }
     fn save(&self) -> Result<()> {
         self.persist(false)
     }
+    pub fn retry_trust_reset(&mut self) -> bool {
+        if self.trust_retry.is_some_and(|time| time <= Instant::now()) {
+            self.trust_retry = self
+                .save()
+                .err()
+                .map(|_| Instant::now() + Duration::from_secs(1));
+        }
+        self.trust_retry.is_some()
+    }
     pub fn close(&self) -> Result<()> {
+        if self.trust_retry.is_some() {
+            return self.save();
+        }
         if self.friends().iter().any(|f| f.verified) {
             self.persist(true)?;
         }
@@ -478,6 +498,10 @@ impl Opened {
         Ok(())
     }
     pub fn verify(&mut self, id: ChatId, value: &str) -> Result<bool> {
+        if self.trust_retry.is_some() {
+            self.save()?;
+            self.trust_retry = None;
+        }
         let f = &mut self.book.friends[id.0 as usize];
         let expected = Zeroizing::new(hex(&f.remote[..]));
         let matches = aws_lc_rs::constant_time::verify_slices_are_equal(
@@ -556,6 +580,33 @@ mod tests {
         drop(first);
         let book = read_book(&dir, &account, &key).unwrap();
         assert!(book.friends[0].verified);
+
+        // A failed profile replacement must not block reading history.
+        fs::rename(dir.join("profile"), dir.join("saved")).unwrap();
+        fs::create_dir(dir.join("profile")).unwrap();
+        let mut limited = Opened::start(
+            account,
+            dir.clone(),
+            lock(&dir).unwrap(),
+            key.clone(),
+            book,
+            false,
+        )
+        .unwrap();
+        assert!(!limited.friend(ChatId(0)).verified);
+        assert!(limited.trust_retry.is_some());
+        assert!(limited.history.ordered_page(PeerId(7), None).is_ok());
+        assert!(limited.verify(ChatId(0), &correct).is_err());
+        fs::remove_dir(dir.join("profile")).unwrap();
+        fs::rename(dir.join("saved"), dir.join("profile")).unwrap();
+        limited.trust_retry = Some(Instant::now());
+        assert!(!limited.retry_trust_reset());
+        assert!(!read_book(&dir, &account, &key).unwrap().friends[0].verified);
+        assert!(limited.verify(ChatId(0), &correct).unwrap());
+        limited.close().unwrap();
+        drop(limited);
+        let book = read_book(&dir, &account, &key).unwrap();
+        assert!(book.friends[0].verified);
         let opened = Opened::start(
             account,
             dir.clone(),
@@ -582,12 +633,22 @@ mod tests {
             turn: 0,
         };
         let chat = ChatId(0);
-        worker.talks[0].failed_receive = Some(Key::Incoming(IncomingKey {
-            sender: PeerId(7),
-            message: 5,
-        }));
+        let incoming = |message| {
+            Key::Incoming(IncomingKey {
+                sender: PeerId(7),
+                message,
+            })
+        };
+        worker.talks[0].failed_receive = Some(crate::runtime::ReceiveFailure {
+            check: Some(incoming(5)),
+            opened: false,
+        });
+        assert!(!worker.talks[0].resolves_failure(incoming(6), true));
+        assert!(worker.talks[0].resolves_failure(incoming(5), false));
         worker.command(Ask::Open(chat));
         assert!(worker.talks[0].failed_receive.is_some());
+        assert!(!worker.talks[0].resolves_failure(incoming(6), false));
+        assert!(worker.talks[0].resolves_failure(incoming(6), true));
         assert!(
             !rx.try_iter()
                 .any(|e| matches!(e, Tell::NotReceived { why: None, .. }))
