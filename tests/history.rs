@@ -11,6 +11,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
+#[cfg(feature = "encrypted-history")]
+#[path = "history/encrypted.rs"]
+mod encrypted;
+
 const A: PeerId = PeerId(1);
 const B: PeerId = PeerId(2);
 const ID: u128 = u128::MAX;
@@ -340,6 +344,30 @@ fn pagination_is_scoped_and_stable_across_new_arrivals() {
         ["1", "3", "5", "7"]
     );
     assert!(matches!(store.page(A, first), Err(Error::InvalidCursor)));
+    // A changed peer on either side of the page boundary must not hide a gap.
+    let raw = directory.raw();
+    raw.execute(
+        "UPDATE messages SET peer=zeroblob(32) WHERE position=11",
+        [],
+    )
+    .unwrap();
+    raw.execute(
+        "UPDATE message_keys SET peer=zeroblob(32) WHERE position=9",
+        [],
+    )
+    .unwrap();
+    let boundary = store.ordered_page(B, None).unwrap();
+    assert_eq!(boundary.rows[0].0, 11);
+    assert!(boundary.rows[0].1.is_err());
+    let older = store.ordered_page(B, boundary.older.as_ref()).unwrap();
+    assert_eq!(older.rows[4].0, 9);
+    assert!(older.rows[4].1.is_err());
+    raw.execute(
+        "UPDATE messages SET peer=(SELECT peer FROM messages WHERE position=1) WHERE position=11",
+        [],
+    )
+    .unwrap();
+    raw.execute("UPDATE message_keys SET peer=(SELECT peer FROM messages WHERE position=1) WHERE position=9",[]).unwrap();
     let elsewhere = Location::new();
     let mut other = elsewhere.store(Fixtures::new(2));
     assert!(matches!(other.page(B, first), Err(Error::InvalidCursor)));
@@ -405,7 +433,68 @@ fn concurrent_arrivals_commit_one_copy() {
 }
 
 #[test]
-fn wrong_profile_missing_store_and_future_versions_are_not_reinitialized() {
+fn inconsistent_reservation_blocks_delivery_without_hiding_other_messages() {
+    let dir = Location::new();
+    let mut store = dir.store(Fixtures::new(1));
+    store.insert_outgoing(SENT, MARKER).unwrap();
+    store.insert_incoming(RECEIVED, "reply").unwrap();
+    let raw = dir.raw();
+    raw.execute("UPDATE message_keys SET position=3 WHERE position=1", [])
+        .unwrap();
+    assert_eq!(store.save_confirmation(SENT), Err(Error::DamagedRecord));
+    raw.execute("DELETE FROM message_keys WHERE position=3", [])
+        .unwrap();
+    assert!(matches!(
+        store.find(Key::Outgoing(SENT)),
+        Err(Error::DamagedRecord)
+    ));
+    assert_eq!(store.save_confirmation(SENT), Err(Error::DamagedRecord));
+    let page = store.page(B, None).unwrap();
+    assert!(page.entries[0].is_err());
+    assert_eq!(page.entries[1].as_ref().unwrap().text, "reply");
+}
+
+#[test]
+fn exhausted_position_counter_preserves_existing_history() {
+    let dir = Location::new();
+    let mut store = dir.store(Fixtures::new(1));
+    store.insert_outgoing(SENT, MARKER).unwrap();
+    let raw = dir.raw();
+    raw.execute("UPDATE profile SET last_position=?1", [i64::MAX])
+        .unwrap();
+    assert!(matches!(
+        store.insert_incoming(RECEIVED, "reply"),
+        Err(Error::Database(_))
+    ));
+    assert!(store.find(Key::Incoming(RECEIVED)).unwrap().is_none());
+    assert_eq!(readable(store.page(B, None).unwrap())[0].text, MARKER);
+    assert_eq!(
+        raw.query_one("SELECT last_position FROM profile", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        i64::MAX
+    );
+}
+
+#[test]
+fn failed_message_write_rolls_back_its_reservation() {
+    let dir = Location::new();
+    let mut store = dir.store(Fixtures::new(1));
+    let raw = dir.raw();
+    raw.execute("CREATE UNIQUE INDEX one_per_peer ON messages(peer)", [])
+        .unwrap();
+    store.insert_outgoing(SENT, MARKER).unwrap();
+    assert!(matches!(
+        store.insert_incoming(RECEIVED, "reply"),
+        Err(Error::Database(_))
+    ));
+    assert!(store.find(Key::Incoming(RECEIVED)).unwrap().is_none());
+    raw.execute("DROP INDEX one_per_peer", []).unwrap();
+    assert_eq!(store.insert_incoming(RECEIVED, "reply"), Ok(None));
+}
+
+#[test]
+fn wrong_profile_missing_store_and_other_versions_are_not_reinitialized() {
     let directory = Location::new();
     assert!(SqliteHistory::open(&directory.0, Fixtures::new(1)).is_err());
     assert!(!directory.0.exists());
@@ -421,6 +510,16 @@ fn wrong_profile_missing_store_and_future_versions_are_not_reinitialized() {
         Err(Error::WrongProfile)
     ));
     let raw = directory.raw();
+    raw.pragma_update(None, "user_version", 1).unwrap();
+    assert!(matches!(
+        SqliteHistory::open(&directory.0, Fixtures::new(1)),
+        Err(Error::OlderSchema)
+    ));
+    assert_eq!(
+        raw.query_one("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
     raw.pragma_update(None, "user_version", 999).unwrap();
     assert!(matches!(
         SqliteHistory::open(&directory.0, Fixtures::new(1)),
@@ -455,7 +554,7 @@ fn a_mismatched_confirmation_surfaces_without_erasing_the_message() {
         .unwrap();
     assert!(matches!(
         store.find(Key::Outgoing(SENT)),
-        Err(Error::InvalidEntry)
+        Err(Error::DamagedRecord)
     ));
     assert!(store.page(B, None).unwrap().entries[0].is_err());
 }
@@ -472,7 +571,7 @@ fn changing_an_index_or_record_position_fails_closed() {
         .unwrap();
     assert!(matches!(
         store.find(Key::Outgoing(SENT)),
-        Err(Error::InvalidEntry)
+        Err(Error::DamagedRecord)
     ));
 }
 
@@ -544,7 +643,7 @@ fn damaged_record_does_not_hide_the_newer_reply() {
     assert_eq!(page.entries[1].as_ref().unwrap().text, "reply");
     assert_eq!(
         store.insert_outgoing(SENT, MARKER),
-        Err(Error::InvalidEntry)
+        Err(Error::DamagedRecord)
     );
 }
 
@@ -583,7 +682,7 @@ fn copied_payload_cannot_be_opened_in_another_profile() {
         .unwrap();
     assert!(matches!(
         right.find(Key::Outgoing(SENT)),
-        Err(Error::InvalidEntry)
+        Err(Error::DamagedRecord)
     ));
     assert!(right.page(B, None).unwrap().entries[0].is_err());
     assert_eq!(
@@ -647,6 +746,24 @@ fn a_busy_writer_cannot_confirm_until_the_receipt_commits() {
 }
 
 #[test]
+fn rejected_text_and_damaged_history_have_different_errors() {
+    let dir = Location::new();
+    let mut store = dir.store(Fixtures::new(1));
+    assert_eq!(store.insert_outgoing(SENT, "   "), Err(Error::InvalidText));
+    assert_eq!(
+        store.insert_incoming(RECEIVED, "\n"),
+        Err(Error::InvalidText)
+    );
+    store.insert_outgoing(SENT, MARKER).unwrap();
+    dir.raw().execute("DELETE FROM messages", []).unwrap();
+    assert_eq!(
+        store.insert_outgoing(SENT, MARKER),
+        Err(Error::DamagedRecord)
+    );
+    assert_eq!(store.save_confirmation(SENT), Err(Error::DamagedRecord));
+}
+
+#[test]
 fn stored_text_limits_apply_before_display_and_before_saving() {
     let directory = Location::new();
     let mut fixture = Fixtures::new(1);
@@ -663,7 +780,7 @@ fn stored_text_limits_apply_before_display_and_before_saving() {
     let mut store = directory.store(fixture);
     assert_eq!(
         store.insert_outgoing(SENT, &invalid),
-        Err(Error::InvalidEntry)
+        Err(Error::InvalidText)
     );
     store.insert_outgoing(SENT, MARKER).unwrap();
     let raw = directory.raw();
@@ -674,6 +791,6 @@ fn stored_text_limits_apply_before_display_and_before_saving() {
         .unwrap();
     assert!(matches!(
         store.find(Key::Outgoing(SENT)),
-        Err(Error::InvalidEntry)
+        Err(Error::DamagedRecord)
     ));
 }

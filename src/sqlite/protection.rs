@@ -1,0 +1,212 @@
+//! Version 1 of the encrypted message body and its SQLite indexes.
+
+use super::{MAX_STORED_TEXT, ProtectionError, RecordProtection, Tag};
+use crate::history::{Entry, Key};
+use crate::{IncomingKey, MessageKey, PeerId};
+use ProtectionError::{InvalidRecord, Unavailable};
+use aws_lc_rs::aead::{AES_256_GCM_SIV, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
+use aws_lc_rs::{hkdf, hmac};
+use zeroize::Zeroizing;
+
+const VERSION: u8 = 1;
+// Version and random nonce precede the ciphertext. The authentication tag follows it.
+const PREFIX: usize = 1 + NONCE_LEN;
+// Encrypted state, peer ID and message ID, followed by the exact UTF-8 bytes.
+const HEADER: usize = 1 + 16 + 16;
+const INCOMING: u8 = 1;
+const OUTGOING: u8 = 2;
+const CONFIRMED: u8 = 3;
+
+/// Protects message contents and identifies rows for one local profile.
+///
+/// For each new store, generate a fresh random 32-byte secret, even when
+/// replacing a store for the same profile. Reuse it only to reopen that store.
+/// Keep it outside the database and separate from messaging credentials.
+/// Never pass a password or invitation.
+///
+/// SQLite still sees exact text lengths, order and conversation groupings.
+/// Only retrieved records are authenticated. SQLite checks each lookup against
+/// a separate reservation. Removing both records or restoring an older valid
+/// state can still go undetected.
+pub struct EncryptedRecords {
+    cipher: RandomizedNonceKey,
+    index: hmac::Key,
+    profile: Tag,
+}
+
+impl EncryptedRecords {
+    pub fn new(secret: &[u8; 32]) -> Result<Self, ProtectionError> {
+        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"damson/history/v1");
+        let keys = salt.extract(secret);
+        let index = hmac::Key::from(
+            keys.expand(&[b"index"], hmac::HMAC_SHA256)
+                .map_err(|_| Unavailable)?,
+        );
+        let mut key = Zeroizing::new([0; 32]);
+        let cipher = keys
+            .expand(&[b"record"], &AES_256_GCM_SIV)
+            .and_then(|material| material.fill(&mut *key))
+            .and_then(|()| RandomizedNonceKey::new(&AES_256_GCM_SIV, &*key));
+        Ok(Self {
+            cipher: cipher.map_err(|_| Unavailable)?,
+            profile: tag(&index, b"profile"),
+            index,
+        })
+    }
+
+    fn binding(&self, position: i64) -> Result<Aad<[u8; 41]>, ProtectionError> {
+        if position <= 0 {
+            return Err(InvalidRecord);
+        }
+        let mut data = [0; 41];
+        data[0] = VERSION;
+        data[1..33].copy_from_slice(&self.profile);
+        data[33..].copy_from_slice(&position.to_be_bytes());
+        Ok(Aad::from(data))
+    }
+}
+
+fn tag(key: &hmac::Key, input: &[u8]) -> Tag {
+    let mut tag = [0; 32];
+    tag.copy_from_slice(hmac::sign(key, input).as_ref());
+    tag
+}
+
+// Confirmation changes the encrypted state but never the lookup key.
+fn identity(key: Key) -> [u8; HEADER] {
+    let (direction, id) = match key {
+        Key::Incoming(k) => (INCOMING, k.message),
+        Key::Outgoing(k) => (OUTGOING, k.message),
+    };
+    let mut bytes = [0; HEADER];
+    bytes[0] = direction;
+    bytes[1..17].copy_from_slice(&key.peer().0.to_be_bytes());
+    bytes[17..].copy_from_slice(&id.to_be_bytes());
+    bytes
+}
+
+impl RecordProtection for EncryptedRecords {
+    fn profile_tag(&self) -> Result<Tag, ProtectionError> {
+        Ok(self.profile)
+    }
+
+    fn peer_tag(&self, peer: PeerId) -> Result<Tag, ProtectionError> {
+        let mut data = [0; 17];
+        data[1..].copy_from_slice(&peer.0.to_be_bytes());
+        Ok(tag(&self.index, &data))
+    }
+
+    fn key_tag(&self, key: Key) -> Result<Tag, ProtectionError> {
+        Ok(tag(&self.index, &identity(key)))
+    }
+
+    fn seal(&self, position: i64, entry: &Entry) -> Result<Vec<u8>, ProtectionError> {
+        let aad = self.binding(position)?;
+        if entry.text.len() > MAX_STORED_TEXT || entry.text.trim().is_empty() {
+            return Err(InvalidRecord);
+        }
+        let mut header = identity(entry.key);
+        if let Some(receipt) = entry.confirmation {
+            if entry.key != Key::Outgoing(receipt) {
+                return Err(InvalidRecord);
+            }
+            header[0] = CONFIRMED;
+        }
+        let size = PREFIX + HEADER + entry.text.len() + AES_256_GCM_SIV.tag_len();
+        let mut record = Vec::with_capacity(size);
+        record.push(VERSION);
+        record.resize(PREFIX, 0);
+        record.extend_from_slice(&header);
+        record.extend_from_slice(entry.text.as_bytes());
+        let (nonce, tag) = self
+            .cipher
+            .seal_in_place_separate_tag(aad, &mut record[PREFIX..])
+            .map_err(|_| Unavailable)?;
+        record[1..PREFIX].copy_from_slice(nonce.as_ref());
+        record.extend_from_slice(tag.as_ref());
+        Ok(record)
+    }
+
+    fn open(&self, position: i64, sealed: &[u8]) -> Result<Entry, ProtectionError> {
+        let overhead = PREFIX + HEADER + AES_256_GCM_SIV.tag_len();
+        if !(overhead + 1..=overhead + MAX_STORED_TEXT).contains(&sealed.len())
+            || sealed[0] != VERSION
+        {
+            return Err(InvalidRecord);
+        }
+        let aad = self.binding(position)?;
+        let nonce =
+            Nonce::try_assume_unique_for_key(&sealed[1..PREFIX]).map_err(|_| InvalidRecord)?;
+        let mut bytes = Zeroizing::new(sealed[PREFIX..].to_vec());
+        let plaintext = self
+            .cipher
+            .open_in_place(nonce, aad, &mut bytes)
+            .map_err(|_| InvalidRecord)?;
+        decode(plaintext)
+    }
+}
+
+fn decode(bytes: &[u8]) -> Result<Entry, ProtectionError> {
+    let (header, body) = bytes.split_at_checked(HEADER).ok_or(InvalidRecord)?;
+    let peer = PeerId(u128::from_be_bytes(
+        header[1..17].try_into().map_err(|_| InvalidRecord)?,
+    ));
+    let message = u128::from_be_bytes(header[17..].try_into().map_err(|_| InvalidRecord)?);
+    let (key, confirmation) = match header[0] {
+        INCOMING => (
+            Key::Incoming(IncomingKey {
+                sender: peer,
+                message,
+            }),
+            None,
+        ),
+        OUTGOING | CONFIRMED => {
+            let key = MessageKey {
+                recipient: peer,
+                message,
+            };
+            (Key::Outgoing(key), (header[0] == CONFIRMED).then_some(key))
+        }
+        _ => return Err(InvalidRecord),
+    };
+    let text = std::str::from_utf8(body).map_err(|_| InvalidRecord)?;
+    if text.trim().is_empty() {
+        return Err(InvalidRecord);
+    }
+    Ok(Entry {
+        key,
+        text: text.to_owned(),
+        confirmation,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authentication_does_not_replace_record_validation() {
+        let mut secret = [0; 32];
+        aws_lc_rs::rand::fill(&mut secret).unwrap();
+        let records = EncryptedRecords::new(&secret).unwrap();
+        let invalid = |state: u8, text: &[u8]| {
+            let mut payload = vec![0; HEADER];
+            payload[0] = state;
+            payload.extend_from_slice(text);
+            let nonce = records
+                .cipher
+                .seal_in_place_append_tag(records.binding(1).unwrap(), &mut payload)
+                .unwrap();
+            let mut record = vec![VERSION];
+            record.extend_from_slice(nonce.as_ref());
+            record.extend_from_slice(&payload);
+            assert!(matches!(records.open(1, &record), Err(InvalidRecord)));
+        };
+        invalid(0, b"text");
+        invalid(CONFIRMED + 1, b"text");
+        invalid(INCOMING, &[0xff]);
+        invalid(OUTGOING, b" \n");
+        invalid(CONFIRMED, b"");
+        invalid(INCOMING, &vec![b'a'; MAX_STORED_TEXT + 1]);
+    }
+}

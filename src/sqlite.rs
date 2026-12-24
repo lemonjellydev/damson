@@ -2,6 +2,17 @@
 //!
 //! The caller supplies record protection. SQL sees opaque tags, sealed records,
 //! sizes and local order. Callers must never accept arbitrary database paths.
+//!
+//! Schema 3 reserves each lookup, peer and position separately in the same
+//! transaction. A mismatch blocks reuse of the key. This detects one-sided
+//! damage, but cannot detect removal of both records or a database rollback.
+//! Older schemas are refused without migrating their data. SQLite may still
+//! checkpoint the write-ahead log when the connection closes.
+
+#[cfg(feature = "encrypted-history")]
+mod protection;
+#[cfg(feature = "encrypted-history")]
+pub use protection::EncryptedRecords;
 
 use crate::history::{Entry, History, Key, PAGE_SIZE, Page, Unreadable};
 use crate::{IncomingKey, MessageKey, PeerId, validate};
@@ -40,9 +51,15 @@ pub enum Error {
     Database(Option<rusqlite::ErrorCode>),
     InvalidStore,
     IncompleteStore,
+    OlderSchema,
     NewerSchema,
     WrongProfile,
+    /// The submitted text is blank or exceeds the size limit.
+    InvalidText,
+    /// The protection provider could not produce a valid entry or tag.
     InvalidEntry,
+    /// A stored record or its lookup is inconsistent. Do not retry or acknowledge it.
+    DamagedRecord,
     InvalidCursor,
     MissingOutgoing,
     MismatchedReceipt,
@@ -81,7 +98,31 @@ pub struct Cursor {
 // silently make previously saved messages unreadable.
 const MAX_STORED_TEXT: usize = 64 * 1024;
 const MAX_RECORD_BYTES: usize = MAX_STORED_TEXT + 4096;
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 3;
+
+/// Stable local positions include damaged records and gaps between conversations.
+pub struct OrderedPage {
+    pub rows: Vec<(u64, Result<Entry, Unreadable>)>,
+    pub older: Option<Cursor>,
+}
+
+impl Error {
+    pub fn disk_full(&self) -> bool {
+        matches!(
+            self,
+            Self::Database(Some(rusqlite::ErrorCode::DiskFull))
+                | Self::Directory(std::io::ErrorKind::StorageFull)
+        )
+    }
+    pub fn busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Database(Some(
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ))
+        )
+    }
+}
 
 fn store_path(directory: &Path) -> Result<PathBuf, Error> {
     if !directory.is_absolute() {
@@ -157,6 +198,7 @@ impl<P: RecordProtection> SqliteHistory<P> {
             match db.query_one("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? {
                 SCHEMA_VERSION => (),
                 0 => return Err(Error::IncompleteStore),
+                1 | 2 => return Err(Error::OlderSchema),
                 version if version > SCHEMA_VERSION => return Err(Error::NewerSchema),
                 _ => return Err(Error::InvalidStore),
             }
@@ -194,8 +236,15 @@ impl<P: RecordProtection> SqliteHistory<P> {
             tx.execute_batch(
                 "CREATE TABLE profile (
                     id INTEGER PRIMARY KEY CHECK(id=1),
-                    tag BLOB NOT NULL CHECK(length(tag)=32)
+                    tag BLOB NOT NULL CHECK(length(tag)=32),
+                    last_position INTEGER NOT NULL CHECK(last_position>=0)
                  ) STRICT;
+                 CREATE TABLE message_keys (
+                    lookup BLOB PRIMARY KEY CHECK(length(lookup)=32),
+                    position INTEGER NOT NULL CHECK(position>0),
+                    peer BLOB NOT NULL CHECK(length(peer)=32)
+                 ) STRICT, WITHOUT ROWID;
+                 CREATE INDEX reserved ON message_keys(peer, position);
                  CREATE TABLE messages (
                     position INTEGER PRIMARY KEY CHECK(position>0),
                     peer BLOB NOT NULL CHECK(length(peer)=32),
@@ -204,7 +253,7 @@ impl<P: RecordProtection> SqliteHistory<P> {
                  ) STRICT;
                  CREATE INDEX conversation ON messages(peer, position);",
             )?;
-            tx.execute("INSERT INTO profile VALUES(1, ?1)", [profile])?;
+            tx.execute("INSERT INTO profile VALUES(1, ?1, 0)", [profile])?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -216,9 +265,9 @@ impl<P: RecordProtection> SqliteHistory<P> {
     }
 
     fn insert(&mut self, key: Key, text: &str) -> Result<Option<String>, Error> {
-        validate::<()>(text).map_err(|_| Error::InvalidEntry)?;
+        validate::<()>(text).map_err(|_| Error::InvalidText)?;
         if text.len() > MAX_STORED_TEXT {
-            return Err(Error::InvalidEntry);
+            return Err(Error::InvalidText);
         }
         let tx = self
             .db
@@ -229,30 +278,34 @@ impl<P: RecordProtection> SqliteHistory<P> {
             return Ok(Some(entry.text));
         }
 
-        // Reserve the order under the writer lock so it can be authenticated
-        // together with the entry, without a second write.
-        let last: i64 = tx.query_one(
-            "SELECT coalesce(max(position), 0) FROM messages",
-            [],
+        // A missing message must not free its position. Advance the counter
+        // in this transaction so a failed insert leaves no gap.
+        let position: i64 = tx.query_one(
+            "UPDATE profile SET last_position=last_position+1
+             WHERE id=1 AND tag=?1 AND last_position>=0 AND last_position<?2
+             RETURNING last_position",
+            params![protection.profile_tag()?, i64::MAX],
             |row| row.get(0),
         )?;
-        let position = last.checked_add(1).ok_or(Error::InvalidStore)?;
         let entry = Entry {
             key,
             text: text.to_owned(),
             confirmation: None,
         };
         let sealed = seal(protection, position, &entry)?;
-        let changed = tx.execute(
+        let tag = protection.key_tag(key)?;
+        if tx.execute(
+            "INSERT INTO message_keys(position,lookup,peer) VALUES(?1,?2,?3)",
+            params![position, tag, protection.peer_tag(key.peer())?],
+        )? != 1
+        {
+            return Err(Error::InvalidStore);
+        }
+        if tx.execute(
             "INSERT INTO messages(position,peer,lookup,sealed) VALUES(?1,?2,?3,?4)",
-            params![
-                position,
-                protection.peer_tag(key.peer())?,
-                protection.key_tag(key)?,
-                sealed
-            ],
-        )?;
-        if changed != 1 {
+            params![position, protection.peer_tag(key.peer())?, tag, sealed],
+        )? != 1
+        {
             return Err(Error::InvalidStore);
         }
         tx.commit()?;
@@ -270,20 +323,34 @@ fn seal(p: &impl RecordProtection, position: i64, entry: &Entry) -> Result<Vec<u
 
 fn decode(p: &impl RecordProtection, row: &rusqlite::Row<'_>) -> Result<(i64, Entry), Error> {
     let position: i64 = row.get(0)?;
-    let peer: Tag = row.get(1)?;
+    let Some(peer) = row.get::<_, Option<Tag>>(1)? else {
+        return Err(Error::DamagedRecord);
+    };
     let lookup: Tag = row.get(2)?;
-    let sealed: &[u8] = row.get_ref(3)?.as_blob().map_err(|_| Error::InvalidEntry)?;
-    if position <= 0 || sealed.is_empty() || sealed.len() > MAX_RECORD_BYTES {
-        return Err(Error::InvalidEntry);
+    let sealed: &[u8] = row
+        .get_ref(3)?
+        .as_blob()
+        .map_err(|_| Error::DamagedRecord)?;
+    let reserved: Option<i64> = row.get(4)?;
+    if position <= 0
+        || reserved != Some(position)
+        || row.get::<_, Option<Tag>>(5)? != Some(peer)
+        || sealed.is_empty()
+        || sealed.len() > MAX_RECORD_BYTES
+    {
+        return Err(Error::DamagedRecord);
     }
-    let entry = p.open(position, sealed)?;
+    let entry = p.open(position, sealed).map_err(|error| match error {
+        ProtectionError::InvalidRecord => Error::DamagedRecord,
+        ProtectionError::Unavailable => Error::Unavailable,
+    })?;
     if entry.text.len() > MAX_STORED_TEXT
         || entry.text.trim().is_empty()
         || p.peer_tag(entry.key.peer())? != peer
         || p.key_tag(entry.key)? != lookup
         || (matches!(entry.key, Key::Incoming(_)) && entry.confirmation.is_some())
     {
-        return Err(Error::InvalidEntry);
+        return Err(Error::DamagedRecord);
     }
     Ok((position, entry))
 }
@@ -293,15 +360,25 @@ fn lookup(
     p: &impl RecordProtection,
     key: Key,
 ) -> Result<Option<(i64, Entry)>, Error> {
-    let mut statement =
-        db.prepare("SELECT position, peer, lookup, sealed FROM messages WHERE lookup=?1")?;
+    // Read both indexes in one snapshot, even outside a write transaction.
+    // Only absence from both can authorize a new insert.
+    let mut statement = db.prepare(
+        "SELECT m.position, m.peer, m.lookup, m.sealed, k.position, k.peer
+         FROM (SELECT ?1 AS tag) AS wanted
+         LEFT JOIN messages AS m ON m.lookup=wanted.tag
+         LEFT JOIN message_keys AS k ON k.lookup=wanted.tag",
+    )?;
     let mut rows = statement.query([p.key_tag(key)?])?;
-    let Some(row) = rows.next()? else {
+    let row = rows.next()?.ok_or(Error::InvalidStore)?;
+    if row.get::<_, Option<i64>>(0)?.is_none() {
+        if row.get::<_, Option<i64>>(4)?.is_some() || rows.next()?.is_some() {
+            return Err(Error::DamagedRecord);
+        }
         return Ok(None);
-    };
+    }
     let pair = decode(p, row)?;
     if pair.1.key != key || rows.next()?.is_some() {
-        return Err(Error::InvalidEntry);
+        return Err(Error::DamagedRecord);
     }
     Ok(Some(pair))
 }
@@ -348,6 +425,26 @@ impl<P: RecordProtection> History for SqliteHistory<P> {
     }
 
     fn page(&mut self, peer: PeerId, before: Option<&Cursor>) -> Result<Page<Cursor>, Error> {
+        let page = self.ordered_page(peer, before)?;
+        Ok(Page {
+            entries: page.rows.into_iter().map(|(_, entry)| entry).collect(),
+            older: page.older,
+        })
+    }
+}
+
+impl<P: RecordProtection> SqliteHistory<P> {
+    /// Use the exact key when reconciling a send, never absence from a page.
+    pub fn locate(&self, key: Key) -> Result<Option<(u64, Entry)>, Error> {
+        Ok(lookup(&self.db, &self.protection, key)?.map(|(pos, entry)| (pos as u64, entry)))
+    }
+
+    /// Check both indexes so one-sided loss still leaves a visible gap.
+    pub fn ordered_page(
+        &self,
+        peer: PeerId,
+        before: Option<&Cursor>,
+    ) -> Result<OrderedPage, Error> {
         let profile = self.protection.profile_tag()?;
         let end = match before {
             Some(cursor) if cursor.profile != profile || cursor.peer != peer => {
@@ -357,8 +454,16 @@ impl<P: RecordProtection> History for SqliteHistory<P> {
             None => i64::MAX,
         };
         let mut statement = self.db.prepare(
-            "SELECT position, peer, lookup, sealed FROM messages
-             WHERE peer=?1 AND position<=?2 ORDER BY position DESC LIMIT ?3",
+            "WITH positions AS (
+               SELECT position FROM messages WHERE peer=?1 AND position<=?2
+               UNION
+               SELECT position FROM message_keys WHERE peer=?1 AND position<=?2
+               ORDER BY position DESC LIMIT ?3
+             )
+             SELECT p.position, m.peer, m.lookup, m.sealed, k.position, k.peer
+             FROM positions p LEFT JOIN messages m ON m.position=p.position
+             LEFT JOIN message_keys k ON k.lookup=m.lookup
+             ORDER BY p.position DESC",
         )?;
         let mut rows = statement.query(params![
             self.protection.peer_tag(peer)?,
@@ -383,13 +488,19 @@ impl<P: RecordProtection> History for SqliteHistory<P> {
                 return Err(Error::InvalidStore);
             }
             last = Some(position);
-            entries.push(match decode(&self.protection, row) {
-                Ok((_, entry)) if entry.key.peer() == peer => Ok(entry),
-                Ok(_) | Err(Error::InvalidEntry) => Err(Unreadable),
-                Err(error) => return Err(error),
-            });
+            entries.push((
+                position as u64,
+                match decode(&self.protection, row) {
+                    Ok((_, entry)) if entry.key.peer() == peer => Ok(entry),
+                    Ok(_) | Err(Error::DamagedRecord) => Err(Unreadable),
+                    Err(error) => return Err(error),
+                },
+            ));
         }
         entries.reverse();
-        Ok(Page { entries, older })
+        Ok(OrderedPage {
+            rows: entries,
+            older,
+        })
     }
 }

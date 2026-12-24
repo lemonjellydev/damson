@@ -11,9 +11,11 @@ receipts and rejects conflicting duplicates. A message stays unconfirmed
 until its receipt has been saved.
 
 The [history interface](src/history.rs) supports per-profile storage.
-The default [SQLite adapter](src/sqlite.rs) requires a caller-supplied
-record protection implementation. Disable the `sqlite` feature to use
-the delivery logic without SQLite.
+The [SQLite adapter](src/sqlite.rs) stores protected messages and receipts
+in local order. Enable `encrypted-history` for [authenticated record
+encryption](src/sqlite/protection.rs) with a per-profile key. The database
+still exposes record sizes, order and which records belong together.
+Older schemas cannot be opened with this version.
 
 ## Local transport
 

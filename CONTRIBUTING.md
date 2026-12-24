@@ -12,12 +12,14 @@ Run the following commands from the repository root.
 cargo fmt --check
 cargo test --locked
 cargo test --locked --no-default-features
+cargo test --locked --all-features
 cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --no-default-features -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
 
-The transport has a separate lockfile. It uses rustls and builds AWS-LC
-from source. Install the [AWS-LC build prerequisites](https://aws.github.io/aws-lc-rs/requirements/).
+Encrypted history and transport build AWS-LC from source.
+The transport also uses rustls and has its own lockfile. Install the [AWS-LC build prerequisites](https://aws.github.io/aws-lc-rs/requirements/).
 Run these checks for transport changes and changes to shared messaging behavior.
 
 ```sh
