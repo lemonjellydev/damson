@@ -413,7 +413,6 @@ impl Invitation {
             let id = RequestId(link.request_id()?);
             Ok((Pending { name, link, proven }, id))
         })?;
-        active.remaining -= 1;
         active.incoming = Some(Incoming {
             cancel,
             job: Some(job),
@@ -443,6 +442,9 @@ impl Invitation {
             .until
             .min(expires);
         let (mut pending, id) = result.map_err(|_| refused())??;
+        // A TCP connect alone must not consume the invitation. Only a
+        // proven requester presenting the correct code spends an attempt.
+        active.remaining = active.remaining.checked_sub(1).ok_or_else(refused)?;
         if pending.proven == active.profile.certificate
             || active.pending.contains_key(&id)
             || active.pending.len() >= MAX_PENDING
@@ -466,7 +468,7 @@ impl Invitation {
         Some((&request.name, request.proven.as_ref()))
     }
 
-    /// Decline this request. A code can handle up to 32 connection attempts
+    /// Decline this request. A code can handle up to 32 authenticated attempts
     /// over its lifetime, with at most eight requests pending at once.
     pub fn decline(&mut self, id: RequestId, deadline: Instant) -> io::Result<()> {
         let (active, expires) = self.active()?;
@@ -703,7 +705,7 @@ mod tests {
     }
 
     #[test]
-    fn silent_callers_cannot_block_revocation_or_bypass_the_attempt_limit() -> io::Result<()> {
+    fn silent_callers_cannot_block_revocation_or_consume_the_invitation() -> io::Result<()> {
         let local = profile("North");
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let mut invite = Invitation::create(&local, &listener)?;
@@ -721,6 +723,22 @@ mod tests {
             drop(peer);
             assert!(invite.receive(socket, until).is_err());
         }
+        let mut wrong = Code::parse(&invite.code()?)?;
+        *wrong.0.last_mut().unwrap() ^= 1;
+        let denied =
+            std::thread::spawn(move || wrong.send_request(&profile("South"), until).is_err());
+        assert!(invite.receive(listener.accept()?.0, until).is_err());
+        assert!(denied.join().unwrap());
+        assert!(invite.is_active());
+        assert_eq!(invite.0.as_ref().unwrap().remaining, MAX_ATTEMPTS);
+        invite.0.as_mut().unwrap().remaining = 1;
+        let code = Code::parse(&invite.code()?)?;
+        let requester = std::thread::spawn(move || {
+            code.send_request(&profile("South"), until)?.decision(until)
+        });
+        let id = invite.receive(listener.accept()?.0, until)?;
+        invite.decline(id, until)?;
+        assert!(requester.join().unwrap()?.is_none());
         assert!(!invite.is_active());
         Ok(())
     }
