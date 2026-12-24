@@ -40,6 +40,7 @@ pub(super) struct Check {
     ticket: Ticket,
     text: Zeroizing<String>,
     why: Problem,
+    next: Instant,
 }
 
 fn body(entry: Entry, sending: bool) -> Body {
@@ -184,6 +185,7 @@ impl Worker<'_> {
                     ticket,
                     text: Zeroizing::new(text),
                     why: problem(e),
+                    next: Instant::now(),
                 });
                 self.recheck(chat);
             }
@@ -191,14 +193,24 @@ impl Worker<'_> {
         }
     }
 
+    pub(super) fn retry_check(&mut self, chat: ChatId) {
+        if self.talks[chat.0 as usize]
+            .checking
+            .as_ref()
+            .is_some_and(|c| Instant::now() >= c.next)
+        {
+            self.recheck(chat);
+        }
+    }
     pub(super) fn recheck(&mut self, chat: ChatId) {
         let i = chat.0 as usize;
         if let Some(key) = self.talks[i].failed_receive {
             match self.profile.history.locate(key) {
-                Ok(saved) => {
-                    if let Some((pos, entry)) = saved {
-                        self.show(chat, pos, entry, true);
-                    }
+                // Absence confirms the loss. Keep the warning until a
+                // subsequent message arrives or this exact row is recovered.
+                Ok(None) => {}
+                Ok(Some((pos, entry))) => {
+                    self.show(chat, pos, entry, true);
                     self.talks[i].failed_receive = None;
                     self.out.emit(Tell::NotReceived { chat, why: None });
                 }
@@ -208,7 +220,7 @@ impl Worker<'_> {
                 }),
             }
         }
-        let Some(check) = self.talks[i].checking.take() else {
+        let Some(mut check) = self.talks[i].checking.take() else {
             return;
         };
         let ticket = check.ticket;
@@ -229,6 +241,7 @@ impl Worker<'_> {
             Ok(Some(_)) => Problem::DamagedRecord,
             Err(e) => problem(e),
         };
+        check.next = Instant::now() + Duration::from_secs(1);
         self.talks[i].checking = Some(check);
         self.out.emit(Tell::NoHistory { chat, why });
     }
@@ -249,7 +262,7 @@ impl Worker<'_> {
         match session.next_event(deadline(), &mut self.profile.history) {
             Ok(Event::Received { key, is_new }) => {
                 let key = Key::Incoming(key);
-                if self.refresh(chat, key, is_new) && self.talks[i].failed_receive == Some(key) {
+                if self.refresh(chat, key, is_new) && self.talks[i].failed_receive.is_some() {
                     self.talks[i].failed_receive = None;
                     self.out.emit(Tell::NotReceived { chat, why: None });
                 }

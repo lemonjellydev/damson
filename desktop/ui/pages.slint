@@ -1,5 +1,5 @@
 // The pages that open in place of the conversation, and the start page.
-import { About, Art, Invite, Options, Skin, Start, Talk } from "shared.slint";
+import { About, Art, Invite, Mine, Options, Skin, Start, Talk } from "shared.slint";
 import { Glyph, Label, Line1, Portrait, TextButton, ThinBar } from "parts.slint";
 import { Head, Paragraph, Well } from "head.slint";
 
@@ -32,6 +32,8 @@ component Sheet inherits Rectangle {
 }
 
 export component AddPage inherits Rectangle {
+    // Codes only work while both sides are online.
+    private property <bool> online: Mine.standing == "Online";
     Head { title: "Add Friend"; can-go-back: Talk.can-go-back; }
     Well { y: 48px; height: parent.height - 48px;
     Sheet {
@@ -41,9 +43,12 @@ export component AddPage inherits Rectangle {
         all := VerticalLayout {
             y: 16px; height: self.preferred-height;
             spacing: 8px;
+            if !root.online: Paragraph { text: "You are offline. Go online to add a friend."; color: Skin.text; }
+            if !root.online: HorizontalLayout { alignment: start; TextButton { height: 28px; label: "Go Online"; on: true; clicked => { Mine.do("Online"); } } }
+            if !root.online: Rectangle { height: 13px; Rectangle { y: 6px; height: 1px; background: Skin.line; } }
             Title { text: "Invite a friend"; }
             Paragraph { text: "Send a code any way you like. It works once."; }
-            if Invite.code == "": HorizontalLayout { alignment: start; TextButton { height: 28px; label: "Create Code"; clicked => { Invite.create(); } } }
+            if Invite.code == "": HorizontalLayout { alignment: start; TextButton { height: 28px; label: "Create Code"; enabled: root.online; clicked => { Invite.create(); } } }
             if Invite.code != "": Rectangle {
                 height: code.preferred-height + 16px;
                 border-radius: 4px;
@@ -77,7 +82,7 @@ export component AddPage inherits Rectangle {
             entry := Line1 { hint: "Paste it here"; label: "Your friend's code"; }
             HorizontalLayout {
                 alignment: start;
-                TextButton { height: 28px; label: "Send Request"; enabled: entry.text != "" && !Invite.waiting; clicked => { Invite.join(entry.text); } }
+                TextButton { height: 28px; label: "Send Request"; enabled: root.online && entry.text != "" && !Invite.waiting; clicked => { Invite.join(entry.text); } }
             }
             Paragraph {
                 text: Invite.waiting ? "Request sent. Waiting for your friend to accept it."

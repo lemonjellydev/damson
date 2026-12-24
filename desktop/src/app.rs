@@ -1,7 +1,7 @@
 //! What the program knows and how it gets onto the screen: my profile, chats, conversations, adding
 //! friends and settings.
 
-use crate::link::{Ask, ChatId, Profile, ProfileId, RequestId};
+use crate::link::{Ask, ChatId, Profile, ProfileId, RequestId, Tell};
 use crate::runtime::Handle;
 use crate::talks::{Change, Compared, Joining, Talks};
 use crate::windows::{Drag, Place, Which, show_scale};
@@ -16,7 +16,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::mpsc::TryRecvError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long core may take to save and disconnect before the program ends anyway.
 const ENDING: Duration = Duration::from_secs(10);
@@ -61,8 +61,8 @@ pub struct App {
     asks: VecDeque<Ask>,
     /// Core has ended by itself. Nothing can be saved or sent anymore.
     broken: bool,
-    /// The program is about to end.
-    closing: bool,
+    /// The program is about to end, at this time at the latest.
+    ending: Option<Instant>,
     pub talks: Talks,
     /// The conversation that is open, or that comes back after another page.
     pub current: Option<ChatId>,
@@ -109,7 +109,7 @@ impl App {
             core,
             asks: VecDeque::new(),
             broken: false,
-            closing: false,
+            ending: None,
             talks: Talks::default(),
             current: None,
             page: Page::Talk,
@@ -219,10 +219,10 @@ impl App {
 
     /// Core has ended without being asked to.
     fn lose_core(&mut self) {
-        if self.closing {
+        if self.ending.is_some() {
             let _ = slint::quit_event_loop();
         }
-        if self.broken || self.closing {
+        if self.broken || self.ending.is_some() {
             return;
         }
         self.broken = true;
@@ -261,10 +261,10 @@ impl App {
 
     /// Ends the program once core has saved everything and disconnected.
     pub fn finish(&mut self) {
-        if self.closing {
+        if self.ending.is_some() {
             return;
         }
-        self.closing = true;
+        self.ending = Some(Instant::now() + ENDING);
         if self.broken {
             let _ = slint::quit_event_loop();
             return;
@@ -273,6 +273,27 @@ impl App {
         self.main.set_closing(true);
         let _ = self.chat.hide();
         later(ENDING, |_| drop(slint::quit_event_loop()));
+    }
+
+    /// The system ends the program, for example with Quit in the menu or the Dock, or by logging out.
+    /// No window event comes anymore, so this waits for core right here.
+    pub fn end_now(&mut self) {
+        if self.ending.is_none() {
+            self.asks.push_back(Ask::Shutdown);
+        }
+        let end = *self.ending.get_or_insert_with(|| Instant::now() + ENDING);
+        while Instant::now() < end {
+            while let Some(ask) = self.asks.front()
+                && self.core.send(ask.clone()).is_ok()
+            {
+                self.asks.pop_front();
+            }
+            match self.core.try_recv() {
+                Ok(Tell::Stopped) | Err(TryRecvError::Disconnected) => return,
+                Ok(_) => {}
+                Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
     }
 
     pub fn show_change(&mut self, change: &Change) {

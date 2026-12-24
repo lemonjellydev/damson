@@ -345,6 +345,12 @@ pub fn compared(compared: Compared, name: &str) -> String {
             "They don't match. Compare them again. If they still differ, somebody else may be in \
              between you and {name}, so don't trust this chat."
         ),
+        Compared::NotSaved(problem) => {
+            format!(
+                "{} The result isn't saved, so compare again later.",
+                why(problem)
+            )
+        }
     }
 }
 

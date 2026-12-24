@@ -16,7 +16,7 @@ use link::Ask;
 use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, Global, ModelRc, VecModel};
 use std::rc::Rc;
-use windows::{Which, center, finish, listen, show_scale};
+use windows::{Ending, Which, center, finish, listen, show_scale};
 
 slint::include_modules!();
 
@@ -104,6 +104,7 @@ macro_rules! connect_band {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let selector = slint::BackendSelector::new()
         .backend_name("winit".into())
+        .with_winit_custom_application_handler(Ending)
         // Sharp text only exists in the drawing done by the processor.
         .renderer_name("software".into());
     selector.select()?;
@@ -120,7 +121,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     connect_person(Person::get(&chat), Which::Chat);
     Start::get(&main).on_create(|name| with_app(|app| app.create_profile(&name)));
     Start::get(&main).on_pick(|id| with_app(|app| app.open_profile(&id)));
-    Mine::get(&main).on_do(|what| soon(move |app| app.my_menu(&what)));
+    for mine in [Mine::get(&main), Mine::get(&chat)] {
+        mine.on_do(|what| soon(move |app| app.my_menu(&what)));
+    }
     Question::get(&main).on_yes(|| soon(App::finish));
     fill_about(About::get(&main));
     fill_about(About::get(&chat));

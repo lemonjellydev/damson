@@ -80,6 +80,9 @@ impl Offer {
         Ok(offer)
     }
     fn receive(&mut self) -> io::Result<pairing::RequestId> {
+        if let Some(result) = self.invitation.poll_receive() {
+            return result;
+        }
         if self.accept_after > Instant::now() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -87,7 +90,8 @@ impl Offer {
         self.accept_after = Instant::now() + Duration::from_millis(100);
         socket.set_nonblocking(false)?;
         self.invitation
-            .receive(socket, Instant::now() + Duration::from_secs(1))
+            .begin_receive(socket, Instant::now() + Duration::from_secs(1))?;
+        Err(io::ErrorKind::WouldBlock.into())
     }
     pub fn resume(&mut self, expected: &[u8]) -> io::Result<Contact> {
         let id = self.receive()?;
@@ -183,7 +187,13 @@ impl Dial {
             self.pending
                 .take()?
                 .decision(deadline())
-                .map_err(|_| CodeProblem::Uncertain)
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::ConnectionAborted {
+                        CodeProblem::NotValid
+                    } else {
+                        CodeProblem::Uncertain
+                    }
+                })
                 .and_then(|result| result.ok_or(CodeProblem::Declined)),
         )
     }

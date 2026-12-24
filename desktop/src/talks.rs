@@ -28,6 +28,8 @@ pub enum Compared {
     Own,
     Waiting,
     Different,
+    /// The result couldn't be saved, so nothing is known about the value.
+    NotSaved(Problem),
 }
 
 /// A text that core is saving right now.
@@ -475,11 +477,11 @@ impl Talks {
                 self.talk(chat).value = value;
                 change.talk = Some(chat);
             }
-            Tell::Verification { chat, matched } => {
-                self.talk(chat).compared = if matched {
-                    Compared::Idle
-                } else {
-                    Compared::Different
+            Tell::Verification { chat, result } => {
+                self.talk(chat).compared = match result {
+                    Ok(true) => Compared::Idle,
+                    Ok(false) => Compared::Different,
+                    Err(why) => Compared::NotSaved(why),
                 };
                 change.talk = Some(chat);
             }
@@ -864,11 +866,16 @@ mod tests {
         let value = "2c3d".repeat(16);
         assert!(talks.verify(chat, &theirs) == Some(Ask::Verify { chat, value }));
         assert!(talks.verify(chat, &theirs).is_none(), "one at a time");
-        let answer = |matched| Tell::Verification { chat, matched };
-        talks.hear(answer(false));
+        let answer = |result| Tell::Verification { chat, result };
+        talks.hear(answer(Ok(false)));
         assert_eq!(talks.talk(chat).compared, Compared::Different);
         assert!(talks.verify(chat, &theirs).is_some());
-        talks.hear(answer(true));
+        // A full disk must not look like a wrong value.
+        let why = Problem::DiskFull;
+        talks.hear(answer(Err(why)));
+        assert_eq!(talks.talk(chat).compared, Compared::NotSaved(why));
+        assert!(talks.verify(chat, &theirs).is_some());
+        talks.hear(answer(Ok(true)));
         assert_eq!(talks.talk(chat).compared, Compared::Idle);
     }
 

@@ -277,10 +277,11 @@ pub enum Tell {
         chat: ChatId,
         value: String,
     },
-    /// Whether the friend's value was right. If not, they no longer count as verified.
+    /// Whether the friend's value was right. If not, they no longer count as verified. An error says
+    /// nothing about the value, only that the result couldn't be saved.
     Verification {
         chat: ChatId,
-        matched: bool,
+        result: Result<bool, Problem>,
     },
     /// Everything is closed. The program can end.
     Stopped,

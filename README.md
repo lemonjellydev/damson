@@ -10,11 +10,12 @@ Build and run the [desktop app](desktop/src/main.rs) with
 `cargo run --locked --release --manifest-path desktop/Cargo.toml`.
 See [build requirements](CONTRIBUTING.md#build-and-test).
 
-Each window group uses one local profile. Choose **Open Another Profile**
+Each running instance opens one local profile. Choose **Open Another Profile**
 from the profile menu to start another instance. Friends connect through
 **Add Friend**. Invitation codes expire after 15 minutes or one acceptance.
 A display name alone cannot identify someone. Compare verification values
-over a trusted channel.
+over a trusted channel. If Damson closes unexpectedly, you may need
+to compare again.
 
 The app keeps friendships and encrypted history on this Mac. Profile keys
 are held in Keychain. Anyone able to open a profile in the same macOS

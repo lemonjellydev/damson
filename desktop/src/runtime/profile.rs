@@ -86,7 +86,7 @@ fn field(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
 }
 
 impl Book {
-    fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+    fn encode(&self, preserve_verification: bool) -> Result<Zeroizing<Vec<u8>>> {
         let mut buf = Zeroizing::new(Vec::with_capacity(
             MAX_DER + 256 + self.friends.len() * (MAX_DER + 300),
         ));
@@ -102,7 +102,7 @@ impl Book {
             for secret in [&f.local, &f.remote, &f.route] {
                 buf.extend_from_slice(&secret[..]);
             }
-            buf.push(u8::from(f.verified) | (u8::from(f.active) << 1));
+            buf.push(u8::from(preserve_verification && f.verified) | (u8::from(f.active) << 1));
         }
         Ok(buf)
     }
@@ -203,6 +203,18 @@ impl Catalog {
                 .iter()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             {
+                if !entry.file_type().map_err(disk)?.is_dir() {
+                    continue;
+                }
+                let dir = entry.path();
+                if !dir.join("profile").try_exists().map_err(disk)?
+                    && !dir
+                        .join("history/history.sqlite")
+                        .try_exists()
+                        .map_err(disk)?
+                {
+                    continue;
+                }
                 if ids.len() >= MAX_PROFILES {
                     return Err(StorageUnavailable);
                 }
@@ -273,7 +285,7 @@ impl Catalog {
         let opened = match Opened::start(account, dir, guard, key, book, true) {
             Ok(opened) => opened,
             Err(e) => {
-                keychain::remove(&account)?;
+                let _cleanup = keychain::remove(&account);
                 return Err(e);
             }
         };
@@ -341,7 +353,7 @@ impl Opened {
             Store::open(&path, cipher)
         }
         .map_err(profile_error)?;
-        Ok(Self {
+        let opened = Self {
             account,
             dir,
             key,
@@ -349,14 +361,30 @@ impl Opened {
             identity,
             history,
             _guard: guard,
-        })
+        };
+        // A crash or failed write must never restore a verification that
+        // was cleared during this session. Keep the durable state conservative
+        // until all commands have finished and the profile closes cleanly.
+        if opened.friends().iter().any(|f| f.verified) {
+            opened.save()?;
+        }
+        Ok(opened)
     }
     fn save(&self) -> Result<()> {
+        self.persist(false)
+    }
+    pub fn close(&self) -> Result<()> {
+        if self.friends().iter().any(|f| f.verified) {
+            self.persist(true)?;
+        }
+        Ok(())
+    }
+    fn persist(&self, closing: bool) -> Result<()> {
         vault::write(
             &self.dir.join("profile"),
             &self.key,
             &self.account,
-            self.book.encode()?,
+            self.book.encode(closing)?,
         )
     }
     pub fn profile(&self, id: ProfileId) -> Profile {
@@ -371,19 +399,21 @@ impl Opened {
     pub fn friend(&self, id: ChatId) -> &Friend {
         &self.book.friends[id.0 as usize]
     }
-    pub fn stage(&mut self, contact: &Contact) -> Result<ChatId> {
+    pub fn stage(&mut self, contact: &Contact) -> Result<(ChatId, Option<Friend>)> {
         let public = contact.public_key();
         if self.identity.public_key() == public || !valid_name(contact.name()) {
             return Err(IncompleteHistory);
         }
         let existing = self.friends().iter().position(|f| f.public == public);
         let index = existing.unwrap_or(self.friends().len());
-        if index >= MAX_FRIENDS || existing.is_some_and(|i| self.friends()[i].active) {
+        if index >= MAX_FRIENDS {
             return Err(StorageUnavailable);
         }
         let (local, remote, route) = contact.contact_secrets();
         let friend = Friend {
-            peer: contact.peer(),
+            peer: existing
+                .map(|i| self.friends()[i].peer)
+                .unwrap_or_else(|| contact.peer()),
             name: contact.name().to_owned(),
             public: public.to_vec(),
             local: Zeroizing::new(*local),
@@ -400,6 +430,13 @@ impl Opened {
         {
             return Err(IncompleteHistory);
         }
+        // Explicit re-pairing with a known key keeps its local history.
+        // Leave the original route active throughout the readiness exchange.
+        if existing.is_some_and(|i| self.friends()[i].active) {
+            self.book.friends[index].verified = false;
+            self.save()?;
+            return Ok((ChatId(index as u64), Some(friend)));
+        }
         let previous = if let Some(i) = existing {
             Some(std::mem::replace(&mut self.book.friends[i], friend))
         } else {
@@ -414,9 +451,22 @@ impl Opened {
             }
             return Err(e);
         }
-        Ok(ChatId(index as u64))
+        Ok((ChatId(index as u64), None))
     }
-    pub fn activate(&mut self, id: ChatId) -> Result<()> {
+    pub fn activate(&mut self, id: ChatId, replacement: Option<Friend>) -> Result<()> {
+        if let Some(mut friend) = replacement {
+            let original = self.friend(id);
+            if friend.public != original.public || friend.peer != original.peer {
+                return Err(IncompleteHistory);
+            }
+            friend.active = true;
+            let old = std::mem::replace(&mut self.book.friends[id.0 as usize], friend);
+            if let Err(e) = self.save() {
+                self.book.friends[id.0 as usize] = old;
+                return Err(e);
+            }
+            return Ok(());
+        }
         if self.friend(id).active {
             return Ok(());
         }
@@ -436,6 +486,11 @@ impl Opened {
         )
         .is_ok();
         f.verified = matches;
+        // A mismatch is definitive. The file already carries no trust
+        // while this profile is open, including when storage is now full.
+        if !matches {
+            return Ok(false);
+        }
         if let Err(e) = self.save() {
             self.book.friends[id.0 as usize].verified = false;
             return Err(e);
@@ -461,6 +516,114 @@ mod tests {
     }
 
     #[test]
+    fn opening_history_cannot_hide_a_lost_message_or_restore_stale_trust() {
+        use crate::link::{Ask, Problem, Tell};
+        use crate::runtime::{Output, Talk, Worker};
+        use damson_core::{IncomingKey, history::Key};
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(hex(&random::<16>().unwrap()));
+        private_directory(&root, true).unwrap();
+        let account: Id = hex(&random::<16>().unwrap()).as_bytes().try_into().unwrap();
+        let dir = location(&root, &account);
+        private_directory(&dir, true).unwrap();
+        let signing = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
+            .unwrap()
+            .to_pkcs8v1()
+            .unwrap();
+        let mut f = friend(7);
+        f.active = true;
+        f.verified = true;
+        let correct = hex(&f.remote[..]);
+        let key = Zeroizing::new(random().unwrap());
+        let book = Book {
+            name: "Local".into(),
+            signing: Zeroizing::new(signing.as_ref().to_vec()),
+            history: Zeroizing::new(random().unwrap()),
+            friends: vec![f],
+        };
+        let first = Opened::start(
+            account,
+            dir.clone(),
+            lock(&dir).unwrap(),
+            key.clone(),
+            book,
+            true,
+        )
+        .unwrap();
+        first.close().unwrap();
+        drop(first);
+        let book = read_book(&dir, &account, &key).unwrap();
+        assert!(book.friends[0].verified);
+        let opened = Opened::start(
+            account,
+            dir.clone(),
+            lock(&dir).unwrap(),
+            key.clone(),
+            book,
+            false,
+        )
+        .unwrap();
+        let (events, rx) = std::sync::mpsc::sync_channel(32);
+        let out = Output {
+            events,
+            wake: Box::new(|| {}),
+        };
+        let mut worker = Worker {
+            profile: opened,
+            root: &root,
+            out: &out,
+            talks: vec![Talk::new()],
+            online: true,
+            offer: None,
+            joining: None,
+            request_id: 0,
+            turn: 0,
+        };
+        let chat = ChatId(0);
+        worker.talks[0].failed_receive = Some(Key::Incoming(IncomingKey {
+            sender: PeerId(7),
+            message: 5,
+        }));
+        worker.command(Ask::Open(chat));
+        assert!(worker.talks[0].failed_receive.is_some());
+        assert!(
+            !rx.try_iter()
+                .any(|e| matches!(e, Tell::NotReceived { why: None, .. }))
+        );
+
+        // Block metadata writes without altering the previously committed file.
+        worker.profile.dir = dir.join("absent");
+        worker.command(Ask::Verify {
+            chat,
+            value: correct,
+        });
+        assert!(rx.try_iter().any(|e| matches!(
+            e,
+            Tell::Verification {
+                result: Err(Problem::StorageUnavailable),
+                ..
+            }
+        )));
+        worker.command(Ask::Verify {
+            chat,
+            value: "invalid".into(),
+        });
+        assert!(rx.try_iter().any(|e| matches!(
+            e,
+            Tell::Verification {
+                result: Ok(false),
+                ..
+            }
+        )));
+        assert!(!worker.profile.friend(chat).verified);
+        drop(worker);
+        assert!(!read_book(&dir, &account, &key).unwrap().friends[0].verified);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_pending_contact_stays_pending_and_cannot_be_verified() {
         let mut book = Book {
             name: String::from("Local"),
@@ -468,7 +631,7 @@ mod tests {
             history: Zeroizing::new(random().unwrap()),
             friends: vec![friend(1)],
         };
-        let mut raw = book.encode().unwrap();
+        let mut raw = book.encode(true).unwrap();
         let restored = Book::decode(&raw).unwrap();
         assert!(
             restored.friends.len() == 1
@@ -482,14 +645,16 @@ mod tests {
         raw.push(0);
         assert!(Book::decode(&raw).is_err());
         book.friends[0].verified = true;
-        assert!(Book::decode(&book.encode().unwrap()).is_err());
+        assert!(Book::decode(&book.encode(true).unwrap()).is_err());
         book.friends[0].active = true;
-        let restored = Book::decode(&book.encode().unwrap()).unwrap();
+        let restored = Book::decode(&book.encode(true).unwrap()).unwrap();
+        let running = Book::decode(&book.encode(false).unwrap()).unwrap();
+        assert!(running.friends[0].active && !running.friends[0].verified);
         assert!(restored.friends[0].verified);
         book.friends.push(friend(1));
-        assert!(Book::decode(&book.encode().unwrap()).is_err());
+        assert!(Book::decode(&book.encode(true).unwrap()).is_err());
         book.friends[1].peer = PeerId(2);
         book.friends[1].public = book.friends[0].public.clone();
-        assert!(Book::decode(&book.encode().unwrap()).is_err());
+        assert!(Book::decode(&book.encode(true).unwrap()).is_err());
     }
 }

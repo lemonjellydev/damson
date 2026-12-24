@@ -56,8 +56,16 @@ pub fn start(wake: impl Fn() + Send + 'static) -> Handle {
             wake: Box::new(wake),
         };
         let root = std::env::home_dir().map(|dir| dir.join("Library/Application Support/Damson"));
-        run(root.as_deref(), rx, &output);
-        output.emit(Tell::Stopped);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run(root.as_deref(), rx, &output)
+        }));
+        if result.is_ok() {
+            output.emit(Tell::Stopped);
+        } else {
+            // The window must be woken after disconnect to detect worker failure.
+            drop(output.events);
+            (output.wake)();
+        }
     });
     Handle { commands, events }
 }
@@ -131,7 +139,24 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
     let mut delay = Duration::ZERO;
     loop {
         match rx.recv_timeout(delay) {
-            Ok(Ask::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
+            Ok(Ask::Shutdown) => {
+                if worker.profile.close().is_err() {
+                    for (i, _) in worker
+                        .profile
+                        .friends()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| f.verified)
+                    {
+                        out.emit(Tell::NoHistory {
+                            chat: ChatId(i as u64),
+                            why: Problem::StorageUnavailable,
+                        });
+                    }
+                }
+                break;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
             Ok(ask) => worker.command(ask),
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -304,6 +329,7 @@ impl Worker<'_> {
                         .map(Answered::Accepted)
                         .unwrap_or(Answered::Uncertain),
                     Some(None) => Answered::Declined,
+                    None if !accept => Answered::Declined,
                     None => Answered::Uncertain,
                 };
                 self.out.emit(Tell::Answered { request, how });
@@ -317,17 +343,13 @@ impl Worker<'_> {
             }),
             Ask::Verify { chat, value } => {
                 let result = self.profile.verify(chat, &value.replace(' ', ""));
-                if result.is_err() {
-                    self.out.emit(Tell::NoHistory {
-                        chat,
-                        why: Problem::StorageUnavailable,
-                    });
-                }
-                self.chats();
-                self.out.emit(Tell::Verification {
-                    chat,
-                    matched: result.unwrap_or(false),
+                let result = result.map_err(|e| match e {
+                    ProfileProblem::DiskFull => Problem::DiskFull,
+                    ProfileProblem::KeysUnavailable => Problem::KeysUnavailable,
+                    _ => Problem::StorageUnavailable,
                 });
+                self.chats();
+                self.out.emit(Tell::Verification { chat, result });
             }
             Ask::Reconnect(_) | Ask::Shutdown | Ask::CreateProfile(_) | Ask::OpenProfile(_) => {}
         }
@@ -355,27 +377,32 @@ impl Worker<'_> {
     }
 
     fn connect(&mut self, contact: Contact, known: Option<ChatId>) -> Result<ChatId, CodeProblem> {
-        let id = if let Some(id) = known {
+        let (id, replacement) = if let Some(id) = known {
             if self.profile.friend(id).public != contact.public_key() {
                 return Err(CodeProblem::Uncertain);
             }
-            id
+            (id, None)
         } else {
-            let id = self
+            let (id, replacement) = self
                 .profile
                 .stage(&contact)
                 .map_err(|_| CodeProblem::Uncertain)?;
             if self.talks.len() == id.0 as usize {
                 self.talks.push(Talk::new());
             }
-            self.talks[id.0 as usize] = Talk::new();
-            id
+            if replacement.is_some() {
+                self.disconnect(id.0 as usize);
+                self.chats();
+            } else {
+                self.talks[id.0 as usize] = Talk::new();
+            }
+            (id, replacement)
         };
         let session = contact
             .start_chat(self.profile.friend(id).peer, deadline())
             .map_err(|_| CodeProblem::Uncertain)?;
         self.profile
-            .activate(id)
+            .activate(id, replacement)
             .map_err(|_| CodeProblem::Uncertain)?;
         let talk = &mut self.talks[id.0 as usize];
         talk.session = Some(session);
@@ -423,8 +450,15 @@ impl Worker<'_> {
     }
 
     fn poll(&mut self) -> Duration {
+        let mut checking = false;
+        for i in 0..self.talks.len() {
+            if self.talks[i].checking.is_some() {
+                self.retry_check(ChatId(i as u64));
+                checking |= self.talks[i].checking.is_some();
+            }
+        }
         if !self.online {
-            return Duration::from_secs(60);
+            return Duration::from_secs(if checking { 1 } else { 60 });
         }
         if let Some(offer) = &mut self.offer {
             if !offer.live() {

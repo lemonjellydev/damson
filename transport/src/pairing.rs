@@ -216,11 +216,13 @@ impl Waiting {
 
     /// Start waiting immediately. Approval allows five seconds for mutual
     /// confirmation, capped by the remaining invitation lifetime.
-    /// None means an explicit decline. A broken connection leaves the
-    /// outcome uncertain. Never infer a friendship from a lost reply.
+    /// None means an explicit decline. ConnectionAborted before approval
+    /// means no confirmation took place. Never infer a friendship from a lost reply.
     pub fn decision(mut self, deadline: Instant) -> io::Result<Option<Contact>> {
         let deadline = deadline.min(self.deadline);
-        match status(&mut self.link, deadline)? {
+        // Until the approval byte arrives this side has not confirmed the
+        // inner handshake, so a dropped request cannot have been saved.
+        match status(&mut self.link, deadline).map_err(|_| io::ErrorKind::ConnectionAborted)? {
             DECLINED => return Ok(None),
             APPROVED => {}
             _ => return Err(invalid()),
@@ -251,7 +253,25 @@ struct Pending {
     proven: CertificateDer<'static>,
 }
 
+// The listener can still revoke, decline and expire while a new caller
+// is proving key possession. A canceled handshake cannot publish a request.
+struct Incoming {
+    cancel: TcpStream,
+    job: Option<std::thread::JoinHandle<io::Result<(Pending, RequestId)>>>,
+    until: Instant,
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            let _ = self.cancel.shutdown(std::net::Shutdown::Both);
+            let _ = job.join();
+        }
+    }
+}
+
 struct Active {
+    incoming: Option<Incoming>,
     profile: Identity,
     key: InvitationKey,
     code: Code,
@@ -309,6 +329,7 @@ impl Invitation {
             code.0[0] = PROFILE_VERSION;
         }
         Ok(Self(Some(Active {
+            incoming: None,
             profile: profile.clone(),
             key,
             code,
@@ -322,7 +343,7 @@ impl Invitation {
         let now = Instant::now();
         let active = self.0.as_mut().ok_or_else(refused)?;
         active.pending.retain(|_, pending| pending.link.waiting());
-        if active.remaining == 0 && active.pending.is_empty() {
+        if active.remaining == 0 && active.pending.is_empty() && active.incoming.is_none() {
             self.revoke();
             return Err(refused());
         }
@@ -357,41 +378,79 @@ impl Invitation {
     /// Service local decisions between accepts. This call can block up to
     /// five seconds, or less if given an earlier deadline.
     pub fn receive(&mut self, stream: TcpStream, deadline: Instant) -> io::Result<RequestId> {
+        self.begin_receive(stream, deadline)?;
+        self.finish_receive()
+    }
+
+    /// Start at most one bounded handshake without blocking the invitation owner.
+    pub fn begin_receive(&mut self, stream: TcpStream, deadline: Instant) -> io::Result<()> {
         let (active, expires) = self.active()?;
         if stream.local_addr()? != SocketAddr::from((Ipv4Addr::LOCALHOST, active.code.port()))
             || !stream.peer_addr()?.ip().is_loopback()
         {
             return Err(refused());
         }
-        if active.pending.len() >= MAX_PENDING || active.remaining == 0 {
+        if active.pending.len() >= MAX_PENDING || active.remaining == 0 || active.incoming.is_some()
+        {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let until = deadline.min(expires).min(Instant::now() + REQUEST_TIMEOUT);
-        let mut link = active.key.accept(stream, until, active.profile.is_raw())?;
+        let key = active.key.clone();
+        let raw = active.profile.is_raw();
+        let expected = active.code.0;
+        let cancel = stream.try_clone()?;
+        let job = std::thread::Builder::new().spawn(move || {
+            let mut link = key.accept(stream, until, raw)?;
+            let mut code = [0; SIZE];
+            link.read(until, |r| r.read_exact(&mut code))?;
+            verify_slices_are_equal(&code, &expected).map_err(|_| refused())?;
+            let name = if raw {
+                read_name(&mut link, until)?
+            } else {
+                String::new()
+            };
+            let proven = link.requester()?;
+            let id = RequestId(link.request_id()?);
+            Ok((Pending { name, link, proven }, id))
+        })?;
         active.remaining -= 1;
-        let mut code = [0; SIZE];
-        link.read(until, |r| r.read_exact(&mut code))?;
-        verify_slices_are_equal(&code, &active.code.0).map_err(|_| refused())?;
-        let name = if active.profile.is_raw() {
-            read_name(&mut link, until)?
-        } else {
-            String::new()
-        };
-        let proven = link.requester()?;
-        let id = RequestId(link.request_id()?);
-        if active
-            .expires
-            .remaining_at(Instant::now(), SystemTime::now())
-            .is_none()
-        {
-            self.revoke();
-            return Err(timeout());
+        active.incoming = Some(Incoming {
+            cancel,
+            job: Some(job),
+            until,
+        });
+        Ok(())
+    }
+
+    /// None means there is no completed handshake. Service local commands first.
+    pub fn poll_receive(&mut self) -> Option<io::Result<RequestId>> {
+        let incoming = self.0.as_ref()?.incoming.as_ref()?;
+        if !incoming.job.as_ref()?.is_finished() {
+            return None;
         }
-        if proven == active.profile.certificate || active.pending.contains_key(&id) {
+        Some(self.finish_receive())
+    }
+
+    fn finish_receive(&mut self) -> io::Result<RequestId> {
+        let active = self.0.as_mut().ok_or_else(refused)?;
+        let incoming = active.incoming.as_mut().ok_or_else(refused)?;
+        let result = incoming.job.take().ok_or_else(refused)?.join();
+        let (active, expires) = self.active()?;
+        let until = active
+            .incoming
+            .take()
+            .ok_or_else(refused)?
+            .until
+            .min(expires);
+        let (mut pending, id) = result.map_err(|_| refused())??;
+        if pending.proven == active.profile.certificate
+            || active.pending.contains_key(&id)
+            || active.pending.len() >= MAX_PENDING
+        {
             return Err(refused());
         }
-        link.write(&[READY], until)?;
-        active.pending.insert(id, Pending { name, link, proven });
+        pending.link.write(&[READY], until)?;
+        active.pending.insert(id, pending);
         Ok(id)
     }
 
@@ -407,7 +466,7 @@ impl Invitation {
         Some((&request.name, request.proven.as_ref()))
     }
 
-    /// Decline this request. A code can handle up to 32 authenticated attempts
+    /// Decline this request. A code can handle up to 32 connection attempts
     /// over its lifetime, with at most eight requests pending at once.
     pub fn decline(&mut self, id: RequestId, deadline: Instant) -> io::Result<()> {
         let (active, expires) = self.active()?;
@@ -640,6 +699,29 @@ mod tests {
             }
             join.join().unwrap()?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn silent_callers_cannot_block_revocation_or_bypass_the_attempt_limit() -> io::Result<()> {
+        let local = profile("North");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut invite = Invitation::create(&local, &listener)?;
+        let peer = TcpStream::connect(listener.local_addr()?)?;
+        let until = Instant::now() + Duration::from_secs(5);
+        invite.begin_receive(listener.accept()?.0, until)?;
+        assert!(invite.poll_receive().is_none());
+        invite.revoke();
+        assert!(!invite.is_active());
+        drop(peer);
+        let mut invite = Invitation::create(&local, &listener)?;
+        for _ in 0..MAX_ATTEMPTS {
+            let peer = TcpStream::connect(listener.local_addr()?)?;
+            let socket = listener.accept()?.0;
+            drop(peer);
+            assert!(invite.receive(socket, until).is_err());
+        }
+        assert!(!invite.is_active());
         Ok(())
     }
 

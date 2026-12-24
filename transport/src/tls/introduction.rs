@@ -163,6 +163,7 @@ impl ClientCertVerifier for RawRequester {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct InvitationKey {
     key: Arc<CertifiedKey>,
     pub(crate) pin: [u8; 32],

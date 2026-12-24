@@ -4,10 +4,11 @@
 use crate::Art;
 use crate::app::{App, later, soon, with_app};
 use crate::dock::{self, Rect, Side};
-use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
+use slint::winit_030::{CustomApplicationHandler, EventResult, WinitWindowAccessor, winit};
 use slint::{ComponentHandle, Global, PhysicalPosition, PhysicalSize};
 use std::time::Duration;
 use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event_loop::ActiveEventLoop;
 use winit::window::Window as RealWindow;
 
 /// The narrowest chat window, at 100% scaling. The same as in `windows.slint`.
@@ -324,6 +325,16 @@ pub fn finish(window: &RealWindow) {
 
 #[cfg(not(windows))]
 pub fn finish(_: &RealWindow) {}
+
+/// Hears when the program ends, however that came about.
+pub struct Ending;
+
+impl CustomApplicationHandler for Ending {
+    fn exiting(&mut self, _: &ActiveEventLoop) -> EventResult {
+        with_app(App::end_now);
+        EventResult::Propagate
+    }
+}
 
 /// Follows the pointer and the keyboard focus.
 pub fn listen(window: &slint::Window, which: Which) {
