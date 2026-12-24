@@ -1,0 +1,79 @@
+//! Per-profile message history. Call from a storage worker.
+
+use crate::{IncomingKey, MessageKey, MismatchedReceipt, Outgoing, PeerId};
+
+pub const PAGE_SIZE: usize = 50;
+
+/// Incoming and outgoing IDs are independent, even within one conversation.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Key {
+    Incoming(IncomingKey),
+    Outgoing(MessageKey),
+}
+
+impl Key {
+    pub fn peer(self) -> PeerId {
+        match self {
+            Self::Incoming(key) => key.sender,
+            Self::Outgoing(key) => key.recipient,
+        }
+    }
+}
+
+/// A saved message in its original direction.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub key: Key,
+    pub text: String,
+    pub confirmation: Option<MessageKey>,
+}
+
+impl Entry {
+    /// Restore a saved send without replaying it. On a receipt mismatch keep
+    /// the row visible as unconfirmed and surface the error separately.
+    pub fn restore_outgoing(&self) -> Result<Option<Outgoing>, MismatchedReceipt> {
+        match self.key {
+            Key::Incoming(_) => Ok(None),
+            Key::Outgoing(key) => Outgoing::restore(key, self.confirmation).map(Some),
+        }
+    }
+}
+
+/// An individual record failed validation. Show its place without its contents.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Unreadable;
+
+pub struct Page<C> {
+    pub entries: Vec<Result<Entry, Unreadable>>,
+    pub older: Option<C>,
+}
+
+/// Success means the complete change has committed. Read errors must never be
+/// treated as absence. No operation starts a send or retries a failed attempt.
+pub trait History {
+    type Error;
+    type Cursor;
+
+    /// Insert once. A reused key returns false even for identical text.
+    fn insert_outgoing(&mut self, key: MessageKey, text: &str) -> Result<bool, Self::Error>;
+
+    /// Return the original text on a duplicate, leaving the row unchanged.
+    fn insert_incoming(
+        &mut self,
+        key: IncomingKey,
+        text: &str,
+    ) -> Result<Option<String>, Self::Error>;
+
+    /// Confirm only an existing outgoing message. Repeated saves are idempotent.
+    fn save_confirmation(&mut self, key: MessageKey) -> Result<(), Self::Error>;
+
+    fn find(&self, key: Key) -> Result<Option<Entry>, Self::Error>;
+
+    /// Return at most PAGE_SIZE older messages, in display order. None starts
+    /// at the newest page. A cursor must belong to this conversation.
+    fn page(
+        &mut self,
+        peer: PeerId,
+        before: Option<&Self::Cursor>,
+    ) -> Result<Page<Self::Cursor>, Self::Error>;
+}
