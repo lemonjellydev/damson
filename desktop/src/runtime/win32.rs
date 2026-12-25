@@ -345,7 +345,9 @@ mod tests {
         drop(locked);
         assert_eq!(fs::read(&file).unwrap(), b"previous");
         assert_eq!(fs::read(&temp).unwrap(), b"replacement");
+        let reader = read_file(&file).unwrap();
         replace(&temp, &file).unwrap();
+        drop(reader);
         assert_eq!(fs::read(&file).unwrap(), b"replacement");
         fs::remove_file(file).unwrap();
         fs::remove_dir(path).unwrap();

@@ -191,6 +191,36 @@ fn lock(dir: &Path) -> Result<File> {
     Ok(file)
 }
 
+// Never follow a redirected directory while discovering profiles. A failed
+// probe is different from an empty directory. Keep an unreadable candidate
+// in the list and let the normal profile checks report its own error.
+fn profile_candidate(entry: &fs::DirEntry) -> bool {
+    use std::io::ErrorKind::NotFound;
+    let Ok(meta) = entry.metadata() else {
+        return true;
+    };
+    if !meta.is_dir() {
+        return false;
+    }
+    #[cfg(windows)]
+    if !super::win32::ordinary(&meta) {
+        return false;
+    }
+    let dir = entry.path();
+    if !matches!(dir.join("profile").symlink_metadata(), Err(e) if e.kind() == NotFound) {
+        return true;
+    }
+    let history = dir.join("history");
+    match history.symlink_metadata() {
+        Err(e) => return e.kind() != NotFound,
+        Ok(meta) if !meta.is_dir() => return true,
+        #[cfg(windows)]
+        Ok(meta) if !super::win32::ordinary(&meta) => return true,
+        Ok(_) => {}
+    }
+    !matches!(history.join("history.sqlite").symlink_metadata(), Err(e) if e.kind() == NotFound)
+}
+
 impl Catalog {
     pub fn load(root: PathBuf) -> Result<Self> {
         if !root.is_absolute() {
@@ -211,20 +241,7 @@ impl Catalog {
                 .iter()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
             {
-                if !entry.file_type().map_err(disk)?.is_dir() {
-                    continue;
-                }
-                let dir = entry.path();
-                #[cfg(windows)]
-                if !super::win32::ordinary(&entry.metadata().map_err(disk)?) {
-                    continue;
-                }
-                if !dir.join("profile").try_exists().map_err(disk)?
-                    && !dir
-                        .join("history/history.sqlite")
-                        .try_exists()
-                        .map_err(disk)?
-                {
+                if !profile_candidate(&entry) {
                     continue;
                 }
                 if ids.len() >= MAX_PROFILES {
@@ -543,6 +560,27 @@ impl Opened {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn one_damaged_directory_cannot_block_other_profiles() {
+        let root = std::env::temp_dir().join(hex(&random::<16>().unwrap()));
+        private_directory(&root, true).unwrap();
+        let healthy = [b'1'; 32];
+        let broken = [b'2'; 32];
+        let empty = [b'3'; 32];
+        for id in [healthy, broken, empty] {
+            private_directory(&location(&root, &id), true).unwrap();
+        }
+        let book = location(&root, &healthy).join("profile");
+        fs::write(&book, b"preserve").unwrap();
+        let invalid = location(&root, &broken).join("history");
+        fs::write(&invalid, b"unexpected file").unwrap();
+        let catalog = Catalog::load(root.clone()).unwrap();
+        assert_eq!(catalog.ids, [healthy, broken]);
+        assert_eq!(fs::read(&book).unwrap(), b"preserve");
+        assert_eq!(fs::read(&invalid).unwrap(), b"unexpected file");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn friend(peer: u128) -> Friend {
         Friend {
             peer: PeerId(peer),
