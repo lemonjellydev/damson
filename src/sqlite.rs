@@ -104,6 +104,9 @@ const MAX_STORED_TEXT: usize = 64 * 1024;
 const MAX_RECORD_BYTES: usize = MAX_STORED_TEXT + 4096;
 const DRAFT_SCHEMA: i64 = 4;
 const FILE_SCHEMA: i64 = 5;
+// Keep older records readable even if the limit on new transfers is lowered.
+const MAX_STORED_FILE: u64 = 100_000_000;
+const _: () = assert!(crate::file::MAX_FILE_BYTES <= MAX_STORED_FILE);
 
 fn schema(db: &Connection) -> Result<i64, Error> {
     Ok(db.query_one("PRAGMA user_version", [], |row| row.get(0))?)
@@ -416,7 +419,7 @@ fn decode(
     let valid = match &entry.content {
         Content::Text(text) => text.len() <= MAX_STORED_TEXT && !text.trim().is_empty(),
         Content::File(file) => {
-            file.size <= crate::file::MAX_FILE_BYTES
+            file.size <= MAX_STORED_FILE
                 && entry.confirmation.is_none()
                 && schema(db)? == FILE_SCHEMA
         }

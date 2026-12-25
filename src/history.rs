@@ -20,6 +20,14 @@ impl Key {
     }
 }
 
+/// An interrupted transfer stays uncertain unless the outcome was saved.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FileStatus {
+    Unconfirmed,
+    Stopped,
+    Complete,
+}
+
 /// File records contain the offered name and size only. Completion means
 /// a committed export for an incoming file and a saved receipt for an
 /// outgoing file. Local paths and file content stay out of chat history.
@@ -27,7 +35,7 @@ impl Key {
 pub struct FileRecord {
     pub name: crate::file::FileName,
     pub size: u64,
-    pub complete: bool,
+    pub status: FileStatus,
 }
 
 #[derive(Clone, PartialEq, Eq)]

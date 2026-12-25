@@ -1,8 +1,8 @@
 //! Version 1 of the encrypted message body and its SQLite indexes.
 
-use super::{MAX_STORED_TEXT, ProtectionError, RecordProtection, Tag};
-use crate::file::{FileName, MAX_FILE_BYTES};
-use crate::history::{Content, Entry, FileRecord, Key};
+use super::{MAX_STORED_FILE, MAX_STORED_TEXT, ProtectionError, RecordProtection, Tag};
+use crate::file::FileName;
+use crate::history::{Content, Entry, FileRecord, FileStatus, Key};
 use crate::{IncomingKey, MessageKey, PeerId};
 use ProtectionError::{InvalidRecord, Unavailable};
 use aws_lc_rs::aead::{AES_256_GCM_SIV, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
@@ -21,6 +21,8 @@ const OFFER_RECEIVED: u8 = 4;
 const FILE_SAVED: u8 = 5;
 const OFFER_SENT: u8 = 6;
 const FILE_CONFIRMED: u8 = 7;
+const INCOMING_STOPPED: u8 = 8;
+const OUTGOING_STOPPED: u8 = 9;
 
 /// Protects message contents and identifies rows for one local profile.
 ///
@@ -164,14 +166,16 @@ impl RecordProtection for EncryptedRecords {
                 (None, text.as_bytes())
             }
             Content::File(file) => {
-                if file.size > MAX_FILE_BYTES || entry.confirmation.is_some() {
+                if file.size > MAX_STORED_FILE || entry.confirmation.is_some() {
                     return Err(InvalidRecord);
                 }
-                header[0] = match (entry.key, file.complete) {
-                    (Key::Incoming(_), false) => OFFER_RECEIVED,
-                    (Key::Incoming(_), true) => FILE_SAVED,
-                    (Key::Outgoing(_), false) => OFFER_SENT,
-                    (Key::Outgoing(_), true) => FILE_CONFIRMED,
+                header[0] = match (entry.key, file.status) {
+                    (Key::Incoming(_), FileStatus::Unconfirmed) => OFFER_RECEIVED,
+                    (Key::Incoming(_), FileStatus::Complete) => FILE_SAVED,
+                    (Key::Incoming(_), FileStatus::Stopped) => INCOMING_STOPPED,
+                    (Key::Outgoing(_), FileStatus::Unconfirmed) => OFFER_SENT,
+                    (Key::Outgoing(_), FileStatus::Complete) => FILE_CONFIRMED,
+                    (Key::Outgoing(_), FileStatus::Stopped) => OUTGOING_STOPPED,
                 };
                 (Some(file.size.to_be_bytes()), file.name.as_str().as_bytes())
             }
@@ -224,14 +228,14 @@ fn decode(bytes: &[u8]) -> Result<Entry, ProtectionError> {
     ));
     let message = u128::from_be_bytes(header[17..].try_into().map_err(|_| InvalidRecord)?);
     let (key, confirmation) = match header[0] {
-        INCOMING | OFFER_RECEIVED | FILE_SAVED => (
+        INCOMING | OFFER_RECEIVED | FILE_SAVED | INCOMING_STOPPED => (
             Key::Incoming(IncomingKey {
                 sender: peer,
                 message,
             }),
             None,
         ),
-        OUTGOING | CONFIRMED | OFFER_SENT | FILE_CONFIRMED => {
+        OUTGOING | CONFIRMED | OFFER_SENT | FILE_CONFIRMED | OUTGOING_STOPPED => {
             let key = MessageKey {
                 recipient: peer,
                 message,
@@ -241,10 +245,11 @@ fn decode(bytes: &[u8]) -> Result<Entry, ProtectionError> {
         _ => return Err(InvalidRecord),
     };
     let content = match header[0] {
-        OFFER_RECEIVED | FILE_SAVED | OFFER_SENT | FILE_CONFIRMED => {
+        OFFER_RECEIVED | FILE_SAVED | OFFER_SENT | FILE_CONFIRMED | INCOMING_STOPPED
+        | OUTGOING_STOPPED => {
             let (length, name) = body.split_at_checked(8).ok_or(InvalidRecord)?;
             let size = u64::from_be_bytes(length.try_into().map_err(|_| InvalidRecord)?);
-            if size > MAX_FILE_BYTES {
+            if size > MAX_STORED_FILE {
                 return Err(InvalidRecord);
             }
             let plain = std::str::from_utf8(name).map_err(|_| InvalidRecord)?;
@@ -252,7 +257,11 @@ fn decode(bytes: &[u8]) -> Result<Entry, ProtectionError> {
             Content::File(FileRecord {
                 name,
                 size,
-                complete: matches!(header[0], FILE_SAVED | FILE_CONFIRMED),
+                status: match header[0] {
+                    FILE_SAVED | FILE_CONFIRMED => FileStatus::Complete,
+                    INCOMING_STOPPED | OUTGOING_STOPPED => FileStatus::Stopped,
+                    _ => FileStatus::Unconfirmed,
+                },
             })
         }
         _ => {
@@ -293,7 +302,7 @@ mod tests {
             assert!(matches!(records.open(1, &record), Err(InvalidRecord)));
         };
         invalid(0, b"text");
-        invalid(FILE_CONFIRMED + 1, b"text");
+        invalid(OUTGOING_STOPPED + 1, b"text");
         invalid(OFFER_RECEIVED, b"text");
         invalid(OFFER_SENT, &0u64.to_be_bytes());
         invalid(FILE_CONFIRMED, b"\x00\x00\x00\x00\x00\x00\x00\x01../a");

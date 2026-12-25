@@ -10,6 +10,7 @@ pub use name::{FileName, Unsuitable};
 use std::borrow::Cow;
 use std::io::{self, Read};
 
+/// Limit on live offers. The storage reader keeps its own compatibility limit.
 pub const MAX_FILE_BYTES: u64 = 100_000_000;
 pub const CHUNK_BYTES: usize = 16 * 1024;
 pub const WINDOW_BYTES: u64 = 4 * CHUNK_BYTES as u64;

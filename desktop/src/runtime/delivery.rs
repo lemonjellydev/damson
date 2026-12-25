@@ -4,7 +4,7 @@ use super::{Worker, deadline};
 use crate::link::*;
 use damson_core::{
     MessageError,
-    history::{Content, Entry, Key},
+    history::{Content, Entry, FileStatus, Key},
     sqlite::Error,
 };
 use damson_transport::{Event, ReceiveError, SendError};
@@ -61,18 +61,19 @@ pub(super) fn body(entry: Entry, sending: bool) -> Body {
     let text = match entry.content {
         Content::Text(text) => text,
         Content::File(file) => {
-            let state = match (entry.key, file.complete) {
-                (Key::Incoming(_), true) => "File saved",
-                (Key::Incoming(_), false) => "File save unconfirmed",
-                (Key::Outgoing(_), true) => "File delivered",
-                (Key::Outgoing(_), false) => "File delivery unconfirmed",
+            let state = match (entry.key, file.status) {
+                (_, FileStatus::Stopped) => "File transfer stopped",
+                (Key::Incoming(_), FileStatus::Complete) => "File saved",
+                (Key::Incoming(_), FileStatus::Unconfirmed) => "File save unconfirmed",
+                (Key::Outgoing(_), FileStatus::Complete) => "File delivered",
+                (Key::Outgoing(_), FileStatus::Unconfirmed) => "File delivery unconfirmed",
             };
             let text = format!("{state} · {} bytes\n{}", file.size, file.name.as_str());
             return match entry.key {
                 Key::Incoming(_) => Body::Theirs(text),
                 Key::Outgoing(_) => Body::Mine(
                     text,
-                    if file.complete {
+                    if file.status == FileStatus::Complete {
                         Delivery::Delivered
                     } else {
                         Delivery::Unconfirmed

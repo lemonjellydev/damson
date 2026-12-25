@@ -24,6 +24,8 @@ impl FileName {
     pub const MAX_BYTES: usize = LONGEST - LAST_NUMBER.len();
 
     /// Validate both outgoing and incoming names before offering a transfer.
+    /// Schema 5 also uses this grammar. Preserve a reader for existing names
+    /// before tightening any rules for new transfers.
     pub fn new(name: &str) -> Result<Self, Unsuitable> {
         if name.len() > Self::MAX_BYTES {
             return Err(Unsuitable);

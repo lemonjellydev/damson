@@ -3,7 +3,7 @@
 
 use super::{EncryptedRecords, Error, SqliteHistory, lookup, seal};
 use crate::file::{FileName, MAX_FILE_BYTES};
-use crate::history::{Content, Entry, FileRecord, Key};
+use crate::history::{Content, Entry, FileRecord, FileStatus, Key};
 use rusqlite::{TransactionBehavior, params};
 
 impl SqliteHistory<EncryptedRecords> {
@@ -18,7 +18,7 @@ impl SqliteHistory<EncryptedRecords> {
             content: Content::File(FileRecord {
                 name,
                 size,
-                complete: false,
+                status: FileStatus::Unconfirmed,
             }),
             confirmation: None,
         })?;
@@ -29,6 +29,21 @@ impl SqliteHistory<EncryptedRecords> {
     /// the authenticated Saved event on the original connection.
     /// Match the exact local key, offered name and size before updating.
     pub fn complete_file(&mut self, key: Key, name: &FileName, size: u64) -> Result<(), Error> {
+        self.finish_file(key, name, size, FileStatus::Complete)
+    }
+
+    /// Use only for a definite stop, never for a missing final receipt.
+    pub fn stop_file(&mut self, key: Key, name: &FileName, size: u64) -> Result<(), Error> {
+        self.finish_file(key, name, size, FileStatus::Stopped)
+    }
+
+    fn finish_file(
+        &mut self,
+        key: Key,
+        name: &FileName,
+        size: u64,
+        outcome: FileStatus,
+    ) -> Result<(), Error> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -40,8 +55,11 @@ impl SqliteHistory<EncryptedRecords> {
         if file.name != *name || file.size != size {
             return Err(Error::MismatchedReceipt);
         }
-        if !file.complete {
-            file.complete = true;
+        if file.status != outcome {
+            if file.status != FileStatus::Unconfirmed {
+                return Err(Error::MismatchedReceipt);
+            }
+            file.status = outcome;
             let sealed = seal(&self.protection, position, &entry)?;
             if tx.execute(
                 "UPDATE messages SET sealed=?1 WHERE position=?2",

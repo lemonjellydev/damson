@@ -1,7 +1,7 @@
 use super::encrypted::secret;
 use super::{B, Location, MARKER, RECEIVED, SENT, readable};
 use damson_core::file::{FileName, MAX_FILE_BYTES};
-use damson_core::history::{Content, Entry, History, Key};
+use damson_core::history::{Content, Entry, FileStatus, History, Key};
 use damson_core::sqlite::{
     EncryptedRecords, Error, ProtectionError, RecordProtection, SqliteHistory,
 };
@@ -18,7 +18,16 @@ fn check(entry: &Entry, expected: Key, size: u64, complete: bool) {
     let Content::File(file) = &entry.content else {
         panic!("file replaced by text")
     };
-    assert!(file.name == name() && file.size == size && file.complete == complete);
+    assert!(
+        file.name == name()
+            && file.size == size
+            && file.status
+                == if complete {
+                    FileStatus::Complete
+                } else {
+                    FileStatus::Unconfirmed
+                }
+    );
 }
 
 #[test]
@@ -56,6 +65,10 @@ fn files_survive_reopening_without_paths_plaintext_or_false_confirmations() {
     }
     for _ in 0..2 {
         store.complete_file(received, &name(), 0).unwrap();
+        assert_eq!(
+            store.stop_file(received, &name(), 0),
+            Err(Error::MismatchedReceipt)
+        );
     }
     for pass in 0..=1 {
         for f in fs::read_dir(&dir.0).unwrap() {
@@ -74,6 +87,39 @@ fn files_survive_reopening_without_paths_plaintext_or_false_confirmations() {
         assert!(store.locate(received).unwrap().unwrap().0 == 2);
         assert_eq!(store.draft(B).unwrap().as_deref(), Some(MARKER));
         store.complete_file(sent, &name(), MAX_FILE_BYTES).unwrap();
+    }
+}
+
+#[test]
+fn stops_survive_reopening_and_cannot_turn_into_receipts() {
+    let dir = Location::new();
+    let key = secret();
+    let records = || EncryptedRecords::new(&key).unwrap();
+    let mut store = SqliteHistory::create(&dir.0, records()).unwrap();
+    let keys = [Key::Outgoing(SENT), Key::Incoming(RECEIVED)];
+    for k in keys {
+        assert!(store.insert_file(k, name(), 13).unwrap());
+        assert_eq!(
+            store.stop_file(k, &name(), 0),
+            Err(Error::MismatchedReceipt)
+        );
+        check(&store.find(k).unwrap().unwrap(), k, 13, false);
+        store.stop_file(k, &name(), 13).unwrap();
+    }
+    drop(store);
+    let mut store = SqliteHistory::open(&dir.0, records()).unwrap();
+    for k in keys {
+        store.stop_file(k, &name(), 13).unwrap();
+        assert_eq!(
+            store.complete_file(k, &name(), 13),
+            Err(Error::MismatchedReceipt)
+        );
+        let entry = store.find(k).unwrap().unwrap();
+        assert!(entry.key == k && entry.confirmation.is_none());
+        let Content::File(file) = entry.content else {
+            panic!("expected file")
+        };
+        assert!(file.name == name() && file.size == 13 && file.status == FileStatus::Stopped);
     }
 }
 
