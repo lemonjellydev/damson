@@ -7,10 +7,12 @@
 //! Use a separate worker for each connection. Dispatch work only after
 //! authentication. Keep the same profile store for the entire session.
 
+mod files;
 pub mod pairing;
 mod stream;
 mod tls;
 
+pub use files::{FileEvent, FileId};
 pub use stream::RelayStream;
 
 pub use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -43,6 +45,7 @@ pub enum SendError<E> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
+    File(FileEvent),
     Received { key: IncomingKey, is_new: bool },
     Delivered(MessageKey),
     IgnoredReceipt,
@@ -157,6 +160,7 @@ pub struct SavedPeer<'a> {
 pub struct Session {
     link: Option<tls::Link>,
     pending: Pending,
+    files: Option<files::Files>,
 }
 
 impl Session {
@@ -175,6 +179,7 @@ impl Session {
         Ok(Self {
             link: Some(link),
             pending: Pending::new(peer),
+            files: None,
         })
     }
 
@@ -323,6 +328,13 @@ impl Session {
                 ReceiveError::Closed(e.kind())
             })?;
         match frame {
+            Frame::File { id, packet } => self
+                .receive_packet(id, packet, limit)
+                .map(Event::File)
+                .map_err(|e| {
+                    self.link.take();
+                    ReceiveError::Closed(e.kind())
+                }),
             Frame::Receipt { id } => self.pending.confirm(id, |key| store.save_confirmation(key)),
             Frame::Message { id, text } => {
                 let sender = self.pending.peer;

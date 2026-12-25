@@ -1,13 +1,14 @@
-//! Direct messages and receipts on an already authenticated, encrypted stream.
+//! Direct messages, file transfers and receipts on an already authenticated, encrypted stream.
 //!
 //! Each frame starts with a one-byte kind, a 128-bit message ID and a 32-bit
-//! payload length in bytes. Integers are big-endian. Only messages have a body.
+//! payload length in bytes. Integers are big-endian.
 //! The connection supplies the peer identity. A frame cannot select a peer.
 //!
 //! Set deadlines on the stream. Close it on any error, including partial I/O.
 //! Reads and writes may block and must run off the UI thread.
 
-use crate::{MAX_TEXT_BYTES, validate};
+use crate::{MAX_TEXT_BYTES, file::Packet, validate};
+use std::borrow::Cow;
 use std::io::{self, Read, Write};
 
 const TEXT: u8 = 1;
@@ -17,6 +18,7 @@ const RECEIPT: u8 = 2;
 pub enum Frame {
     Message { id: u128, text: String },
     Receipt { id: u128 },
+    File { id: u128, packet: Packet },
 }
 
 fn invalid() -> io::Error {
@@ -43,7 +45,10 @@ impl Frame {
                 validate::<()>(&text).map_err(|_| invalid())?;
                 Ok(Self::Message { id, text })
             }
-            _ => Err(invalid()),
+            (kind, len) => Ok(Self::File {
+                id,
+                packet: Packet::read(kind, len, stream)?,
+            }),
         }
     }
 
@@ -53,13 +58,17 @@ impl Frame {
         let (kind, id, body) = match self {
             Self::Message { id, text } => {
                 validate::<()>(text).map_err(|_| io::ErrorKind::InvalidInput)?;
-                (TEXT, id, text.as_bytes())
+                (TEXT, id, Cow::Borrowed(text.as_bytes()))
             }
-            Self::Receipt { id } => (RECEIPT, id, &[][..]),
+            Self::Receipt { id } => (RECEIPT, id, Cow::Borrowed(&[][..])),
+            Self::File { id, packet } => {
+                let (kind, body) = packet.encode()?;
+                (kind, id, body)
+            }
         };
         stream.write_all(&[kind])?;
         stream.write_all(&id.to_be_bytes())?;
         stream.write_all(&(body.len() as u32).to_be_bytes())?;
-        stream.write_all(body)
+        stream.write_all(&body)
     }
 }

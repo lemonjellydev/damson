@@ -81,6 +81,11 @@ chat. The application must validate both relay operators and temporary
 endpoint keys. It can try the backup before sending a request. Once the
 request starts, sending it again requires a new user action.
 
+Profile sessions also support file offers up to 100 MB. The recipient
+must accept before content is sent. A file receipt follows a successful
+save. Transfers end when the connection closes. The desktop app currently
+declines file offers. Both peers need the same invitation and chat protocol.
+
 The transport library can reconnect saved profiles over a loopback socket
 or an approved relay stream. Both require the public key and shared secret
 saved during pairing. A relay address alone cannot identify a friend.

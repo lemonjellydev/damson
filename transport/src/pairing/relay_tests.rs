@@ -143,7 +143,8 @@ fn malformed_or_unapproved_routes_never_become_local_codes() -> io::Result<()> {
     let mut local = Invitation::create(&identity, &listener)?;
     let mut relayed = Invitation::create_relayed(&identity, PAIR)?;
     let code = relayed.code()?;
-    assert!(code.starts_with("04"));
+    assert!(code.starts_with("06"));
+    assert!(RelayCode::parse(&format!("04{}", &code[2..]), |_| true).is_err());
     assert_eq!(code.len(), 2 * RELAY_SIZE);
     assert!(Code::parse(&code).is_err());
     assert!(RelayCode::parse(&local.code()?, |_| true).is_err());

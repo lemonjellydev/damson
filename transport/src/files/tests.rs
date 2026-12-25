@@ -1,0 +1,340 @@
+use super::*;
+use crate::{
+    Event, Role,
+    tests::{profile, streams},
+};
+use damson_core::{
+    IncomingKey, MessageKey, PeerId,
+    history::{Entry, History, Key, Page},
+};
+use std::time::Duration;
+
+#[derive(Default)]
+struct Messages {
+    sent: Option<MessageKey>,
+    received: Option<String>,
+    confirmed: bool,
+}
+
+impl History for Messages {
+    type Error = ();
+    type Cursor = ();
+    fn insert_outgoing(&mut self, key: MessageKey, _: &str) -> Result<bool, ()> {
+        assert!(self.sent.replace(key).is_none());
+        Ok(true)
+    }
+    fn insert_incoming(&mut self, _: IncomingKey, text: &str) -> Result<Option<String>, ()> {
+        assert!(self.received.replace(text.to_owned()).is_none());
+        Ok(None)
+    }
+    fn save_confirmation(&mut self, key: MessageKey) -> Result<(), ()> {
+        assert_eq!(self.sent, Some(key));
+        self.confirmed = true;
+        Ok(())
+    }
+    fn find(&self, _: Key) -> Result<Option<Entry>, ()> {
+        unreachable!()
+    }
+    fn page(&mut self, _: PeerId, _: Option<&()>) -> Result<Page<()>, ()> {
+        unreachable!()
+    }
+}
+
+fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+
+fn sessions() -> io::Result<(Session, Session)> {
+    let (a, b) = streams()?;
+    let north = profile("North");
+    let south = profile("South");
+    let mut secret = [0; 32];
+    rand::fill(&mut secret).unwrap();
+    std::thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            Session::reconnect(
+                b,
+                Role::Client,
+                &south,
+                PeerId(7),
+                north.public_key(),
+                &secret,
+                deadline(),
+            )
+        });
+        let server = Session::reconnect(
+            a,
+            Role::Server,
+            &north,
+            PeerId(9),
+            south.public_key(),
+            &secret,
+            deadline(),
+        )?;
+        Ok((server, client.join().unwrap()?))
+    })
+}
+
+fn next(session: &mut Session) -> FileEvent {
+    let event = session
+        .next_event(deadline(), &mut Messages::default())
+        .unwrap();
+    let Event::File(event) = event else {
+        panic!("expected a file event");
+    };
+    event
+}
+
+fn offered(a: &mut Session, b: &mut Session, n: u64) -> io::Result<(FileId, FileId)> {
+    let name = FileName::new("example.bin").unwrap();
+    let id = a.offer_file(name.clone(), n, deadline())?;
+    let FileEvent::Offered {
+        file,
+        name: incoming,
+        size,
+    } = next(b)
+    else {
+        panic!("missing offer")
+    };
+    assert!(incoming == name && size == n);
+    assert_eq!(a.file_allowance(id), 0);
+    assert!(a.send_file_chunk(id, vec![1], deadline()).is_err());
+    assert!(a.end_file(id, deadline()).is_err());
+    assert!(!b.readable_now()?);
+    Ok((id, file))
+}
+
+fn start(a: &mut Session, b: &mut Session, n: u64) -> io::Result<(FileId, FileId)> {
+    let (id, file) = offered(a, b, n)?;
+    b.accept_file(file, deadline())?;
+    assert_eq!(next(a), FileEvent::Accepted(id));
+    Ok((id, file))
+}
+
+#[test]
+fn empty_and_split_files_need_a_complete_save_before_a_receipt() -> io::Result<()> {
+    let (mut a, mut b) = sessions()?;
+    for len in [0, 1, 16_383, 16_384, 16_385, 65_536, 65_537] {
+        let text = (0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let (id, file) = start(&mut a, &mut b, len as u64)?;
+        assert!(
+            b.confirm_file(file, deadline(), || panic!("premature save"))
+                .is_err()
+        );
+        let mut copy = Vec::new();
+        for part in text.chunks(16_384) {
+            assert_eq!(a.file_allowance(id), part.len());
+            a.send_file_chunk(id, part.to_vec(), deadline())?;
+            let FileEvent::Chunk {
+                file: handle,
+                offset,
+                bytes,
+            } = next(&mut b)
+            else {
+                panic!("missing chunk")
+            };
+            assert!(handle == file && offset == copy.len() as u64);
+            copy.extend_from_slice(&bytes);
+            assert!(a.end_file(id, deadline()).is_err());
+            let written = copy.len() as u64;
+            b.file_written(file, written, deadline())?;
+            assert_eq!(next(&mut a), FileEvent::Progress { file: id, written });
+        }
+        assert_eq!(a.file_allowance(id), 0);
+        assert!(a.send_file_chunk(id, vec![1], deadline()).is_err());
+        a.end_file(id, deadline())?;
+        assert!(a.cancel_file(id, deadline()).is_err());
+        let FileEvent::Complete {
+            file: handle,
+            sha256,
+        } = next(&mut b)
+        else {
+            panic!("missing end")
+        };
+        assert!(handle == file);
+        assert_eq!(aws_lc_rs::digest::digest(&SHA256, &copy).as_ref(), sha256);
+        assert_eq!(text, copy);
+        assert!(!a.readable_now()?);
+        let mut published = false;
+        b.confirm_file(file, deadline(), || {
+            published = true;
+            Ok(())
+        })?;
+        assert!(published);
+        assert_eq!(next(&mut a), FileEvent::Saved(id));
+        assert!(
+            b.confirm_file(file, deadline(), || panic!("double commit"))
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_export_never_acknowledges_delivery() -> io::Result<()> {
+    let (mut a, mut b) = sessions()?;
+    let (id, file) = start(&mut a, &mut b, 0)?;
+    a.end_file(id, deadline())?;
+    assert!(matches!(next(&mut b), FileEvent::Complete { .. }));
+    let error = b
+        .confirm_file(file, deadline(), || Err(io::ErrorKind::StorageFull.into()))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    assert_eq!(next(&mut a), FileEvent::Stopped(id));
+    assert_eq!(next(&mut b), FileEvent::Stopping);
+    assert!(!a.readable_now()?);
+    let (_new, new_file) = offered(&mut a, &mut b, 2)?;
+    assert!(b.accept_file(file, deadline()).is_err());
+    b.accept_file(new_file, deadline())?;
+    Ok(())
+}
+
+#[test]
+fn simultaneous_offers_and_crossed_stops_are_independent() -> io::Result<()> {
+    let (mut a, mut b) = sessions()?;
+    let (first, file) = start(&mut a, &mut b, 1)?;
+    let (other, reverse) = start(&mut b, &mut a, 1)?;
+    assert!(a.accept_file(file, deadline()).is_err());
+    a.send_file_chunk(first, vec![7], deadline())?;
+    a.cancel_file(first, deadline())?;
+    b.refuse_file(file, deadline())?;
+    assert_eq!(next(&mut b), FileEvent::Stopping);
+    assert_eq!(next(&mut b), FileEvent::Stopping);
+    assert_eq!(next(&mut a), FileEvent::Stopping);
+    b.send_file_chunk(other, vec![13], deadline())?;
+    assert_eq!(
+        next(&mut a),
+        FileEvent::Chunk {
+            file: reverse,
+            offset: 0,
+            bytes: vec![13]
+        }
+    );
+    a.file_written(reverse, 1, deadline())?;
+    a.refuse_file(reverse, deadline())?;
+    assert_eq!(
+        next(&mut b),
+        FileEvent::Progress {
+            file: other,
+            written: 1
+        }
+    );
+    assert_eq!(next(&mut b), FileEvent::Stopped(other));
+    assert_eq!(next(&mut a), FileEvent::Stopping);
+    let (reused, current) = offered(&mut a, &mut b, 0)?;
+    assert!(first != reused && current != file);
+    assert!(a.cancel_file(first, deadline()).is_err());
+    assert!(b.refuse_file(file, deadline()).is_err());
+    Ok(())
+}
+
+#[test]
+fn progress_limits_outstanding_data_and_preserves_chat_receipts() -> io::Result<()> {
+    let (mut a, mut b) = sessions()?;
+    let (id, file) = start(&mut a, &mut b, 65_537)?;
+    let (mut outgoing, mut incoming) = (Messages::default(), Messages::default());
+    std::thread::scope(|scope| -> io::Result<()> {
+        let producer = scope.spawn(|| -> io::Result<()> {
+            for _ in 0..4 {
+                a.send_file_chunk(id, vec![2; 16_384], deadline())?;
+            }
+            assert_eq!(a.file_allowance(id), 0);
+            assert!(a.send_file_chunk(id, vec![1], deadline()).is_err());
+            let key = a
+                .send("during transfer".into(), deadline(), &mut outgoing)
+                .unwrap();
+            assert_eq!(
+                a.next_event(deadline(), &mut outgoing).unwrap(),
+                Event::Delivered(key)
+            );
+            assert!(outgoing.confirmed);
+            assert_eq!(
+                next(&mut a),
+                FileEvent::Progress {
+                    file: id,
+                    written: 16_384
+                }
+            );
+            assert_eq!(a.file_allowance(id), 1);
+            Ok(())
+        });
+        for part in 0..4 {
+            let FileEvent::Chunk { offset, bytes, .. } = next(&mut b) else {
+                panic!("missing chunk")
+            };
+            assert_eq!((offset, bytes.len()), (part * 16_384, 16_384));
+        }
+        assert!(matches!(
+            b.next_event(deadline(), &mut incoming).unwrap(),
+            Event::Received { .. }
+        ));
+        assert_eq!(incoming.received.as_deref(), Some("during transfer"));
+        assert!(b.file_written(file, 32_768, deadline()).is_err());
+        b.file_written(file, 16_384, deadline())?;
+        producer.join().unwrap()
+    })
+}
+
+#[test]
+fn no_receipt_before_end_and_no_invalid_content() -> io::Result<()> {
+    for packet in [Packet::Saved, Packet::Progress(1), Packet::Accept] {
+        let (mut a, mut b) = sessions()?;
+        let (id, _) = start(&mut a, &mut b, 1)?;
+        b.send_packet(1, packet, deadline())?;
+        let mut history = Messages::default();
+        assert!(matches!(
+            a.next_event(deadline(), &mut history),
+            Err(crate::ReceiveError::Closed(io::ErrorKind::InvalidData))
+        ));
+        assert_eq!(a.file_allowance(id), 0);
+        assert!(a.link.is_none() && !history.confirmed);
+    }
+    for (size, accept, packet) in [
+        (1, false, Packet::Chunk(vec![1])),
+        (1, true, Packet::Chunk(vec![1, 2])),
+        (0, true, Packet::End([0; 32])),
+        (16_385, true, Packet::Chunk(vec![1])),
+        (1, true, Packet::End([0; 32])),
+    ] {
+        let (mut a, mut b) = sessions()?;
+        let (_, file) = if accept {
+            start(&mut a, &mut b, size)?
+        } else {
+            offered(&mut a, &mut b, size)?
+        };
+        a.send_packet(1, packet, deadline())?;
+        assert!(matches!(
+            b.next_event(deadline(), &mut Messages::default()),
+            Err(crate::ReceiveError::Closed(io::ErrorKind::InvalidData))
+        ));
+        assert!(
+            b.confirm_file(file, deadline(), || panic!("invalid export"))
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_text_receipt_cannot_confirm_a_file_or_a_new_session() -> io::Result<()> {
+    let (mut a, mut b) = sessions()?;
+    let (old, file) = start(&mut a, &mut b, 0)?;
+    a.end_file(old, deadline())?;
+    assert!(matches!(next(&mut b), FileEvent::Complete { .. }));
+    b.write(Frame::Receipt { id: 1 }, deadline())?;
+    assert_eq!(
+        a.next_event(deadline(), &mut Messages::default()).unwrap(),
+        Event::IgnoredReceipt
+    );
+    assert!(a.files()?.outgoing.active.is_some());
+    drop((a, b));
+
+    let (mut a, mut b) = sessions()?;
+    let (_, current) = offered(&mut a, &mut b, 4)?;
+    assert!(current != file);
+    assert!(b.accept_file(file, deadline()).is_err());
+    assert!(a.cancel_file(old, deadline()).is_err());
+    b.send_packet(2, Packet::Saved, deadline())?;
+    assert!(a.next_event(deadline(), &mut Messages::default()).is_err());
+    Ok(())
+}

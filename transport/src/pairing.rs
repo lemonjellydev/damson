@@ -28,8 +28,9 @@ const APPROVED: u8 = 3;
 
 // Format version, loopback port, SHA-256 pin of the fresh invitation key, random secret.
 const VERSION: u8 = 1;
-const PROFILE_VERSION: u8 = 2;
-const RELAY_VERSION: u8 = 4;
+// Reject text-only invitations before an incompatible peer stages a contact.
+const PROFILE_VERSION: u8 = 5;
+const RELAY_VERSION: u8 = 6;
 const RELAY_SIZE: usize = SIZE + 2 * 32;
 
 /// Single-line display names are labels, never identity checks.
@@ -934,7 +935,7 @@ impl Session {
     ) -> io::Result<Self> {
         // The client must finish reading the final nested TLS record
         // before the server switches the outer stream to chat frames.
-        const READY: &[u8; 14] = b"damson-ready/1";
+        const READY: &[u8; 14] = b"damson-ready/2";
         if matches!(role, Role::Client) {
             link.write(READY, deadline)?;
         }
@@ -949,6 +950,7 @@ impl Session {
         Ok(Self {
             link: Some(link),
             pending: crate::Pending::new(peer),
+            files: Some(crate::files::Files::default()),
         })
     }
 }
@@ -1068,7 +1070,8 @@ mod tests {
         let mut invite = Invitation::create(&local, &listener)?;
         let text = invite.code()?;
         assert_eq!(text.len(), 134);
-        assert!(text.starts_with("02"));
+        assert!(text.starts_with("05"));
+        assert!(Code::parse(&format!("02{}", &text[2..])).is_err());
         let code = Code::parse(&text)?;
         let deadline = Instant::now() + Duration::from_secs(8);
         let join = std::thread::spawn(move || -> io::Result<_> {

@@ -302,6 +302,13 @@ impl Worker<'_> {
                 self.talks[i].sending.remove(&key);
                 self.refresh(chat, key, false);
             }
+            Ok(Event::File(damson_transport::FileEvent::Offered { file, .. })) => {
+                if session.refuse_file(file, deadline()).is_err() {
+                    self.disconnect(i);
+                }
+            }
+            Ok(Event::File(damson_transport::FileEvent::Stopping)) => {}
+            Ok(Event::File(_)) => self.disconnect(i),
             Ok(Event::IgnoredReceipt) => {}
             Err(ReceiveError::Closed(_)) => self.disconnect(i),
             Err(ReceiveError::ReceiptLost(key, _)) => {

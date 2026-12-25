@@ -115,3 +115,125 @@ fn full_size_is_a_byte_limit() {
     assert_eq!(&bytes[17..21], &[0, 1, 0, 0]);
     assert!(Frame::read_from(&mut bytes.as_slice()).unwrap() == original);
 }
+
+fn file_frame(id: u128, packet: damson_core::file::Packet) -> Frame {
+    Frame::File { id, packet }
+}
+
+#[test]
+fn file_frames_have_distinct_kinds_and_exact_byte_counts() {
+    use damson_core::file::{FileName, Packet::*};
+    let mut offer = 17u64.to_be_bytes().to_vec();
+    offer.extend_from_slice("猫.txt".as_bytes());
+    for (kind, packet, body) in [
+        (
+            4,
+            Offer {
+                name: FileName::new("猫.txt").unwrap(),
+                size: 17,
+            },
+            offer,
+        ),
+        (5, Accept, vec![]),
+        (6, Chunk(vec![0, 255, 1]), vec![0, 255, 1]),
+        (7, Progress(17), 17u64.to_be_bytes().to_vec()),
+        (8, End([3; 32]), vec![3; 32]),
+        (9, Cancel, vec![]),
+        (10, Refuse, vec![]),
+        (11, Saved, vec![]),
+    ] {
+        let frame = file_frame(ID, packet);
+        let mut bytes = OneByte(Vec::new());
+        frame.write_to(&mut bytes).unwrap();
+        let mut expected = vec![kind];
+        expected.extend_from_slice(&ID.to_be_bytes());
+        expected.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        expected.extend_from_slice(&body);
+        assert_eq!(bytes.0, expected);
+        for n in 0..expected.len() {
+            assert_eq!(
+                Frame::read_from(&mut &expected[..n]).err().unwrap().kind(),
+                ErrorKind::UnexpectedEof
+            );
+        }
+        let mut split = OneByte(expected.as_slice());
+        assert!(Frame::read_from(&mut split).unwrap() == frame);
+        assert!(split.0.is_empty());
+    }
+}
+
+#[test]
+fn file_headers_are_checked_before_the_payload() {
+    for (kind, len) in [
+        (4, 8u32),
+        (4, 258),
+        (5, 1),
+        (6, 0),
+        (6, 16385),
+        (7, 7),
+        (7, 9),
+        (8, 31),
+        (8, 33),
+        (9, 1),
+        (10, 1),
+        (11, 1),
+        (12, 0),
+        (6, u32::MAX),
+    ] {
+        let mut input = MESSAGE.to_vec();
+        input[0] = kind;
+        input[17..21].copy_from_slice(&len.to_be_bytes());
+        let mut input = input.as_slice();
+        assert_eq!(
+            Frame::read_from(&mut input).err().unwrap().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(input, &MESSAGE[21..]);
+    }
+}
+
+#[test]
+fn invalid_file_content_cannot_be_sent_or_accepted() {
+    use damson_core::file::{FileName, Packet::*};
+    for packet in [
+        Chunk(Vec::new()),
+        Chunk(vec![1; 16385]),
+        Progress(0),
+        Progress(u64::MAX),
+        Offer {
+            name: FileName::new("a").unwrap(),
+            size: 100_000_001,
+        },
+    ] {
+        let mut out = Vec::new();
+        assert_eq!(
+            file_frame(ID, packet)
+                .write_to(&mut out)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert!(out.is_empty());
+    }
+    for (kind, size, name) in [
+        (4, 0u64, b"../a".as_slice()),
+        (4, 4, b"a\xff"),
+        (4, 100_000_001, b"a"),
+        (4, u64::MAX, b"b"),
+        (7, 0, b""),
+        (7, 100_000_001, b""),
+    ] {
+        let mut input = vec![kind];
+        input.extend_from_slice(&ID.to_be_bytes());
+        input.extend_from_slice(&(8 + name.len() as u32).to_be_bytes());
+        input.extend_from_slice(&size.to_be_bytes());
+        input.extend_from_slice(name);
+        assert_eq!(
+            Frame::read_from(&mut input.as_slice())
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+    }
+}
