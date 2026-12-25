@@ -1,6 +1,6 @@
 # Damson
 
-Damson is a desktop messenger for gaming friends, currently in development.
+Damson is a desktop messenger.
 This repository contains the Rust libraries behind direct messaging.
 There is no desktop release yet.
 
