@@ -254,6 +254,9 @@ pub fn hits(search: &Search, me: &str, friend: &str, now: i64, zone: &impl TimeZ
 pub fn search_note(search: &Search) -> String {
     match search.state {
         Finding::TooLong => "This text is too long to look for.".into(),
+        Finding::Failed(Problem::StorageBusy) => {
+            "History is busy. Please try your search again.".into()
+        }
         Finding::Failed(problem) => why(problem).into(),
         Finding::Waiting => "Searching".into(),
         Finding::Idle => String::new(),
@@ -1127,6 +1130,20 @@ mod tests {
         search.more = true;
         assert!(search_note(&search).starts_with("The newest 1 "));
         assert!(search_note(&search).ends_with(UNREAD));
+    }
+
+    #[test]
+    fn a_search_that_fails_never_speaks_of_saving() {
+        let mut search = Search::default();
+        search.state = Finding::Failed(Problem::StorageBusy);
+        assert_eq!(
+            search_note(&search),
+            "History is busy. Please try your search again."
+        );
+        // The other problems read the same everywhere, and so does saving.
+        search.state = Finding::Failed(Problem::IncompleteHistory);
+        assert_eq!(search_note(&search), why(Problem::IncompleteHistory));
+        assert!(why(Problem::StorageBusy).starts_with("Saving takes longer"));
     }
 
     #[test]

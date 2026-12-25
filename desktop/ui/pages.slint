@@ -370,6 +370,8 @@ component AboutPart inherits Rectangle {
 // The parts of the settings.
 export component Parts inherits Rectangle {
     in property <bool> bare;
+    // Behind the chosen one. It has to differ from what the list stands on.
+    in property <color> chosen: Skin.page;
     // In the order of the names.
     private property <[string]> symbols: ["brush", "lock", "about"];
     clip: true;
@@ -381,7 +383,7 @@ export component Parts inherits Rectangle {
         accessible-item-selected: self.on;
         accessible-action-default => { Options.choose("part", part); }
         area := TouchArea { clicked => { Options.choose("part", part); } }
-        background: self.on ? Skin.page : area.has-hover ? Skin.touch : transparent;
+        background: self.on ? root.chosen : area.has-hover ? Skin.touch : transparent;
         Glyph { x: root.bare ? round((parent.width - 18px) / 2px) * 1px : 15px; y: 8px; width: 18px; height: 18px; kind: root.symbols[part]; ink: Skin.accent-text; }
         if !root.bare: Label { x: 46px; height: parent.height - 1px; text: name; font-size: 13px; color: Skin.text; }
     }
@@ -393,7 +395,7 @@ export component SettingsPage inherits Rectangle {
     private property <length> side: root.beside ? 0px : root.width < 440px ? 52px : 156px;
     Head { title: Options.names[Options.part]; can-go-back: true; }
     Well { y: 48px; height: parent.height - 48px;
-        if !root.beside: Parts { x: 1px; y: 1px; width: root.side; height: parent.height - 2px; bare: root.side < 100px; }
+        if !root.beside: Parts { x: 1px; y: 1px; width: root.side; height: parent.height - 2px; bare: root.side < 100px; chosen: Skin.side; }
         if !root.beside: Rectangle { x: root.side; y: 1px; width: 1px; height: parent.height - 2px; background: Skin.line; }
         if Options.part == 2: AboutPart { x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px; }
         if Options.part == 0: Sheet {
