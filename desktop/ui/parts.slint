@@ -208,6 +208,7 @@ export component Glyph inherits Rectangle {
         commands: root.kind == "search" ? "M11 7A4.3 4.3 0 1 1 2.4 7A4.3 4.3 0 1 1 11 7M9.8 10.2L13.8 14.2"
         : root.kind == "sort" ? "M2 4H14M2 8H10.5M2 12H7"
         : root.kind == "close" ? "M3.5 3.5L12.5 12.5M12.5 3.5L3.5 12.5"
+        : root.kind == "plus" ? "M8 2.5V13.5M2.5 8H13.5"
         : root.kind == "back" ? "M10 2.8L4.8 8L10 13.2"
         : root.kind == "check" ? "M2.5 8.5L6.3 12.2L13.5 3.8"
         : root.kind == "brush" ? "M14 2L7.9 8.3M6.2 8.4C4.4 8.4 3.6 9.6 3.5 11C3.4 12.2 2.8 13 1.8 13.5C4.4 14.4 8.4 13.8 8.4 10.6C8.4 9.3 7.4 8.4 6.2 8.4Z"

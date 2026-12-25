@@ -3,6 +3,7 @@
 
 mod app;
 mod art;
+mod choose;
 mod clock;
 mod dock;
 mod link;
@@ -73,6 +74,8 @@ fn connect_talk(talk: Talk, lines: &Rc<VecModel<Line>>) {
     talk.on_split_or_join(|| soon(App::split_or_join));
     talk.on_grab(|| with_app(App::grab_talk));
     talk.on_older(|| soon(App::older));
+    talk.set_can_choose(choose::READY);
+    talk.on_choose(|chat| soon(move |app| app.choose_file(&chat)));
     talk.on_detach(|| soon(App::detach));
     talk.on_file(|chat, what, id| soon(move |app| app.file(&chat, &what, &id)));
     talk.on_looked(|| soon(App::look));

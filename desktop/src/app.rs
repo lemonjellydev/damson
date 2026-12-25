@@ -1,6 +1,7 @@
 //! What the program knows and how it gets onto the screen: my profile, chats, conversations, adding
 //! friends and settings.
 
+use crate::choose;
 use crate::link::ManageProblem::DurabilityUnknown;
 use crate::link::{
     Answered, Ask, Bond, ChatId, FileAnswer, Layout, Management, OfferId, Profile, ProfileId,
@@ -104,6 +105,8 @@ pub struct App {
     pub chat_size: (f32, f32),
     /// Files that are held over a window with the mouse.
     held: Option<(Which, usize)>,
+    /// The system is asking me for a file or a folder.
+    choosing: bool,
     /// Last known place of the pointer on the screen.
     pub pointer: (i32, i32),
     pub drag: Option<Drag>,
@@ -145,6 +148,7 @@ impl App {
             place: Place::Inside,
             chat_size: (614.0, 620.0),
             held: None,
+            choosing: false,
             pointer: (0, 0),
             drag: None,
             snapped: false,
@@ -999,6 +1003,31 @@ impl App {
         }
     }
 
+    /// Asks for a file. It is for this chat, even if I open another one meanwhile.
+    pub fn choose_file(&mut self, id: &str) {
+        if let Some(Item::Chat(chat)) = item(id)
+            && self.current == Some(chat)
+            && self.page == Page::Talk
+        {
+            self.ask_system(false, move |app, path| app.attach(chat, path));
+        }
+    }
+
+    fn ask_system(&mut self, folder: bool, then: impl FnOnce(&mut Self, PathBuf) + Send + 'static) {
+        if self.choosing || self.broken || self.leaving || self.ending.is_some() {
+            return;
+        }
+        let window = self.window(self.chat_window());
+        self.choosing = choose::ask(window, folder, move |path| {
+            soon(move |app| {
+                app.choosing = false;
+                if let Some(path) = path {
+                    then(app, path);
+                }
+            });
+        });
+    }
+
     /// `id` belongs to the chat that the file was shown in, not to the one that is open now.
     pub fn file(&mut self, chat: &str, what: &str, id: &str) {
         let (Some(Item::Chat(chat)), Ok(id)) = (item(chat), id.parse()) else {
@@ -1009,6 +1038,9 @@ impl App {
                 Some(folder) => self.answer_file(chat, OfferId(id), FileAnswer::Save(folder)),
                 None => self.talks.no_folder(chat, OfferId(id)),
             },
+            "Save In…" => self.ask_system(true, move |app, folder| {
+                app.answer_file(chat, OfferId(id), FileAnswer::Save(folder));
+            }),
             "Decline" => self.answer_file(chat, OfferId(id), FileAnswer::Decline),
             "Stop" => self.ask(Ask::StopFile {
                 chat,

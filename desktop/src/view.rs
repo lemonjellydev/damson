@@ -279,6 +279,8 @@ pub fn offered(offer: &Offer) -> Line {
         note: offer.problem.map_or("", file_problem).into(),
         offer: true,
         answered: offer.answered,
+        // Another folder helps with these.
+        elsewhere: matches!(offer.problem, Some(FileProblem::Folder | FileProblem::Full)),
         ..Default::default()
     }
 }

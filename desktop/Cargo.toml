@@ -21,6 +21,21 @@ image = { version = "=0.25.10", default-features = false, features = ["ico"] }
 # The computer's time zone. Slint uses the same package.
 chrono = { version = "=0.4.46", default-features = false, features = ["clock"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "=0.6.2", default-features = false, features = ["std"] }
+objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
+    "NSApplication",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSResponder",
+    "NSSavePanel",
+    "NSWindow",
+    "block2",
+    "std",
+] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSString", "NSURL", "std"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", default-features = false, features = [
     "Win32_Foundation",
@@ -28,7 +43,9 @@ windows-sys = { version = "=0.61.2", default-features = false, features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_WindowsProgramming",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

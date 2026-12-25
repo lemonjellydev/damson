@@ -41,9 +41,10 @@ export struct Line {
     part: float,
     // It can be stopped.
     moving: bool,
-    // The friend offers it, and whether I have answered.
+    // The friend offers it, I have answered, and whether another folder would help.
     offer: bool,
     answered: bool,
+    elsewhere: bool,
 }
 
 // A message that was found.
@@ -160,9 +161,12 @@ export global Talk {
     // It can go out right now.
     in property <bool> parcel-ready;
     callback detach();
+    // The system can be asked for a file or a folder.
+    in property <bool> can-choose;
+    callback choose(string);
     // Files are held over the chat: what happens if they are dropped.
     in property <string> dropping;
-    // "Save", "Decline" or "Stop", for a file in this chat.
+    // "Save", "Save In…", "Decline" or "Stop", for a file in this chat.
     callback file(string, string, string);
     // There is a chat to go back to.
     in property <bool> can-go-back;

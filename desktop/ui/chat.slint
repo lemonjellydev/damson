@@ -46,7 +46,7 @@ component FileCard inherits Rectangle {
     save := TextButton {
         visible: line.offer; enabled: !line.answered;
         x: parent.width - self.width - 38px; y: 13px;
-        label: "Save";
+        label: line.elsewhere && Talk.can-choose ? "Save In…" : "Save";
         clicked => { Talk.file(Talk.id, self.label, line.id); }
     }
     if line.offer || line.moving: GlyphButton {
@@ -215,6 +215,7 @@ component ChatPane inherits Rectangle {
                             Menu.show("message", x, y, line.kind == "text" ? ["Copy"]
                                 : line.moving ? ["Copy Name", "-", "Stop"]
                                 : !line.offer || line.answered ? ["Copy Name"]
+                                : Talk.can-choose ? ["Save", "Save In…", "Copy Name", "-", "Decline"]
                                 : ["Save", "Copy Name", "-", "Decline"], "");
                         }
                     }
@@ -319,9 +320,10 @@ component ChatPane inherits Rectangle {
                 Label { x: 12px; y: 28px; height: 15px; width: parent.width - 54px; text: Talk.parcel-detail; color: Talk.parcel-wrong ? Skin.problem : Skin.dim; overflow: elide; }
                 if !Talk.parcel-sending: GlyphButton { x: parent.width - 34px; y: 12px; glyph: "close"; above: true; label: "Take it out"; clicked => { Talk.detach(); input.focus(); } }
             }
+            if !root.closed && Talk.can-choose: GlyphButton { x: 6px; y: parent.height - 35px; glyph: "plus"; above: true; label: "Add a file"; clicked => { Talk.choose(Talk.id); } }
             writing := Flickable {
-                x: 12px; y: root.tray + 10px;
-                width: parent.width - 12px - 44px;
+                x: Talk.can-choose && !root.closed ? 42px : 12px; y: root.tray + 10px;
+                width: parent.width - self.x - 44px;
                 height: root.writer;
                 interactive: false;
                 content-width: self.width;

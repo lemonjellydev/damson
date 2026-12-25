@@ -55,12 +55,13 @@ does not send it again.
 
 ### Files
 
-Drop a single file into a chat and press **Send** to offer it. Each file
+Use **+** or drop a single file into a chat. Press **Send** to offer it. Each file
 can be up to 100 MB. The other person sees the name and size before
 deciding whether to save it. A file and its accompanying text have
 separate delivery confirmations.
 
-**Save** writes an ordinary, unencrypted copy to Downloads. If a file
+**Save** writes an ordinary, unencrypted copy to Downloads. Right-click
+the offer and choose **Save In…** to pick another folder. If a file
 with that name already exists, Damson tries a numbered name. The folder
 must support hard links and the system's download marker. Damson never
 opens a download for you. Only open files you trust.
