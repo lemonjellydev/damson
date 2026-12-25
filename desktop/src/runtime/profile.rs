@@ -840,10 +840,7 @@ mod tests {
         assert!(matches!(Book::decode(&raw), Err(NewerHistory)));
     }
 
-    #[test]
-    fn appearance_changes_survive_reopening_and_failed_saves_keep_the_last_choice() {
-        use crate::link::{Ask, Tell, Ticket};
-        use crate::runtime::{Output, Talk, Worker};
+    fn profile_with_friend() -> (PathBuf, Id, PathBuf, Secret, Book) {
         let root = std::env::temp_dir()
             .canonicalize()
             .unwrap()
@@ -867,6 +864,155 @@ mod tests {
             history: Zeroizing::new(random().unwrap()),
             friends: vec![contact],
         };
+        (root, account, dir, key, book)
+    }
+
+    #[test]
+    fn closing_during_a_send_preserves_only_the_unsent_draft_on_reopen() {
+        use crate::link::{Ask, Problem, Sending, Tell, Ticket};
+        use crate::runtime::{Check, Output, Talk, Worker};
+        use damson_core::{
+            MessageKey,
+            history::{History, Key},
+        };
+        let chat = ChatId(0);
+        let sent = Ticket(1);
+        let key = MessageKey {
+            recipient: PeerId(8),
+            message: 9,
+        };
+        let keep = |n, suffix: &str| Ask::KeepDraft {
+            chat,
+            ticket: Ticket(n),
+            text: format!("hello{suffix}"),
+            sending: Some(Sending {
+                ticket: sent,
+                rest: suffix.into(),
+            }),
+        };
+        // A committed send, a failed insert and an ambiguous result can
+        // all reach shutdown before the window hears the answer.
+        for saved_text in [Some("hello"), None, Some("different")] {
+            for settle_early in [false, true] {
+                let (root, account, dir, secret, book) = profile_with_friend();
+                let start = |book, create| {
+                    Opened::start(
+                        account,
+                        dir.clone(),
+                        lock(&dir).unwrap(),
+                        secret.clone(),
+                        book,
+                        create,
+                    )
+                    .unwrap()
+                };
+                let (events, rx) = std::sync::mpsc::sync_channel(32);
+                let out = Output {
+                    events,
+                    wake: Box::new(|| {}),
+                };
+                let mut worker = Worker {
+                    profile: start(book, true),
+                    root: &root,
+                    out: &out,
+                    talks: vec![Talk::new()],
+                    search: None,
+                    online: false,
+                    offer: None,
+                    joining: None,
+                    request_id: 0,
+                    turn: 0,
+                };
+                worker
+                    .profile
+                    .history
+                    .save_draft(key.recipient, "hello")
+                    .unwrap();
+                if let Some(text) = saved_text {
+                    assert!(worker.profile.history.insert_outgoing(key, text).unwrap());
+                }
+                worker.talks[0].checking = Some(Check::new(
+                    Key::Outgoing(key),
+                    sent,
+                    "hello".into(),
+                    Problem::StorageBusy,
+                ));
+                if settle_early {
+                    worker.recheck(chat);
+                }
+                worker.command(keep(2, " earlier"));
+                worker.command(keep(3, " later"));
+                worker.finish_drafts();
+                let events: Vec<_> = rx.try_iter().collect();
+                assert!(events.contains(&Tell::DraftKept {
+                    chat,
+                    ticket: Ticket(3),
+                    result: Ok(())
+                }));
+                assert_eq!(
+                    events.contains(&Tell::Saved { chat, ticket: sent }),
+                    saved_text == Some("hello")
+                );
+                worker.profile.close().unwrap();
+                let Worker { profile, .. } = worker;
+                drop(profile);
+                let again = start(read_book(&dir, &account, &secret).unwrap(), false);
+                let mut worker = Worker {
+                    profile: again,
+                    ..worker
+                };
+                worker.load_draft(chat);
+                let expected = if saved_text == Some("hello") {
+                    " later"
+                } else {
+                    "hello later"
+                };
+                assert!(
+                    rx.try_recv().unwrap()
+                        == Tell::Draft {
+                            chat,
+                            text: expected.into()
+                        }
+                );
+                // A disconnected send is refused immediately. Its draft
+                // must never use the previous send's successful outcome.
+                worker.command(Ask::Send {
+                    chat,
+                    ticket: sent,
+                    text: "hello".into(),
+                });
+                worker.command(keep(4, " again"));
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(Tell::Refused {
+                        why: Problem::NotConnected,
+                        ..
+                    })
+                ));
+                assert!(matches!(
+                    rx.try_recv(),
+                    Ok(Tell::DraftKept { result: Ok(()), .. })
+                ));
+                assert_eq!(
+                    worker
+                        .profile
+                        .history
+                        .draft(key.recipient)
+                        .unwrap()
+                        .as_deref(),
+                    Some("hello again")
+                );
+                drop(worker);
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn appearance_changes_survive_reopening_and_failed_saves_keep_the_last_choice() {
+        use crate::link::{Ask, Tell, Ticket};
+        use crate::runtime::{Output, Talk, Worker};
+        let (root, account, dir, key, book) = profile_with_friend();
         let start = |book, create| {
             Opened::start(
                 account,

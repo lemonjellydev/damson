@@ -1,6 +1,7 @@
 //! Serial ownership of the open profile and its connections. The window
 //! exchanges bounded commands and events without blocking on storage or I/O.
 mod delivery;
+mod drafts;
 #[cfg(not(windows))]
 mod keychain;
 #[cfg(windows)]
@@ -135,6 +136,7 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
         let id = ChatId(i as u64);
         let mut talk = Talk::new();
         if worker.profile.friend(id).active {
+            worker.load_draft(id);
             match worker
                 .profile
                 .history
@@ -155,6 +157,7 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
     loop {
         match rx.recv_timeout(delay) {
             Ok(Ask::Shutdown) => {
+                // Persist verification before a locked history can delay shutdown.
                 if worker.profile.close().is_err() {
                     for (i, _) in worker
                         .profile
@@ -169,9 +172,13 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
                         });
                     }
                 }
+                worker.finish_drafts();
                 break;
             }
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => {
+                worker.finish_drafts();
+                break;
+            }
             Ok(ask) => worker.command(ask),
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -201,6 +208,7 @@ struct Talk {
     unread: VecDeque<RowId>,
     sending: HashSet<Key>,
     checking: Option<Check>,
+    saved: Option<Ticket>,
     failed_receive: Option<ReceiveFailure>,
     reconnecting: bool,
 }
@@ -243,6 +251,7 @@ impl Talk {
             unread: VecDeque::new(),
             sending: HashSet::new(),
             checking: None,
+            saved: None,
             failed_receive: None,
             reconnecting: false,
         }
@@ -301,6 +310,7 @@ impl Worker<'_> {
             | Ask::Compare(id)
             | Ask::Reconnect(id)
             | Ask::Search { chat: id, .. }
+            | Ask::KeepDraft { chat: id, .. }
             | Ask::Send { chat: id, .. }
             | Ask::Seen { chat: id, .. }
             | Ask::Verify { chat: id, .. } => Some(*id),
@@ -364,6 +374,12 @@ impl Worker<'_> {
                     self.chats();
                 }
             }
+            Ask::KeepDraft {
+                chat,
+                ticket,
+                text,
+                sending,
+            } => self.keep_draft(chat, ticket, text, sending),
             Ask::Send { chat, ticket, text } => self.send(chat, ticket, text),
             Ask::Invite => self.invite(),
             Ask::Revoke => self.revoke(),

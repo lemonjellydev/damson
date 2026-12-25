@@ -54,6 +54,48 @@ impl EncryptedRecords {
         })
     }
 
+    // Drafts have no message position. Bind each to its purpose, profile
+    // and conversation so moving a sealed value to another row fails.
+    fn draft_binding(&self, peer: &Tag) -> Aad<Vec<u8>> {
+        let mut bytes = b"damson/draft/v1".to_vec();
+        bytes.extend_from_slice(&self.profile);
+        bytes.extend_from_slice(peer);
+        Aad::from(bytes)
+    }
+
+    pub(super) fn seal_draft(&self, peer: &Tag, text: &str) -> Result<Vec<u8>, ProtectionError> {
+        let mut record = vec![0; PREFIX];
+        record[0] = VERSION;
+        record.extend_from_slice(text.as_bytes());
+        let (nonce, tag) = self
+            .cipher
+            .seal_in_place_separate_tag(self.draft_binding(peer), &mut record[PREFIX..])
+            .map_err(|_| Unavailable)?;
+        record[1..PREFIX].copy_from_slice(nonce.as_ref());
+        record.extend_from_slice(tag.as_ref());
+        Ok(record)
+    }
+
+    pub(super) fn open_draft(&self, peer: &Tag, sealed: &[u8]) -> Result<String, super::Error> {
+        use super::Error::DamagedRecord;
+        let overhead = PREFIX + AES_256_GCM_SIV.tag_len();
+        if !(overhead + 1..=overhead + MAX_STORED_TEXT).contains(&sealed.len())
+            || sealed[0] != VERSION
+        {
+            return Err(DamagedRecord);
+        }
+        let nonce =
+            Nonce::try_assume_unique_for_key(&sealed[1..PREFIX]).map_err(|_| DamagedRecord)?;
+        let mut bytes = Zeroizing::new(sealed[PREFIX..].to_vec());
+        let text = self
+            .cipher
+            .open_in_place(nonce, self.draft_binding(peer), &mut bytes)
+            .map_err(|_| DamagedRecord)?;
+        std::str::from_utf8(text)
+            .map(str::to_owned)
+            .map_err(|_| DamagedRecord)
+    }
+
     fn binding(&self, position: i64) -> Result<Aad<[u8; 41]>, ProtectionError> {
         if position <= 0 {
             return Err(InvalidRecord);

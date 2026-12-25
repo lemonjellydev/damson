@@ -268,3 +268,131 @@ fn missing_message_does_not_free_its_key_or_position() {
         .unwrap();
     assert_eq!(position, 2);
 }
+
+#[test]
+fn drafts_reopen_by_peer_without_becoming_messages() {
+    let dir = Location::new();
+    let key = secret();
+    let records = || EncryptedRecords::new(&key).unwrap();
+    let mut store = SqliteHistory::create(&dir.0, records()).unwrap();
+    let full = "a".repeat(MAX_TEXT_BYTES);
+    store.save_draft(A, &full).unwrap();
+    assert!(matches!(
+        store.save_draft(A, &(full.clone() + "b")),
+        Err(Error::InvalidText)
+    ));
+    store.save_draft(B, MARKER).unwrap();
+    assert!(readable(store.page(B, None).unwrap()).is_empty());
+    dir.check_bytes();
+    drop(store);
+    dir.check_bytes();
+    let mut store = SqliteHistory::open(&dir.0, records()).unwrap();
+    assert_eq!(store.draft(B).unwrap().as_deref(), Some(MARKER));
+    store.insert_incoming(RECEIVED, "received").unwrap();
+    assert_eq!(store.draft(B).unwrap().as_deref(), Some(MARKER));
+    assert!(store.insert_outgoing(SENT, "sent").unwrap());
+    assert_eq!(store.draft(B).unwrap(), None);
+    let next = "  later\n\n";
+    store.save_draft(B, next).unwrap();
+    assert!(!store.insert_outgoing(SENT, "sent").unwrap());
+    store.save_confirmation(SENT).unwrap();
+    assert_eq!(store.draft(B).unwrap().as_deref(), Some(next));
+    store.save_draft(B, "").unwrap();
+    drop(store);
+    let store = SqliteHistory::open(&dir.0, records()).unwrap();
+    assert_eq!(store.draft(B).unwrap(), None);
+    assert_eq!(store.draft(A).unwrap(), Some(full));
+}
+
+#[test]
+fn drafts_reject_misplaced_or_incomplete_records() {
+    let dir = Location::new();
+    let key = secret();
+    let records = EncryptedRecords::new(&key).unwrap();
+    let tag = records.peer_tag(A).unwrap();
+    let mut store = SqliteHistory::create(&dir.0, records).unwrap();
+    store.save_draft(B, MARKER).unwrap();
+    let db = dir.raw();
+    let read = || {
+        db.query_one("SELECT sealed FROM drafts", [], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })
+        .unwrap()
+    };
+    let first = read();
+    store.save_draft(B, MARKER).unwrap();
+    assert_ne!(first, read());
+    db.execute("UPDATE drafts SET peer=?1", [tag]).unwrap();
+    assert!(matches!(store.draft(A), Err(Error::DamagedRecord)));
+    store.save_draft(A, MARKER).unwrap();
+    db.execute("UPDATE drafts SET sealed=substr(sealed,1,1)", [])
+        .unwrap();
+    assert!(matches!(store.draft(A), Err(Error::DamagedRecord)));
+}
+
+#[test]
+fn a_failed_draft_delete_rolls_back_the_send() {
+    let dir = Location::new();
+    let key = secret();
+    let records = || EncryptedRecords::new(&key).unwrap();
+    let mut store = SqliteHistory::create(&dir.0, records()).unwrap();
+    store.save_draft(B, MARKER).unwrap();
+    let db = dir.raw();
+    db.execute("ALTER TABLE drafts RENAME TO inaccessible", [])
+        .unwrap();
+    assert!(store.insert_outgoing(SENT, MARKER).is_err());
+    db.execute("ALTER TABLE inaccessible RENAME TO drafts", [])
+        .unwrap();
+    drop(store);
+    let mut store = SqliteHistory::open(&dir.0, records()).unwrap();
+    assert_eq!(store.draft(B).unwrap().as_deref(), Some(MARKER));
+    assert!(store.find(Key::Outgoing(SENT)).unwrap().is_none());
+    assert!(store.insert_outgoing(SENT, MARKER).unwrap());
+    assert_eq!(store.draft(B).unwrap(), None);
+}
+
+#[test]
+fn old_history_adds_drafts_only_on_the_first_nonempty_write() {
+    let dir = Location::new();
+    let key = secret();
+    let records = || EncryptedRecords::new(&key).unwrap();
+    let mut store = SqliteHistory::create(&dir.0, records()).unwrap();
+    store.insert_incoming(RECEIVED, MARKER).unwrap();
+    drop(store);
+    let db = dir.raw();
+    db.execute_batch("DROP TABLE drafts; PRAGMA user_version=3;")
+        .unwrap();
+    let version = || {
+        db.query_one("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert!(matches!(
+        SqliteHistory::open(&dir.0, EncryptedRecords::new(&secret()).unwrap()),
+        Err(Error::WrongProfile)
+    ));
+    let mut store = SqliteHistory::open(&dir.0, records()).unwrap();
+    assert_eq!(store.draft(B).unwrap(), None);
+    store.save_draft(B, "").unwrap();
+    assert_eq!(version(), 3);
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(store.save_draft(B, "first").unwrap_err().busy());
+    assert_eq!(version(), 3);
+    assert_eq!(store.draft(B).unwrap(), None);
+    assert_eq!(
+        store.find(Key::Incoming(RECEIVED)).unwrap().unwrap().text,
+        MARKER
+    );
+    db.execute_batch("ROLLBACK").unwrap();
+    store.save_draft(B, "first").unwrap();
+    assert_eq!(version(), 4);
+    drop(store);
+    let mut store = SqliteHistory::open(&dir.0, records()).unwrap();
+    assert_eq!(store.draft(B).unwrap().as_deref(), Some("first"));
+    assert_eq!(
+        store.find(Key::Incoming(RECEIVED)).unwrap().unwrap().text,
+        MARKER
+    );
+    db.pragma_update(None, "user_version", 3).unwrap();
+    assert!(matches!(store.draft(B), Err(Error::InvalidStore)));
+    assert!(store.insert_outgoing(SENT, "later").is_err());
+}

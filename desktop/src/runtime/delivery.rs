@@ -37,10 +37,24 @@ fn reason(e: MessageError<Error>) -> Problem {
 }
 pub(super) struct Check {
     key: Key,
-    ticket: Ticket,
+    pub(super) ticket: Ticket,
+    pub(super) draft: Option<super::drafts::Pending>,
     text: Zeroizing<String>,
     why: Problem,
     next: Instant,
+}
+
+impl Check {
+    pub(super) fn new(key: Key, ticket: Ticket, text: String, why: Problem) -> Self {
+        Self {
+            key,
+            ticket,
+            text: Zeroizing::new(text),
+            why,
+            next: Instant::now(),
+            draft: None,
+        }
+    }
 }
 
 pub(super) fn body(entry: Entry, sending: bool) -> Body {
@@ -154,6 +168,7 @@ impl Worker<'_> {
             refuse(Problem::StorageBusy);
             return;
         }
+        self.talks[i].saved = None;
         let Some(session) = &mut self.talks[i].session else {
             refuse(Problem::NotConnected);
             return;
@@ -164,10 +179,12 @@ impl Worker<'_> {
             Ok(key) => {
                 let key = Key::Outgoing(key);
                 self.talks[i].sending.insert(key);
+                self.talks[i].saved = Some(ticket);
                 self.out.emit(Tell::Saved { chat, ticket });
                 self.refresh(chat, key, false);
             }
             Err(SendError::Unconfirmed(key, _)) => {
+                self.talks[i].saved = Some(ticket);
                 self.out.emit(Tell::Saved { chat, ticket });
                 self.talks[i].sending.insert(Key::Outgoing(key));
                 self.disconnect(i);
@@ -180,13 +197,8 @@ impl Worker<'_> {
             Err(SendError::Randomness) => refuse(Problem::KeysUnavailable),
             Err(SendError::Rejected(key, MessageError::Storage(e))) => {
                 self.out.emit(Tell::Checking { chat, ticket });
-                self.talks[i].checking = Some(Check {
-                    key: Key::Outgoing(key),
-                    ticket,
-                    text: Zeroizing::new(text),
-                    why: problem(e),
-                    next: Instant::now(),
-                });
+                self.talks[i].checking =
+                    Some(Check::new(Key::Outgoing(key), ticket, text, problem(e)));
                 self.recheck(chat);
             }
             Err(SendError::Rejected(_, e)) => refuse(reason(e)),
@@ -231,6 +243,11 @@ impl Worker<'_> {
                 }),
             }
         }
+        self.recheck_send(chat);
+    }
+
+    pub(super) fn recheck_send(&mut self, chat: ChatId) {
+        let i = chat.0 as usize;
         let Some(mut check) = self.talks[i].checking.take() else {
             return;
         };
@@ -238,7 +255,9 @@ impl Worker<'_> {
         let why = match self.profile.history.locate(check.key) {
             Ok(Some((pos, entry))) if entry.text == *check.text => {
                 self.show(chat, pos, entry, false);
+                self.talks[i].saved = Some(ticket);
                 self.out.emit(Tell::Saved { chat, ticket });
+                self.settle_draft(chat, check.draft, true);
                 return;
             }
             Ok(None) => {
@@ -247,6 +266,7 @@ impl Worker<'_> {
                     ticket,
                     why: check.why,
                 });
+                self.settle_draft(chat, check.draft, false);
                 return;
             }
             Ok(Some(_)) => Problem::DamagedRecord,

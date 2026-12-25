@@ -97,7 +97,13 @@ component ChatPane inherits Rectangle {
             log.ensure-row-visible(Talk.lines.length - 1, ScrollBehavior.instant);
         }
     }
-    public function write() { input.focus(); }
+    public function write() { input.focus(); root.to-end(); }
+    // Writing goes on behind the text that is there.
+    function to-end() { input.set-selection-offsets(2147483647, 2147483647); }
+    private property <string> whose: Talk.id;
+    changed whose => { root.to-end(); }
+    private property <bool> joined: Talk.joined;
+    changed joined => { root.to-end(); }
     // Writing goes on once the card is closed.
     private property <bool> looking: Person.open;
     changed looking => { if !root.looking { input.focus(); } }

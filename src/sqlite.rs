@@ -3,12 +3,14 @@
 //! The caller supplies record protection. SQL sees opaque tags, sealed records,
 //! sizes and local order. Callers must never accept arbitrary database paths.
 //!
-//! Schema 3 reserves each lookup, peer and position separately in the same
+//! The schema reserves each lookup, peer and position separately in the same
 //! transaction. A mismatch blocks reuse of the key. This detects one-sided
 //! damage, but cannot detect removal of both records or a database rollback.
-//! Older schemas are refused without migrating their data. SQLite may still
+//! Schema 3 gains draft storage on first use. SQLite may still
 //! checkpoint the write-ahead log when the connection closes.
 
+#[cfg(feature = "encrypted-history")]
+mod drafts;
 #[cfg(feature = "encrypted-history")]
 mod protection;
 #[cfg(feature = "encrypted-history")]
@@ -98,7 +100,42 @@ pub struct Cursor {
 // silently make previously saved messages unreadable.
 const MAX_STORED_TEXT: usize = 64 * 1024;
 const MAX_RECORD_BYTES: usize = MAX_STORED_TEXT + 4096;
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
+
+fn drafts_ready(db: &Connection) -> Result<bool, Error> {
+    match db.query_one("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? {
+        SCHEMA_VERSION => Ok(true),
+        3 => {
+            let exists: bool = db.query_one(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='drafts' COLLATE NOCASE)",
+                [],
+                |row| row.get(0),
+            )?;
+            if exists {
+                Err(Error::InvalidStore)
+            } else {
+                Ok(false)
+            }
+        }
+        0 => Err(Error::IncompleteStore),
+        1 | 2 => Err(Error::OlderSchema),
+        version if version > SCHEMA_VERSION => Err(Error::NewerSchema),
+        _ => Err(Error::InvalidStore),
+    }
+}
+
+// Called inside the same transaction as creation or the first draft.
+// An existing conversation remains readable if that upgrade cannot commit.
+fn add_drafts(tx: &rusqlite::Transaction<'_>) -> Result<(), Error> {
+    tx.execute_batch(
+        "CREATE TABLE drafts (
+             peer BLOB PRIMARY KEY CHECK(length(peer)=32),
+             sealed BLOB NOT NULL CHECK(length(sealed)>0)
+         ) STRICT, WITHOUT ROWID;",
+    )?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
 
 /// Stable local positions include damaged records and gaps between conversations.
 pub struct OrderedPage {
@@ -195,13 +232,7 @@ impl<P: RecordProtection> SqliteHistory<P> {
             }
         }
         if !create {
-            match db.query_one("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? {
-                SCHEMA_VERSION => (),
-                0 => return Err(Error::IncompleteStore),
-                1 | 2 => return Err(Error::OlderSchema),
-                version if version > SCHEMA_VERSION => return Err(Error::NewerSchema),
-                _ => return Err(Error::InvalidStore),
-            }
+            drafts_ready(&db)?;
         } else {
             db.execute_batch("PRAGMA page_size=8192;")?;
             let mode: String = db.query_one("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
@@ -254,7 +285,7 @@ impl<P: RecordProtection> SqliteHistory<P> {
                  CREATE INDEX conversation ON messages(peer, position);",
             )?;
             tx.execute("INSERT INTO profile VALUES(1, ?1, 0)", [profile])?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            add_drafts(&tx)?;
             tx.commit()?;
         }
         let tag: Tag = db.query_one("SELECT tag FROM profile WHERE id=1", [], |row| row.get(0))?;
@@ -307,6 +338,14 @@ impl<P: RecordProtection> SqliteHistory<P> {
         )? != 1
         {
             return Err(Error::InvalidStore);
+        }
+        // Only a new outgoing insert consumes the draft. Incoming messages,
+        // retries, duplicate keys and rolled back inserts leave it alone.
+        if matches!(key, Key::Outgoing(_)) && drafts_ready(&tx)? {
+            tx.execute(
+                "DELETE FROM drafts WHERE peer=?1",
+                [protection.peer_tag(key.peer())?],
+            )?;
         }
         tx.commit()?;
         Ok(None)

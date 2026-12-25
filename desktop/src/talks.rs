@@ -3,7 +3,7 @@
 
 use crate::link::{
     Answered, Appearance, Ask, Chat, ChatId, CodeProblem, Connection, Invitation, Problem, Profile,
-    ProfileId, ProfileProblem, Request, RequestId, Row, RowId, Tell, Ticket, put,
+    ProfileId, ProfileProblem, Request, RequestId, Row, RowId, Sending, Tell, Ticket, put,
 };
 use std::collections::HashMap;
 use std::ops::Range;
@@ -14,7 +14,11 @@ pub enum Trouble {
     Sending(Problem),
     /// A message of the friend couldn't be saved.
     Receiving(Problem),
+    /// My unsent text is only in the window.
+    Keeping(Problem),
     History(Problem),
+    /// The text that I hadn't sent the last time can't be read.
+    Lost(Problem),
 }
 
 /// Where comparing values with a friend stands.
@@ -41,10 +45,28 @@ struct Saving {
     checking: bool,
 }
 
+/// What core has of a draft, so that it is still there after a restart.
+#[derive(Default)]
+struct Kept {
+    /// What core holds once it has done everything it was asked.
+    text: String,
+    /// What it holds instead if the text that is being sent gets saved as a message.
+    rest: String,
+    /// The order that core hasn't answered.
+    asked: Option<Ticket>,
+    /// There is a newer text than in that order.
+    due: bool,
+    /// The last order failed, so core can hold something older.
+    failed: Option<Problem>,
+    /// What core had from the last time can't be read.
+    lost: Option<Problem>,
+}
+
 #[derive(Default)]
 pub struct Talk {
     pub rows: Vec<Row>,
     draft: String,
+    kept: Kept,
     /// There are older rows that aren't loaded.
     pub more: bool,
     pub loading: bool,
@@ -80,17 +102,32 @@ impl Talk {
         let refused = self.refused.map(Trouble::Sending);
         refused
             .or(self.not_received.map(Trouble::Receiving))
+            .or(self.kept.failed.map(Trouble::Keeping))
             .or(self.no_history.map(Trouble::History))
+            .or(self.kept.lost.map(Trouble::Lost))
     }
 
-    /// Whether there is text besides what core is saving right now.
-    fn unsent(&self) -> bool {
-        let saving = self.saving.as_ref().and_then(|s| s.place.clone());
-        let (before, after) = match saving {
-            Some(place) => (&self.draft[..place.start], &self.draft[place.end..]),
-            None => (self.draft.as_str(), ""),
-        };
-        !before.trim().is_empty() || !after.trim().is_empty()
+    /// The draft without the text that core is saving as a message right now.
+    fn rest(&self) -> String {
+        let mut rest = self.draft.clone();
+        if let Some(place) = self.saving.as_ref().and_then(|s| s.place.clone()) {
+            rest.replace_range(place, "");
+        }
+        rest
+    }
+
+    /// Whether core has the draft, or will have it once it has done what it was asked.
+    fn is_kept(&self) -> bool {
+        self.kept.failed.is_none()
+            && self.kept.text == worth(&self.draft)
+            && (self.saving.is_none() || self.kept.rest == worth(&self.rest()))
+    }
+
+    /// Whether text could be lost if the program ended now. The text that is being sent counts too,
+    /// because core can still refuse it.
+    fn unsaved(&self) -> bool {
+        let kept = self.is_kept() && self.kept.asked.is_none();
+        !kept && !worth(&self.draft).is_empty()
     }
 
     pub fn draft(&self) -> &str {
@@ -132,6 +169,11 @@ impl Talk {
     fn settle(&mut self, ticket: Ticket) -> Option<Saving> {
         self.saving.take_if(|s| s.ticket == ticket)
     }
+}
+
+/// Spaces and empty lines alone aren't worth keeping.
+fn worth(draft: &str) -> &str {
+    if draft.trim().is_empty() { "" } else { draft }
 }
 
 /// Which part of `old` an edit replaced, and how long the new part is. `None` if that isn't certain,
@@ -300,6 +342,8 @@ pub struct Change {
     pub older: bool,
     /// My text was saved, so the conversation goes to its end.
     pub sent: bool,
+    /// Core has answered an order to keep the draft of this chat.
+    pub kept: Option<ChatId>,
     pub search: bool,
     pub invite: bool,
     pub joined: Option<ChatId>,
@@ -414,6 +458,8 @@ impl Talks {
             place: Some(0..text.len()),
             checking: false,
         });
+        // Core drops the draft together with saving the message.
+        talk.kept.rest.clear();
         let chat = id;
         Some(Ask::Send { chat, ticket, text })
     }
@@ -477,14 +523,67 @@ impl Talks {
         (talk.compared == Compared::Waiting).then_some(Ask::Verify { chat, value })
     }
 
-    /// The names of the chats with text that I haven't sent.
-    pub fn unsent(&self) -> Vec<&str> {
-        let unsent = |c: &&Chat| self.talks.get(&c.id).is_some_and(Talk::unsent);
-        let names = self.chats.iter().filter(unsent);
+    /// Hands core every draft that it doesn't have. It keeps one at a time for a chat. Only the
+    /// `last` ones, right before the program ends, don't wait for that.
+    pub fn keep_drafts(&mut self, last: bool) -> Vec<Ask> {
+        let mut chats: Vec<_> = self.talks.keys().copied().collect();
+        chats.sort_unstable_by_key(|chat| chat.0);
+        let keep = |chat| self.keep_draft(chat, last);
+        chats.into_iter().filter_map(keep).collect()
+    }
+
+    /// The text that was written while core kept an older one.
+    pub fn keep_next(&mut self, chat: ChatId) -> Option<Ask> {
+        if !self.talk(chat).kept.due {
+            return None;
+        }
+        self.keep_draft(chat, false)
+    }
+
+    fn keep_draft(&mut self, chat: ChatId, last: bool) -> Option<Ask> {
+        let ticket = Ticket(self.tickets + 1);
+        let talk = self.talk(chat);
+        talk.kept.due = false;
+        if talk.is_kept() {
+            return None;
+        }
+        if talk.kept.asked.is_some() && !last {
+            talk.kept.due = true;
+            return None;
+        }
+        let text = worth(&talk.draft).to_owned();
+        // Only core knows how sending ends when it gets here, so it needs both.
+        let sending = talk.saving.as_ref().map(|saving| Sending {
+            ticket: saving.ticket,
+            rest: worth(&talk.rest()).into(),
+        });
+        let kept = &mut talk.kept;
+        kept.text.clone_from(&text);
+        kept.rest = sending.as_ref().map_or("", |s| &s.rest).to_owned();
+        (kept.asked, kept.failed) = (Some(ticket), None);
+        self.tickets += 1;
+        Some(Ask::KeepDraft {
+            chat,
+            ticket,
+            text,
+            sending,
+        })
+    }
+
+    /// Core hasn't answered yet whether it has all drafts.
+    pub fn keeping(&self) -> bool {
+        self.talks.values().any(|talk| talk.kept.asked.is_some())
+    }
+
+    /// The names of the chats with text that is neither sent nor kept.
+    pub fn unsaved(&self) -> Vec<&str> {
+        let unsaved = |c: &&Chat| self.talks.get(&c.id).is_some_and(Talk::unsaved);
+        let names = self.chats.iter().filter(unsaved);
         names.map(|c| c.name.as_str()).collect()
     }
 
     /// Core has ended. What it was doing gets no answer anymore, so those drafts are unsent again.
+    /// The orders to keep them stay unanswered, so they don't count as kept.
     pub fn lose_core(&mut self) {
         (self.me.connection, self.me.busy) = (Connection::Offline, false);
         self.talks.values_mut().for_each(|talk| talk.saving = None);
@@ -565,6 +664,8 @@ impl Talks {
                     if let Some(place) = saved.place {
                         talk.draft.replace_range(place, "");
                     }
+                    talk.kept.text = std::mem::take(&mut talk.kept.rest);
+                    (talk.kept.failed, talk.kept.lost) = (None, None);
                     change.talk = Some(chat);
                     change.sent = true;
                 }
@@ -581,6 +682,29 @@ impl Talks {
                 if let Some(saving) = saving.filter(|s| s.ticket == ticket) {
                     saving.checking = true;
                     change.talk = Some(chat);
+                }
+            }
+            Tell::Draft { chat, text } => {
+                let talk = self.talk(chat);
+                (talk.draft, talk.kept.text) = (text.clone(), text);
+            }
+            Tell::DraftUnavailable { chat, why } => {
+                self.talk(chat).kept.lost = Some(why);
+            }
+            Tell::DraftKept {
+                chat,
+                ticket,
+                result,
+            } => {
+                let kept = &mut self.talk(chat).kept;
+                if kept.asked.take_if(|t| *t == ticket).is_some() {
+                    kept.failed = result.err();
+                    if kept.failed.is_some() {
+                        kept.rest.clear();
+                    } else {
+                        kept.lost = None;
+                    }
+                    change.kept = Some(chat);
                 }
             }
             Tell::NoHistory { chat, why } => {
@@ -1084,23 +1208,32 @@ mod tests {
     }
 
     #[test]
-    fn unsent_text_is_known_before_the_program_ends() {
+    fn unsaved_text_is_known_before_the_program_ends() {
         let mut talks = opened(0..1);
         talks.hear(Tell::Chats(vec![friend()]));
-        assert!(talks.unsent().is_empty());
+        assert!(talks.unsaved().is_empty());
         talks.talk(FRIEND).write(" \n".into());
-        assert!(talks.unsent().is_empty());
+        assert!(talks.unsaved().is_empty());
         submit(&mut talks, "first");
-        assert!(talks.unsent().is_empty(), "core is saving it");
+        assert_eq!(talks.unsaved(), ["Alpha"], "core can still refuse it");
+        let (ticket, ..) = kept(talks.keep_drafts(false));
+        assert_eq!(talks.unsaved(), ["Alpha"]);
+        answer_kept(&mut talks, ticket, Ok(()));
+        assert!(talks.unsaved().is_empty(), "core has it, sent or not");
         put_in(&mut talks, 5..5, " and more");
-        assert_eq!(talks.unsent(), ["Alpha"]);
+        assert_eq!(talks.unsaved(), ["Alpha"]);
         put_in(&mut talks, 0..5, "last");
-        assert_eq!(talks.unsent(), ["Alpha"]);
+        assert_eq!(talks.unsaved(), ["Alpha"]);
         let mut talks = opened(0..1);
         talks.hear(Tell::Chats(vec![friend()]));
         submit(&mut talks, "first");
         talks.lose_core();
-        assert_eq!(talks.unsent(), ["Alpha"], "nobody saves it anymore");
+        assert_eq!(talks.unsaved(), ["Alpha"], "nobody saves it anymore");
+        let mut talks = opened(0..1);
+        talks.hear(Tell::Chats(vec![friend()]));
+        let (chat, ticket) = (FRIEND, submit(&mut talks, "first"));
+        talks.hear(Tell::Saved { chat, ticket });
+        assert!(talks.unsaved().is_empty(), "it is a message now");
     }
 
     const PLAIN: Appearance = Appearance {
@@ -1328,5 +1461,212 @@ mod tests {
         assert!(talks.hear(fail(failed)).search);
         assert_eq!(talks.search.state, Finding::Failed(Problem::StorageBusy));
         assert_ne!(looks_for(talks.search(FRIEND, "go"), "go"), failed);
+    }
+
+    /// The ticket and the texts of the only order to keep a draft.
+    fn kept(mut asks: Vec<Ask>) -> (Ticket, String, Option<String>) {
+        assert_eq!(asks.len(), 1);
+        match asks.pop() {
+            Some(Ask::KeepDraft {
+                chat,
+                ticket,
+                text,
+                sending,
+            }) => {
+                assert_eq!(chat, FRIEND);
+                (ticket, text, sending.map(|s| s.rest))
+            }
+            _ => panic!("another order"),
+        }
+    }
+
+    fn answer_kept(talks: &mut Talks, ticket: Ticket, result: Result<(), Problem>) -> bool {
+        let chat = FRIEND;
+        let tell = Tell::DraftKept {
+            chat,
+            ticket,
+            result,
+        };
+        talks.hear(tell).kept == Some(FRIEND)
+    }
+
+    #[test]
+    fn a_draft_is_kept_once_and_one_at_a_time() {
+        let mut talks = opened(0..1);
+        talks.hear(Tell::Chats(vec![friend()]));
+        assert!(talks.keep_drafts(false).is_empty());
+        put_in(&mut talks, 0..0, "go");
+        let (first, text, rest) = kept(talks.keep_drafts(false));
+        assert_eq!((text.as_str(), rest), ("go", None));
+        assert!(talks.keep_drafts(false).is_empty(), "core has this text");
+        assert!(talks.keep_next(FRIEND).is_none());
+        assert_eq!(talks.unsaved(), ["Alpha"], "not until core says so");
+        put_in(&mut talks, 2..2, "od");
+        assert!(talks.keep_drafts(false).is_empty() && talks.keeping());
+        assert!(answer_kept(&mut talks, first, Ok(())));
+        assert!(!answer_kept(&mut talks, first, Ok(())), "answered already");
+        let (second, text, _) = kept(talks.keep_next(FRIEND).into_iter().collect());
+        assert_eq!(text, "good");
+        // Right before the end, nobody waits for the one before.
+        put_in(&mut talks, 4..4, " game");
+        let (third, text, _) = kept(talks.keep_drafts(true));
+        assert_eq!(text, "good game");
+        assert!(!answer_kept(&mut talks, second, Ok(())));
+        assert!(answer_kept(&mut talks, third, Ok(())) && !talks.keeping());
+        assert!(talks.unsaved().is_empty() && talks.keep_drafts(true).is_empty());
+        // Empty lines are worth as much as no text at all.
+        put_in(&mut talks, 0..9, "\n ");
+        assert_eq!(kept(talks.keep_drafts(false)).1, "");
+    }
+
+    #[test]
+    fn a_short_text_that_is_sent_at_once_is_never_kept() {
+        let (mut talks, chat) = (opened(0..1), FRIEND);
+        let ticket = submit(&mut talks, "go");
+        talks.hear(Tell::Saved { chat, ticket });
+        assert!(talks.keep_drafts(false).is_empty() && talks.keep_drafts(true).is_empty());
+    }
+
+    #[test]
+    fn a_draft_that_could_not_be_kept_is_said_and_tried_again() {
+        let mut talks = opened(0..1);
+        talks.hear(Tell::Chats(vec![friend()]));
+        put_in(&mut talks, 0..0, "go");
+        let (ticket, ..) = kept(talks.keep_drafts(false));
+        let why = Problem::StorageBusy;
+        assert!(answer_kept(&mut talks, ticket, Err(why)));
+        assert_eq!(talks.talk(FRIEND).trouble(), Some(Trouble::Keeping(why)));
+        assert!(talks.keep_next(FRIEND).is_none(), "not over and over");
+        assert_eq!(talks.unsaved(), ["Alpha"]);
+        let (ticket, text, _) = kept(talks.keep_drafts(false));
+        assert_eq!(text, "go");
+        answer_kept(&mut talks, ticket, Ok(()));
+        assert_eq!(talks.talk(FRIEND).trouble(), None);
+        assert!(talks.unsaved().is_empty());
+    }
+
+    #[test]
+    fn the_draft_of_the_last_time_is_there_before_the_chats() {
+        let (mut talks, chat) = (Talks::default(), FRIEND);
+        let text = " Go\n  now".to_owned();
+        talks.hear(Tell::Draft { chat, text });
+        talks.hear(Tell::Chats(vec![friend()]));
+        assert_eq!(talks.talk(FRIEND).draft(), " Go\n  now");
+        assert!(talks.keep_drafts(false).is_empty() && talks.unsaved().is_empty());
+        talks.talk(FRIEND).write(String::new());
+        assert_eq!(kept(talks.keep_drafts(false)).1, "", "it goes there too");
+    }
+
+    #[test]
+    fn a_draft_that_can_not_be_read_stays_until_there_is_a_new_one() {
+        let (mut talks, chat) = (Talks::default(), FRIEND);
+        let why = Problem::DamagedRecord;
+        talks.hear(Tell::DraftUnavailable { chat, why });
+        assert_eq!(talks.talk(FRIEND).trouble(), Some(Trouble::Lost(why)));
+        assert!(talks.keep_drafts(true).is_empty());
+        put_in(&mut talks, 0..0, "go");
+        let (ticket, ..) = kept(talks.keep_drafts(false));
+        assert_eq!(talks.talk(FRIEND).trouble(), Some(Trouble::Lost(why)));
+        answer_kept(&mut talks, ticket, Ok(()));
+        assert_eq!(talks.talk(FRIEND).trouble(), None);
+    }
+
+    /// Core as far as drafts go: it does everything in order, and answers later.
+    #[derive(Default)]
+    struct Core {
+        draft: String,
+        saves: bool,
+        sent: Option<Ticket>,
+        tells: std::collections::VecDeque<Tell>,
+    }
+
+    impl Core {
+        fn take(&mut self, asks: impl IntoIterator<Item = Ask>) {
+            for ask in asks {
+                let tell = match ask {
+                    Ask::Send { chat, ticket, .. } if self.saves => {
+                        self.draft.clear();
+                        self.sent = Some(ticket);
+                        Tell::Saved { chat, ticket }
+                    }
+                    Ask::Send { chat, ticket, .. } => {
+                        let why = Problem::NotConnected;
+                        Tell::Refused { chat, ticket, why }
+                    }
+                    Ask::KeepDraft {
+                        chat,
+                        ticket,
+                        text,
+                        sending,
+                    } => {
+                        let sent = sending.filter(|s| self.sent == Some(s.ticket));
+                        self.draft = sent.map_or(text, |s| s.rest);
+                        let result = Ok(());
+                        Tell::DraftKept {
+                            chat,
+                            ticket,
+                            result,
+                        }
+                    }
+                    _ => panic!("another order"),
+                };
+                self.tells.push_back(tell);
+            }
+        }
+
+        /// The window hears up to `count` answers and does what the program does then.
+        fn answer(&mut self, talks: &mut Talks, count: usize) {
+            for _ in 0..count {
+                let Some(tell) = self.tells.pop_front() else {
+                    return;
+                };
+                let next = talks.hear(tell).kept.and_then(|c| talks.keep_next(c));
+                self.take(next);
+            }
+        }
+    }
+
+    /// Every order of keeping, sending, writing on, late answers and the end. The next time shows
+    /// what wasn't sent: never a sent text again, and never less than what was typed.
+    #[test]
+    fn a_restart_brings_back_exactly_what_was_not_sent() {
+        let mut runs = 0;
+        // Each bit is something that happens or doesn't.
+        for case in 0..32_u32 {
+            let does = |bit: u32| case & (1 << bit) != 0;
+            for heard in 0..36 {
+                let mut talks = opened(0..1);
+                let mut core = Core {
+                    saves: does(0),
+                    ..Core::default()
+                };
+                put_in(&mut talks, 0..0, "go");
+                if does(1) {
+                    core.take(talks.keep_drafts(false));
+                }
+                core.answer(&mut talks, heard % 3);
+                core.take(talks.submit(FRIEND));
+                if does(2) {
+                    put_in(&mut talks, 2..2, " on");
+                }
+                if does(3) {
+                    core.take(talks.keep_drafts(false));
+                }
+                core.answer(&mut talks, heard / 3 % 4);
+                if does(4) {
+                    let end = talks.talk(FRIEND).draft().len();
+                    put_in(&mut talks, end..end, "!");
+                    core.take(talks.keep_drafts(false));
+                }
+                core.answer(&mut talks, heard / 12);
+                core.take(talks.keep_drafts(true));
+                let on = if does(2) { " on" } else { "" };
+                let end = if does(4) { "!" } else { "" };
+                let sent = if core.saves { "" } else { "go" };
+                assert_eq!(core.draft, format!("{sent}{on}{end}"), "{case} {heard}");
+                runs += 1;
+            }
+        }
+        assert_eq!(runs, 32 * 36);
     }
 }

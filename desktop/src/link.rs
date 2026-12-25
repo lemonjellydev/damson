@@ -227,6 +227,14 @@ pub struct Request {
     pub at: i64,
 }
 
+/// A draft edited before the window learned the outcome of this send.
+#[derive(Clone, Eq, PartialEq)]
+pub struct Sending {
+    pub ticket: Ticket,
+    /// What remains if the submitted part was saved as a message.
+    pub rest: String,
+}
+
 /// From the window to core. Nothing here waits for an answer.
 #[derive(Clone, Eq, PartialEq)]
 pub enum Ask {
@@ -259,6 +267,13 @@ pub enum Ask {
         chat: ChatId,
         through: RowId,
     },
+    /// Empty text clears the draft. Keep all the text if the send failed.
+    KeepDraft {
+        chat: ChatId,
+        ticket: Ticket,
+        text: String,
+        sending: Option<Sending>,
+    },
     Send {
         chat: ChatId,
         ticket: Ticket,
@@ -290,6 +305,20 @@ pub enum Tell {
     /// Once before Opened. The profile picker uses the initial window defaults.
     Appearance(Appearance),
     Opened(Profile),
+    /// Loaded drafts arrive after Opened and before the first Chats.
+    Draft {
+        chat: ChatId,
+        text: String,
+    },
+    DraftUnavailable {
+        chat: ChatId,
+        why: Problem,
+    },
+    DraftKept {
+        chat: ChatId,
+        ticket: Ticket,
+        result: Result<(), Problem>,
+    },
     AppearanceSaved {
         ticket: Ticket,
         result: Result<(), ProfileProblem>,

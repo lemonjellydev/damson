@@ -1,9 +1,7 @@
 # Damson
 
-Damson is a desktop messenger for friends. The prototype supports
-private text conversations between profiles on one computer. It works
-without a hosted account. The macOS app has been tested. The Windows
-build still needs testing on a PC.
+Damson is a desktop messenger. The prototype supports private text
+conversations between profiles on one computer without a hosted account.
 
 ## Desktop app
 
@@ -30,6 +28,11 @@ Anyone who can open a profile in the same operating system account can
 read its conversations. There is no account recovery or backup service.
 Use disposable profiles and avoid sensitive information.
 
+Damson saves unsent text as an encrypted draft on this computer.
+When you reopen a conversation, the draft is ready to edit. It stays
+local until you send it. Saving a draft upgrades older history files.
+Earlier versions of Damson cannot open upgraded history.
+
 Open **Search** in a chat to find text in that conversation on this device,
 including while offline. Search shows up to 50 matches, newest first.
 It tells you if it skipped an unreadable message.
@@ -50,7 +53,8 @@ The [SQLite adapter](src/sqlite.rs) stores protected messages and receipts
 in local order. Enable `encrypted-history` for [authenticated record
 encryption](src/sqlite/protection.rs) with a per-profile key. The database
 still exposes record sizes, order and which records belong together.
-Older schemas cannot be opened with this version.
+Schema 3 histories upgrade to schema 4 on the first saved draft.
+Versions before schema 3 are unsupported.
 
 ## Local transport
 

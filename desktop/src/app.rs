@@ -24,6 +24,12 @@ const ENDING: Duration = Duration::from_secs(10);
 /// Between two tries to reach core while it is busy.
 const BUSY: Duration = Duration::from_millis(50);
 
+/// How long a changed draft can wait until core keeps it.
+const KEEP: Duration = Duration::from_secs(2);
+
+/// How long quitting waits for core to keep the drafts, before it asks.
+const PATIENCE: Duration = Duration::from_secs(2);
+
 /// A pause in typing after which core looks for the text.
 const PAUSE: Duration = Duration::from_millis(250);
 
@@ -67,6 +73,10 @@ pub struct App {
     broken: bool,
     /// The program is about to end, at this time at the latest.
     ending: Option<Instant>,
+    /// It ends as soon as core has the drafts.
+    leaving: bool,
+    /// Drafts are handed over soon.
+    keeping: bool,
     pub talks: Talks,
     /// The conversation that is open, or that comes back after another page.
     pub current: Option<ChatId>,
@@ -111,6 +121,8 @@ impl App {
             asks: VecDeque::new(),
             broken: false,
             ending: None,
+            leaving: false,
+            keeping: false,
             talks: Talks::default(),
             current: None,
             page: Page::Talk,
@@ -224,7 +236,7 @@ impl App {
         if self.broken || self.ending.is_some() {
             return;
         }
-        self.broken = true;
+        (self.broken, self.leaving) = (true, false);
         self.asks.clear();
         self.talks.lose_core();
         self.show_me();
@@ -247,14 +259,32 @@ impl App {
         self.main.window().set_minimized(false);
     }
 
-    /// Asks first if text would be lost.
+    /// Core gets the drafts first.
     pub fn quit(&mut self) {
-        self.keep_draft();
-        let names = self.talks.unsent().join(", ");
+        if self.leaving || self.ending.is_some() {
+            return;
+        }
+        self.keep_drafts();
+        if self.talks.keeping() && !self.broken {
+            self.leaving = true;
+            later(PATIENCE, |app| {
+                if app.leaving {
+                    app.leave();
+                }
+            });
+        } else {
+            self.leave();
+        }
+    }
+
+    /// Asks first if text would be lost.
+    fn leave(&mut self) {
+        self.leaving = false;
+        let names = self.talks.unsaved().join(", ");
         if names.is_empty() {
             self.finish();
         } else {
-            let text = format!("Your unsent text to {names} will be lost.");
+            let text = format!("Your unsent text to {names} isn't saved and can be lost.");
             self.question("Quit Damson?", &text, "Quit");
         }
     }
@@ -269,8 +299,12 @@ impl App {
             let _ = slint::quit_event_loop();
             return;
         }
+        self.keep_draft();
         let look = self.talks.last_look();
         self.ask(look);
+        for ask in self.talks.keep_drafts(true) {
+            self.ask(ask);
+        }
         self.ask(Ask::Shutdown);
         self.main.set_closing(true);
         let _ = self.chat.hide();
@@ -282,7 +316,9 @@ impl App {
     pub fn end_now(&mut self) {
         if self.ending.is_none() {
             // Core takes these in order, so what comes last is saved before it closes.
+            self.keep_draft();
             self.asks.extend(self.talks.last_look());
+            self.asks.extend(self.talks.keep_drafts(true));
             self.asks.push_back(Ask::Shutdown);
         }
         let end = *self.ending.get_or_insert_with(|| Instant::now() + ENDING);
@@ -309,6 +345,13 @@ impl App {
             let ask = self.talks.next_look();
             self.ask(ask);
             self.show_look();
+        }
+        if let Some(chat) = change.kept {
+            let ask = self.talks.keep_next(chat);
+            self.ask(ask);
+            if self.leaving && !self.talks.keeping() {
+                self.leave();
+            }
         }
         if change.me {
             self.show_me();
@@ -437,6 +480,7 @@ impl App {
             self.focused = Some(which);
         } else if self.focused == Some(which) {
             self.focused = None;
+            self.keep_drafts();
         }
         self.look();
     }
@@ -486,6 +530,21 @@ impl App {
         self.talks
             .talk(chat)
             .edit(draft.into(), selected, at(cursor));
+        if !self.keeping {
+            self.keeping = true;
+            later(KEEP, |app| {
+                app.keeping = false;
+                app.keep_drafts();
+            });
+        }
+    }
+
+    /// Core keeps what I haven't sent, so it is still there after a restart.
+    fn keep_drafts(&mut self) {
+        self.keep_draft();
+        for ask in self.talks.keep_drafts(false) {
+            self.ask(ask);
+        }
     }
 
     pub fn open(&mut self, chat: ChatId) {
@@ -501,7 +560,7 @@ impl App {
 
     /// `id` is a row of the list.
     pub fn pick(&mut self, id: &str) {
-        self.keep_draft();
+        self.keep_drafts();
         match item(id) {
             Some(Item::Request(request)) => self.show_page(Page::Request(request)),
             Some(Item::Chat(chat)) => {
@@ -513,7 +572,7 @@ impl App {
     }
 
     pub fn show_page(&mut self, page: Page) {
-        self.keep_draft();
+        self.keep_drafts();
         self.end_search();
         self.page = page;
         self.show_list();

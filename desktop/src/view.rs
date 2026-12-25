@@ -329,6 +329,21 @@ pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) ->
             let detail = format!("{} It isn't confirmed to {}.", why(problem), chat.name);
             return say(headline, &detail, "");
         }
+        Some(Trouble::Keeping(problem)) => {
+            let detail = match problem {
+                Problem::StorageBusy => "Damson will try again when you type.".to_owned(),
+                _ => format!("{} Copy your text before quitting.", why(problem)),
+            };
+            return say("Your text isn't saved", &detail, "");
+        }
+        Some(Trouble::Lost(problem)) => {
+            let detail = match problem {
+                Problem::DamagedRecord => "The saved draft is damaged.",
+                Problem::StorageBusy => "Storage is busy. Reopen Damson to try again.",
+                _ => why(problem),
+            };
+            return say("Your unsent text can't be read", detail, "");
+        }
         _ => {}
     }
     match (connection, chat.presence) {
@@ -796,5 +811,47 @@ mod tests {
         search.more = true;
         assert!(search_note(&search).starts_with("The newest 1 "));
         assert!(search_note(&search).ends_with(UNREAD));
+    }
+
+    #[test]
+    fn draft_warnings_explain_recovery_even_while_offline() {
+        let mut talks = Talks::default();
+        let friend = chat(1, "Alpha", Presence::Offline, None);
+        talks.hear(Tell::DraftUnavailable {
+            chat: friend.id,
+            why: Problem::DamagedRecord,
+        });
+        let said = notice(false, Connection::Offline, &friend, talks.talk(friend.id));
+        assert_eq!(said.detail, "The saved draft is damaged.");
+        talks.talk(friend.id).write("next".into());
+        let Some(Ask::KeepDraft { chat, ticket, .. }) = talks.keep_drafts(false).pop() else {
+            panic!("missing draft save");
+        };
+        talks.hear(Tell::DraftKept {
+            chat,
+            ticket,
+            result: Err(Problem::StorageBusy),
+        });
+        let said = notice(false, Connection::Offline, &friend, talks.talk(friend.id));
+        assert!(said.detail.contains("when you type"));
+    }
+
+    #[test]
+    fn a_draft_that_is_not_saved_is_said_even_while_offline() {
+        let mut talks = Talks::default();
+        let friend = chat(1, "Alpha", Presence::Offline, None);
+        talks.talk(friend.id).write("go".into());
+        let Some(Ask::KeepDraft { chat, ticket, .. }) = talks.keep_drafts(false).pop() else {
+            panic!("core isn't asked");
+        };
+        let result = Err(Problem::DiskFull);
+        talks.hear(Tell::DraftKept {
+            chat,
+            ticket,
+            result,
+        });
+        let said = notice(false, Connection::Offline, &friend, talks.talk(chat));
+        assert_eq!(said.headline, "Your text isn't saved");
+        assert!(said.detail.starts_with("The disk is full."));
     }
 }

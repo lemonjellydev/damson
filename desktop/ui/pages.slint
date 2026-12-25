@@ -122,7 +122,8 @@ component Found inherits Rectangle {
     in property <Hit> hit;
     in property <bool> open;
     callback clicked();
-    height: root.open ? whole.preferred-height + 32px : 56px;
+    // Two lines, until a click shows the rest.
+    height: 31px + (root.open ? whole.preferred-height : min(31px, brief.preferred-height));
     border-radius: 5px;
     background: over.has-hover || root.open ? Skin.touch : transparent;
     accessible-role: list-item;
@@ -140,7 +141,7 @@ component Found inherits Rectangle {
     Portrait { x: 8px; y: 8px; width: 28px; height: 28px; plain: true; initial: hit.initial; }
     who := Label { x: 46px; y: 6px; height: 16px; width: min(self.preferred-width, parent.width - 160px); text: hit.name; font-weight: 700; overflow: elide; }
     Label { x: who.x + who.width + 8px; y: 7px; height: 15px; width: parent.width - self.x - 12px; text: hit.time; color: Skin.dim; overflow: elide; }
-    if !root.open: Text { x: 46px; y: 23px; width: parent.width - 62px; height: 32px; text: hit.part; color: Skin.text; font-size: 12px; wrap: word-wrap; overflow: elide; }
+    brief := Text { visible: !root.open; x: 46px; y: 23px; width: parent.width - 62px; height: min(31px, self.preferred-height); text: hit.part; color: Skin.text; font-size: 12px; wrap: word-wrap; overflow: elide; }
     whole := Text { visible: root.open; x: 46px; y: 23px; width: parent.width - 62px; height: self.preferred-height; text: root.open ? hit.whole : ""; color: Skin.text; font-size: 12px; wrap: word-wrap; }
 }
 
@@ -175,7 +176,7 @@ export component SearchPage inherits Rectangle {
         }
         Label { x: 18px; y: 51px; height: 16px; width: parent.width - 36px; text: Lookup.note; color: Lookup.failed ? Skin.problem : Skin.dim; overflow: elide; }
         list := ListView {
-            x: 9px; y: 74px; width: parent.width - 18px; height: max(0px, parent.height - 80px);
+            x: 9px; y: Lookup.note == "" ? 51px : 74px; width: parent.width - 18px; height: max(0px, parent.height - self.y - 6px);
             vertical-scrollbar-policy: ScrollBarPolicy.always-off;
             horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
             for hit[i] in Lookup.hits: Found {
