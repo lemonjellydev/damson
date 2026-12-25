@@ -14,7 +14,7 @@ use std::os::windows::{
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
-    Foundation::ERROR_SHARING_VIOLATION,
+    Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION},
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
         GetDriveTypeW, GetFileInformationByHandle, MOVEFILE_REPLACE_EXISTING,
@@ -24,14 +24,14 @@ use windows_sys::Win32::{
     UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath},
 };
 
-pub(crate) fn startup_error() {
+pub(crate) fn window_error() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
     use windows_sys::core::w;
-    // SAFETY: Both strings are static, NUL-terminated UTF-16. No owner window exists.
+    // SAFETY: Both strings are static, NUL-terminated UTF-16. The dialog has no owner.
     unsafe {
         MessageBoxW(
             null_mut(),
-            w!("Damson can't open its window on this computer."),
+            w!("Damson has to close because of a problem with its window."),
             w!("Damson"),
             MB_OK | MB_ICONERROR,
         );
@@ -158,12 +158,29 @@ fn wide(path: &Path) -> io::Result<Vec<u16>> {
 pub(super) fn replace(from: &Path, to: &Path) -> io::Result<()> {
     let from = wide(from)?;
     let to = wide(to)?;
-    // SAFETY: Both paths are NUL-terminated and live through the synchronous move.
     let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {
-        return Err(io::Error::last_os_error());
+    retry_replace(|| {
+        // SAFETY: Both paths are NUL-terminated and live through the synchronous move.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })
+}
+
+fn retry_replace(mut attempt: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    // Another reader may briefly prevent replacement. Bound the total
+    // requested sleep to 100 ms on the profile worker. Never delete the old file.
+    for delay in [10, 30, 60] {
+        match attempt() {
+            Err(e) if matches!(e.raw_os_error(), Some(code) if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_SHARING_VIOLATION as i32) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
     }
-    Ok(())
+    attempt()
 }
 
 pub(crate) mod keys {
@@ -278,6 +295,61 @@ mod tests {
     use crate::runtime::vault::{hex, random};
     use std::fs;
     use zeroize::Zeroizing;
+
+    #[test]
+    fn only_transient_replacement_failures_get_a_bounded_retry() {
+        let mut calls = 0;
+        retry_replace(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        calls = 0;
+        let error = retry_replace(|| {
+            calls += 1;
+            Err(io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 4);
+        assert_eq!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+        calls = 0;
+        assert!(
+            retry_replace(|| {
+                calls += 1;
+                Err(io::ErrorKind::StorageFull.into())
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn sharing_conflict_preserves_both_files_until_the_reader_closes() {
+        let path = std::env::temp_dir().join(hex(&random::<16>().unwrap()));
+        fs::create_dir(&path).unwrap();
+        let file = path.join("profile");
+        let temp = path.join("next");
+        fs::write(&file, b"previous").unwrap();
+        fs::write(&temp, b"replacement").unwrap();
+        let locked = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        assert!(replace(&temp, &file).is_err());
+        drop(locked);
+        assert_eq!(fs::read(&file).unwrap(), b"previous");
+        assert_eq!(fs::read(&temp).unwrap(), b"replacement");
+        replace(&temp, &file).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"replacement");
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(path).unwrap();
+    }
 
     #[test]
     fn protected_key_requires_the_original_profile_and_intact_file() {

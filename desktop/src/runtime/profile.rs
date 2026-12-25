@@ -216,7 +216,9 @@ impl Catalog {
                 }
                 let dir = entry.path();
                 #[cfg(windows)]
-                private_directory(&dir, false)?;
+                if !super::win32::ordinary(&entry.metadata().map_err(disk)?) {
+                    continue;
+                }
                 if !dir.join("profile").try_exists().map_err(disk)?
                     && !dir
                         .join("history/history.sqlite")

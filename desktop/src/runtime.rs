@@ -8,7 +8,7 @@ mod win32;
 #[cfg(windows)]
 use win32::keys as keychain;
 #[cfg(windows)]
-pub(crate) use win32::startup_error;
+pub(crate) use win32::window_error;
 mod network;
 mod profile;
 mod vault;

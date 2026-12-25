@@ -176,15 +176,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn main() {
+    // A GUI launch has no console for a startup or event-loop error.
+    if !matches!(std::panic::catch_unwind(run), Ok(Ok(()))) {
+        runtime::window_error();
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(windows))]
 fn main() {
     if let Err(error) = run() {
         // The reason can name files of this computer, so only development builds show it.
         if cfg!(debug_assertions) {
             eprintln!("{error}");
         }
-        #[cfg(windows)]
-        runtime::startup_error();
-        #[cfg(not(windows))]
         eprintln!("Damson can't open its window on this computer.");
         std::process::exit(1);
     }
