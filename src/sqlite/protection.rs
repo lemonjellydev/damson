@@ -1,7 +1,8 @@
 //! Version 1 of the encrypted message body and its SQLite indexes.
 
 use super::{MAX_STORED_TEXT, ProtectionError, RecordProtection, Tag};
-use crate::history::{Entry, Key};
+use crate::file::{FileName, MAX_FILE_BYTES};
+use crate::history::{Content, Entry, FileRecord, Key};
 use crate::{IncomingKey, MessageKey, PeerId};
 use ProtectionError::{InvalidRecord, Unavailable};
 use aws_lc_rs::aead::{AES_256_GCM_SIV, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
@@ -11,11 +12,15 @@ use zeroize::Zeroizing;
 const VERSION: u8 = 1;
 // Version and random nonce precede the ciphertext. The authentication tag follows it.
 const PREFIX: usize = 1 + NONCE_LEN;
-// Encrypted state, peer ID and message ID, followed by the exact UTF-8 bytes.
+// Encrypted state, peer ID and local message ID, followed by the body.
 const HEADER: usize = 1 + 16 + 16;
 const INCOMING: u8 = 1;
 const OUTGOING: u8 = 2;
 const CONFIRMED: u8 = 3;
+const OFFER_RECEIVED: u8 = 4;
+const FILE_SAVED: u8 = 5;
+const OFFER_SENT: u8 = 6;
+const FILE_CONFIRMED: u8 = 7;
 
 /// Protects message contents and identifies rows for one local profile.
 ///
@@ -144,22 +149,46 @@ impl RecordProtection for EncryptedRecords {
 
     fn seal(&self, position: i64, entry: &Entry) -> Result<Vec<u8>, ProtectionError> {
         let aad = self.binding(position)?;
-        if entry.text.len() > MAX_STORED_TEXT || entry.text.trim().is_empty() {
-            return Err(InvalidRecord);
-        }
         let mut header = identity(entry.key);
-        if let Some(receipt) = entry.confirmation {
-            if entry.key != Key::Outgoing(receipt) {
-                return Err(InvalidRecord);
+        let (size_prefix, body) = match &entry.content {
+            Content::Text(text) => {
+                if text.len() > MAX_STORED_TEXT || text.trim().is_empty() {
+                    return Err(InvalidRecord);
+                }
+                if let Some(receipt) = entry.confirmation {
+                    if entry.key != Key::Outgoing(receipt) {
+                        return Err(InvalidRecord);
+                    }
+                    header[0] = CONFIRMED;
+                }
+                (None, text.as_bytes())
             }
-            header[0] = CONFIRMED;
-        }
-        let size = PREFIX + HEADER + entry.text.len() + AES_256_GCM_SIV.tag_len();
+            Content::File(file) => {
+                if file.size > MAX_FILE_BYTES || entry.confirmation.is_some() {
+                    return Err(InvalidRecord);
+                }
+                header[0] = match (entry.key, file.complete) {
+                    (Key::Incoming(_), false) => OFFER_RECEIVED,
+                    (Key::Incoming(_), true) => FILE_SAVED,
+                    (Key::Outgoing(_), false) => OFFER_SENT,
+                    (Key::Outgoing(_), true) => FILE_CONFIRMED,
+                };
+                (Some(file.size.to_be_bytes()), file.name.as_str().as_bytes())
+            }
+        };
+        let size = PREFIX
+            + HEADER
+            + size_prefix.as_ref().map_or(0, |s| s.len())
+            + body.len()
+            + AES_256_GCM_SIV.tag_len();
         let mut record = Vec::with_capacity(size);
         record.push(VERSION);
         record.resize(PREFIX, 0);
         record.extend_from_slice(&header);
-        record.extend_from_slice(entry.text.as_bytes());
+        if let Some(size) = size_prefix {
+            record.extend_from_slice(&size);
+        }
+        record.extend_from_slice(body);
         let (nonce, tag) = self
             .cipher
             .seal_in_place_separate_tag(aad, &mut record[PREFIX..])
@@ -195,14 +224,14 @@ fn decode(bytes: &[u8]) -> Result<Entry, ProtectionError> {
     ));
     let message = u128::from_be_bytes(header[17..].try_into().map_err(|_| InvalidRecord)?);
     let (key, confirmation) = match header[0] {
-        INCOMING => (
+        INCOMING | OFFER_RECEIVED | FILE_SAVED => (
             Key::Incoming(IncomingKey {
                 sender: peer,
                 message,
             }),
             None,
         ),
-        OUTGOING | CONFIRMED => {
+        OUTGOING | CONFIRMED | OFFER_SENT | FILE_CONFIRMED => {
             let key = MessageKey {
                 recipient: peer,
                 message,
@@ -211,13 +240,32 @@ fn decode(bytes: &[u8]) -> Result<Entry, ProtectionError> {
         }
         _ => return Err(InvalidRecord),
     };
-    let text = std::str::from_utf8(body).map_err(|_| InvalidRecord)?;
-    if text.trim().is_empty() {
-        return Err(InvalidRecord);
-    }
+    let content = match header[0] {
+        OFFER_RECEIVED | FILE_SAVED | OFFER_SENT | FILE_CONFIRMED => {
+            let (length, name) = body.split_at_checked(8).ok_or(InvalidRecord)?;
+            let size = u64::from_be_bytes(length.try_into().map_err(|_| InvalidRecord)?);
+            if size > MAX_FILE_BYTES {
+                return Err(InvalidRecord);
+            }
+            let plain = std::str::from_utf8(name).map_err(|_| InvalidRecord)?;
+            let name = FileName::new(plain).map_err(|_| InvalidRecord)?;
+            Content::File(FileRecord {
+                name,
+                size,
+                complete: matches!(header[0], FILE_SAVED | FILE_CONFIRMED),
+            })
+        }
+        _ => {
+            let text = std::str::from_utf8(body).map_err(|_| InvalidRecord)?;
+            if text.trim().is_empty() {
+                return Err(InvalidRecord);
+            }
+            Content::Text(text.to_owned())
+        }
+    };
     Ok(Entry {
         key,
-        text: text.to_owned(),
+        content,
         confirmation,
     })
 }
@@ -245,7 +293,11 @@ mod tests {
             assert!(matches!(records.open(1, &record), Err(InvalidRecord)));
         };
         invalid(0, b"text");
-        invalid(CONFIRMED + 1, b"text");
+        invalid(FILE_CONFIRMED + 1, b"text");
+        invalid(OFFER_RECEIVED, b"text");
+        invalid(OFFER_SENT, &0u64.to_be_bytes());
+        invalid(FILE_CONFIRMED, b"\x00\x00\x00\x00\x00\x00\x00\x01../a");
+        invalid(FILE_SAVED, b"\xff\xff\xff\xff\xff\xff\xff\xffx");
         invalid(INCOMING, &[0xff]);
         invalid(OUTGOING, b" \n");
         invalid(CONFIRMED, b"");

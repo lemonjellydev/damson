@@ -49,7 +49,11 @@ impl Search {
                 self.incomplete = true;
                 continue;
             };
-            if crate::link::match_start(&entry.text, &self.query).is_none() {
+            if entry
+                .text()
+                .and_then(|text| crate::link::match_start(text, &self.query))
+                .is_none()
+            {
                 continue;
             }
             if self.rows.len() == MAX_MATCHES {
@@ -120,7 +124,7 @@ mod tests {
                 sender: PeerId(3),
                 message: 4,
             }),
-            text: "Visible".into(),
+            content: damson_core::history::Content::Text("Visible".into()),
             confirmation: None,
         };
         for (text, count) in [("visible", 1), ("absent", 0)] {

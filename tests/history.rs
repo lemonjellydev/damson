@@ -1,4 +1,4 @@
-use damson_core::history::{Entry, History, Key, PAGE_SIZE, Page};
+use damson_core::history::{Content, Entry, History, Key, PAGE_SIZE, Page};
 use damson_core::sqlite::{Error, ProtectionError, RecordProtection, SqliteHistory, Tag};
 use damson_core::{
     Delivery, IncomingKey, InsertRecovery, MessageError, MessageKey, Outgoing, PeerId, receive,
@@ -14,6 +14,10 @@ use std::sync::{Arc, Barrier};
 #[cfg(feature = "encrypted-history")]
 #[path = "history/encrypted.rs"]
 mod encrypted;
+
+#[cfg(feature = "encrypted-history")]
+#[path = "history/files.rs"]
+mod files;
 
 const A: PeerId = PeerId(1);
 const B: PeerId = PeerId(2);
@@ -110,7 +114,7 @@ impl Fixtures {
                 position,
                 Entry {
                     key,
-                    text: text.to_owned(),
+                    content: Content::Text(text.to_owned()),
                     confirmation,
                 },
             ));
@@ -238,7 +242,7 @@ fn profiles_reopen_in_order_after_a_lost_receipt() {
     let page = readable(left.page(B, None).unwrap());
     assert_eq!(page.len(), 2);
     assert!(page[0].key == Key::Outgoing(SENT));
-    assert_eq!(page[0].text, MARKER);
+    assert_eq!(page[0].text().unwrap(), MARKER);
     assert_eq!(
         page[0].restore_outgoing().unwrap().unwrap().status(),
         Delivery::Unconfirmed
@@ -298,7 +302,7 @@ fn failed_protection_rolls_back_without_authorizing_delivery() {
     assert_eq!(
         reconcile_insert(SENT, MARKER, |key| store
             .find(Key::Outgoing(key))
-            .map(|row| row.map(|entry| entry.text))),
+            .map(|row| row.map(|entry| entry.text().unwrap().to_owned()))),
         Ok(InsertRecovery::Committed)
     );
 }
@@ -317,7 +321,7 @@ fn pagination_is_scoped_and_stable_across_new_arrivals() {
             id as i64,
             Entry {
                 key: Key::Incoming(key(id)),
-                text: id.to_string(),
+                content: Content::Text(id.to_string()),
                 confirmation: None,
             },
         ));
@@ -329,7 +333,7 @@ fn pagination_is_scoped_and_stable_across_new_arrivals() {
     let page = store.page(B, None).unwrap();
     assert_eq!(page.entries.len(), PAGE_SIZE);
     for (i, e) in page.entries.iter().enumerate() {
-        assert_eq!(e.as_ref().unwrap().text, (9 + 2 * i).to_string());
+        assert_eq!(e.as_ref().unwrap().text().unwrap(), (9 + 2 * i).to_string());
     }
     let first = page.older.as_ref();
     assert!(first.is_some());
@@ -339,7 +343,7 @@ fn pagination_is_scoped_and_stable_across_new_arrivals() {
     assert_eq!(
         readable(older)
             .iter()
-            .map(|e| e.text.as_str())
+            .map(|e| e.text().unwrap())
             .collect::<Vec<_>>(),
         ["1", "3", "5", "7"]
     );
@@ -384,7 +388,7 @@ fn pagination_is_scoped_and_stable_across_new_arrivals() {
     assert!(damaged.entries[0].is_err());
     let remaining = readable(store.page(B, damaged.older.as_ref()).unwrap());
     assert_eq!(remaining.len(), 5);
-    assert_eq!(remaining.last().unwrap().text, "9");
+    assert_eq!(remaining.last().unwrap().text().unwrap(), "9");
 }
 
 #[test]
@@ -451,7 +455,7 @@ fn inconsistent_reservation_blocks_delivery_without_hiding_other_messages() {
     assert_eq!(store.save_confirmation(SENT), Err(Error::DamagedRecord));
     let page = store.page(B, None).unwrap();
     assert!(page.entries[0].is_err());
-    assert_eq!(page.entries[1].as_ref().unwrap().text, "reply");
+    assert_eq!(page.entries[1].as_ref().unwrap().text().unwrap(), "reply");
 }
 
 #[test]
@@ -467,7 +471,10 @@ fn exhausted_position_counter_preserves_existing_history() {
         Err(Error::Database(_))
     ));
     assert!(store.find(Key::Incoming(RECEIVED)).unwrap().is_none());
-    assert_eq!(readable(store.page(B, None).unwrap())[0].text, MARKER);
+    assert_eq!(
+        readable(store.page(B, None).unwrap())[0].text().unwrap(),
+        MARKER
+    );
     assert_eq!(
         raw.query_one("SELECT last_position FROM profile", [], |row| row
             .get::<_, i64>(0))
@@ -547,7 +554,7 @@ fn a_mismatched_confirmation_surfaces_without_erasing_the_message() {
     raw.execute("UPDATE messages SET sealed=?1", [vec![1u8, 2]])
         .unwrap();
     let page = readable(store.page(B, None).unwrap());
-    assert_eq!(page[0].text, MARKER);
+    assert_eq!(page[0].text().unwrap(), MARKER);
     assert!(page[0].restore_outgoing().is_err());
     assert_eq!(store.save_confirmation(SENT), Err(Error::MismatchedReceipt));
     raw.execute("UPDATE messages SET sealed=?1", [vec![255u8]])
@@ -623,7 +630,7 @@ fn committed_history_survives_exit_without_closing_the_connection() {
     let entries = readable(recovered.page(B, None).unwrap());
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].confirmation, Some(SENT));
-    assert_eq!(entries[1].text, "reply");
+    assert_eq!(entries[1].text().unwrap(), "reply");
     recovered.save_confirmation(SENT).unwrap();
     assert!(!recovered.insert_outgoing(SENT, MARKER).unwrap());
 }
@@ -640,7 +647,7 @@ fn damaged_record_does_not_hide_the_newer_reply() {
     let page = store.page(B, None).unwrap();
     assert_eq!(page.entries.len(), 2);
     assert!(page.entries[0].is_err());
-    assert_eq!(page.entries[1].as_ref().unwrap().text, "reply");
+    assert_eq!(page.entries[1].as_ref().unwrap().text().unwrap(), "reply");
     assert_eq!(
         store.insert_outgoing(SENT, MARKER),
         Err(Error::DamagedRecord)
@@ -686,7 +693,11 @@ fn copied_payload_cannot_be_opened_in_another_profile() {
     ));
     assert!(right.page(B, None).unwrap().entries[0].is_err());
     assert_eq!(
-        left.find(Key::Outgoing(SENT)).unwrap().unwrap().text,
+        left.find(Key::Outgoing(SENT))
+            .unwrap()
+            .unwrap()
+            .text()
+            .unwrap(),
         MARKER
     );
 }
@@ -773,7 +784,7 @@ fn stored_text_limits_apply_before_display_and_before_saving() {
         1,
         Entry {
             key: Key::Outgoing(SENT),
-            text: invalid.clone(),
+            content: Content::Text(invalid.clone()),
             confirmation: None,
         },
     ));

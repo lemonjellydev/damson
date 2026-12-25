@@ -1130,7 +1130,7 @@ mod tests {
             .locate(Key::Outgoing(message))
             .unwrap()
             .unwrap();
-        assert_eq!(row.text, "earlier");
+        assert_eq!(row.text(), Some("earlier"));
         assert!(row.confirmation.is_none());
         reopened.manage(chat, Management::Unblock).unwrap();
         assert_eq!(reopened.friend(chat).bond, Some(Bond::Removed));

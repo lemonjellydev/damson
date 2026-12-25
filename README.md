@@ -65,7 +65,10 @@ in local order. Enable `encrypted-history` for [authenticated record
 encryption](src/sqlite/protection.rs) with a per-profile key. The database
 still exposes record sizes, order and which records belong together.
 Schema 3 histories upgrade to schema 4 on the first saved draft.
-Versions before schema 3 are unsupported.
+The first file record upgrades schema 3 or 4 to schema 5. It stores the
+offered name, size and completion state in encrypted history. File bytes
+and local paths stay outside the database. Older builds cannot open an
+upgraded history. Versions before schema 3 are unsupported.
 
 ## Transport
 

@@ -20,18 +20,45 @@ impl Key {
     }
 }
 
+/// File records contain the offered name and size only. Completion means
+/// a committed export for an incoming file and a saved receipt for an
+/// outgoing file. Local paths and file content stay out of chat history.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FileRecord {
+    pub name: crate::file::FileName,
+    pub size: u64,
+    pub complete: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Content {
+    Text(String),
+    File(FileRecord),
+}
+
 /// A saved message in its original direction.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Entry {
     pub key: Key,
-    pub text: String,
+    pub content: Content,
+    /// A text receipt only. File status is part of the authenticated file record.
     pub confirmation: Option<MessageKey>,
 }
 
 impl Entry {
+    pub fn text(&self) -> Option<&str> {
+        match &self.content {
+            Content::Text(text) => Some(text),
+            Content::File(_) => None,
+        }
+    }
+
     /// Restore a saved send without replaying it. On a receipt mismatch keep
     /// the row visible as unconfirmed and surface the error separately.
     pub fn restore_outgoing(&self) -> Result<Option<Outgoing>, MismatchedReceipt> {
+        if matches!(self.content, Content::File(_)) {
+            return Ok(None);
+        }
         match self.key {
             Key::Incoming(_) => Ok(None),
             Key::Outgoing(key) => Outgoing::restore(key, self.confirmation).map(Some),

@@ -6,17 +6,19 @@
 //! The schema reserves each lookup, peer and position separately in the same
 //! transaction. A mismatch blocks reuse of the key. This detects one-sided
 //! damage, but cannot detect removal of both records or a database rollback.
-//! Schema 3 gains draft storage on first use. SQLite may still
-//! checkpoint the write-ahead log when the connection closes.
+//! The first draft upgrades schema 3 to 4. The first file upgrades either to 5.
+//! SQLite may still checkpoint the write-ahead log when the connection closes.
 
 #[cfg(feature = "encrypted-history")]
 mod drafts;
+#[cfg(feature = "encrypted-history")]
+mod files;
 #[cfg(feature = "encrypted-history")]
 mod protection;
 #[cfg(feature = "encrypted-history")]
 pub use protection::EncryptedRecords;
 
-use crate::history::{Entry, History, Key, PAGE_SIZE, Page, Unreadable};
+use crate::history::{Content, Entry, History, Key, PAGE_SIZE, Page, Unreadable};
 use crate::{IncomingKey, MessageKey, PeerId, validate};
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
@@ -100,11 +102,16 @@ pub struct Cursor {
 // silently make previously saved messages unreadable.
 const MAX_STORED_TEXT: usize = 64 * 1024;
 const MAX_RECORD_BYTES: usize = MAX_STORED_TEXT + 4096;
-const SCHEMA_VERSION: i64 = 4;
+const DRAFT_SCHEMA: i64 = 4;
+const FILE_SCHEMA: i64 = 5;
+
+fn schema(db: &Connection) -> Result<i64, Error> {
+    Ok(db.query_one("PRAGMA user_version", [], |row| row.get(0))?)
+}
 
 fn drafts_ready(db: &Connection) -> Result<bool, Error> {
-    match db.query_one("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? {
-        SCHEMA_VERSION => Ok(true),
+    match schema(db)? {
+        DRAFT_SCHEMA | FILE_SCHEMA => Ok(true),
         3 => {
             let exists: bool = db.query_one(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='drafts' COLLATE NOCASE)",
@@ -119,7 +126,7 @@ fn drafts_ready(db: &Connection) -> Result<bool, Error> {
         }
         0 => Err(Error::IncompleteStore),
         1 | 2 => Err(Error::OlderSchema),
-        version if version > SCHEMA_VERSION => Err(Error::NewerSchema),
+        version if version > FILE_SCHEMA => Err(Error::NewerSchema),
         _ => Err(Error::InvalidStore),
     }
 }
@@ -133,7 +140,7 @@ fn add_drafts(tx: &rusqlite::Transaction<'_>) -> Result<(), Error> {
              sealed BLOB NOT NULL CHECK(length(sealed)>0)
          ) STRICT, WITHOUT ROWID;",
     )?;
-    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.pragma_update(None, "user_version", DRAFT_SCHEMA)?;
     Ok(())
 }
 
@@ -300,13 +307,37 @@ impl<P: RecordProtection> SqliteHistory<P> {
         if text.len() > MAX_STORED_TEXT {
             return Err(Error::InvalidText);
         }
+        let prior = self.insert_entry(Entry {
+            key,
+            content: Content::Text(text.to_owned()),
+            confirmation: None,
+        })?;
+        match prior {
+            None => Ok(None),
+            Some(Content::Text(original)) => Ok(Some(original)),
+            Some(Content::File(_)) => Err(Error::InvalidEntry),
+        }
+    }
+
+    fn insert_entry(&mut self, entry: Entry) -> Result<Option<Content>, Error> {
+        let key = entry.key;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let protection = &self.protection;
-        if let Some((_, entry)) = lookup(&tx, protection, key)? {
+        if let Some((_, previous)) = lookup(&tx, protection, key)? {
             tx.commit()?;
-            return Ok(Some(entry.text));
+            return Ok(Some(previous.content));
+        }
+        let file = matches!(entry.content, Content::File(_));
+        if file {
+            if !drafts_ready(&tx)? {
+                add_drafts(&tx)?;
+            }
+            // Make older readers stop at open rather than show broken text.
+            if schema(&tx)? != FILE_SCHEMA {
+                tx.pragma_update(None, "user_version", FILE_SCHEMA)?;
+            }
         }
 
         // A missing message must not free its position. Advance the counter
@@ -318,11 +349,6 @@ impl<P: RecordProtection> SqliteHistory<P> {
             params![protection.profile_tag()?, i64::MAX],
             |row| row.get(0),
         )?;
-        let entry = Entry {
-            key,
-            text: text.to_owned(),
-            confirmation: None,
-        };
         let sealed = seal(protection, position, &entry)?;
         let tag = protection.key_tag(key)?;
         if tx.execute(
@@ -339,9 +365,9 @@ impl<P: RecordProtection> SqliteHistory<P> {
         {
             return Err(Error::InvalidStore);
         }
-        // Only a new outgoing insert consumes the draft. Incoming messages,
+        // Only a new outgoing text consumes the draft. Incoming messages,
         // retries, duplicate keys and rolled back inserts leave it alone.
-        if matches!(key, Key::Outgoing(_)) && drafts_ready(&tx)? {
+        if !file && matches!(key, Key::Outgoing(_)) && drafts_ready(&tx)? {
             tx.execute(
                 "DELETE FROM drafts WHERE peer=?1",
                 [protection.peer_tag(key.peer())?],
@@ -360,7 +386,11 @@ fn seal(p: &impl RecordProtection, position: i64, entry: &Entry) -> Result<Vec<u
     Ok(sealed)
 }
 
-fn decode(p: &impl RecordProtection, row: &rusqlite::Row<'_>) -> Result<(i64, Entry), Error> {
+fn decode(
+    db: &Connection,
+    p: &impl RecordProtection,
+    row: &rusqlite::Row<'_>,
+) -> Result<(i64, Entry), Error> {
     let position: i64 = row.get(0)?;
     let Some(peer) = row.get::<_, Option<Tag>>(1)? else {
         return Err(Error::DamagedRecord);
@@ -383,8 +413,15 @@ fn decode(p: &impl RecordProtection, row: &rusqlite::Row<'_>) -> Result<(i64, En
         ProtectionError::InvalidRecord => Error::DamagedRecord,
         ProtectionError::Unavailable => Error::Unavailable,
     })?;
-    if entry.text.len() > MAX_STORED_TEXT
-        || entry.text.trim().is_empty()
+    let valid = match &entry.content {
+        Content::Text(text) => text.len() <= MAX_STORED_TEXT && !text.trim().is_empty(),
+        Content::File(file) => {
+            file.size <= crate::file::MAX_FILE_BYTES
+                && entry.confirmation.is_none()
+                && schema(db)? == FILE_SCHEMA
+        }
+    };
+    if !valid
         || p.peer_tag(entry.key.peer())? != peer
         || p.key_tag(entry.key)? != lookup
         || (matches!(entry.key, Key::Incoming(_)) && entry.confirmation.is_some())
@@ -415,7 +452,7 @@ fn lookup(
         }
         return Ok(None);
     }
-    let pair = decode(p, row)?;
+    let pair = decode(db, p, row)?;
     if pair.1.key != key || rows.next()?.is_some() {
         return Err(Error::DamagedRecord);
     }
@@ -440,6 +477,9 @@ impl<P: RecordProtection> History for SqliteHistory<P> {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (position, mut entry) =
             lookup(&tx, &self.protection, Key::Outgoing(key))?.ok_or(Error::MissingOutgoing)?;
+        if matches!(entry.content, Content::File(_)) {
+            return Err(Error::MismatchedReceipt);
+        }
         match entry.confirmation {
             Some(stored) if stored != key => return Err(Error::MismatchedReceipt),
             Some(_) => (),
@@ -529,7 +569,7 @@ impl<P: RecordProtection> SqliteHistory<P> {
             last = Some(position);
             entries.push((
                 position as u64,
-                match decode(&self.protection, row) {
+                match decode(&self.db, &self.protection, row) {
                     Ok((_, entry)) if entry.key.peer() == peer => Ok(entry),
                     Ok(_) | Err(Error::DamagedRecord) => Err(Unreadable),
                     Err(error) => return Err(error),

@@ -1,11 +1,11 @@
 use super::{A, B, ID, Location, MARKER, RECEIVED, SENT, readable};
-use damson_core::history::{Entry, History, Key};
+use damson_core::history::{Content, Entry, History, Key};
 use damson_core::sqlite::{
     EncryptedRecords, Error, ProtectionError::InvalidRecord, RecordProtection, SqliteHistory,
 };
 use damson_core::{Delivery, IncomingKey, MAX_TEXT_BYTES, MessageKey, PeerId, receive};
 
-fn secret() -> [u8; 32] {
+pub(super) fn secret() -> [u8; 32] {
     let mut bytes = [0; 32];
     aws_lc_rs::rand::fill(&mut bytes).unwrap();
     bytes
@@ -14,7 +14,7 @@ fn secret() -> [u8; 32] {
 fn outgoing() -> Entry {
     Entry {
         key: Key::Outgoing(SENT),
-        text: MARKER.to_owned(),
+        content: Content::Text(MARKER.to_owned()),
         confirmation: None,
     }
 }
@@ -114,18 +114,22 @@ fn preserves_exact_text_and_full_width_identifiers_at_the_limits() {
             sender: PeerId(u128::MAX),
             message: 0,
         }),
-        text: " \0\u{1f3ae}\n".to_owned(),
+        content: Content::Text(" \0\u{1f3ae}\n".to_owned()),
         confirmation: None,
     };
-    entry
-        .text
-        .push_str(&" ".repeat(MAX_TEXT_BYTES - entry.text.len()));
+    let Content::Text(text) = &mut entry.content else {
+        unreachable!()
+    };
+    text.push_str(&" ".repeat(MAX_TEXT_BYTES - text.len()));
     let sealed = records.seal(i64::MAX, &entry).unwrap();
     assert!(records.open(i64::MAX, &sealed).unwrap() == entry);
     assert!(matches!(records.seal(0, &entry), Err(InvalidRecord)));
-    entry.text.push('x');
+    let Content::Text(text) = &mut entry.content else {
+        unreachable!()
+    };
+    text.push('x');
     assert!(matches!(records.seal(1, &entry), Err(InvalidRecord)));
-    entry.text = "\n  ".to_owned();
+    entry.content = Content::Text("\n  ".to_owned());
     assert!(matches!(records.seal(1, &entry), Err(InvalidRecord)));
 }
 
@@ -160,12 +164,12 @@ fn encrypted_history_reopens_offline_with_only_saved_confirmations() {
     );
     let page = readable(store.page(B, None).unwrap());
     assert_eq!(page.len(), 3);
-    assert!(page[0].key == Key::Outgoing(SENT) && page[0].text == MARKER);
+    assert!(page[0].key == Key::Outgoing(SENT) && page[0].text() == Some(MARKER));
     assert_eq!(
         page[0].restore_outgoing().unwrap().unwrap().status(),
         Delivery::Delivered
     );
-    assert!(page[1].key == Key::Incoming(RECEIVED) && page[1].text == MARKER);
+    assert!(page[1].key == Key::Incoming(RECEIVED) && page[1].text() == Some(MARKER));
     assert!(page[2].key == Key::Outgoing(second));
     assert_eq!(
         page[2].restore_outgoing().unwrap().unwrap().status(),
@@ -192,7 +196,7 @@ fn a_damaged_row_cannot_authorize_a_receipt_or_hide_a_later_message() {
     let page = store.page(B, None).unwrap();
     assert_eq!(page.entries.len(), 2);
     assert!(page.entries[0].is_err());
-    assert_eq!(page.entries[1].as_ref().unwrap().text, "reply");
+    assert_eq!(page.entries[1].as_ref().unwrap().text().unwrap(), "reply");
 }
 
 #[test]
@@ -224,7 +228,7 @@ fn damaged_lookup_blocks_repeats_and_reconciliation_across_reopen() {
             damson_core::reconcile_insert(SENT, "reply", |key| {
                 store
                     .find(Key::Outgoing(key))
-                    .map(|row| row.map(|e| e.text))
+                    .map(|row| row.map(|e| e.text().unwrap().to_owned()))
             }),
             Err(damson_core::MessageError::Storage(Error::DamagedRecord))
         ));
@@ -379,7 +383,12 @@ fn old_history_adds_drafts_only_on_the_first_nonempty_write() {
     assert_eq!(version(), 3);
     assert_eq!(store.draft(B).unwrap(), None);
     assert_eq!(
-        store.find(Key::Incoming(RECEIVED)).unwrap().unwrap().text,
+        store
+            .find(Key::Incoming(RECEIVED))
+            .unwrap()
+            .unwrap()
+            .text()
+            .unwrap(),
         MARKER
     );
     db.execute_batch("ROLLBACK").unwrap();
@@ -389,7 +398,12 @@ fn old_history_adds_drafts_only_on_the_first_nonempty_write() {
     let mut store = SqliteHistory::open(&dir.0, records()).unwrap();
     assert_eq!(store.draft(B).unwrap().as_deref(), Some("first"));
     assert_eq!(
-        store.find(Key::Incoming(RECEIVED)).unwrap().unwrap().text,
+        store
+            .find(Key::Incoming(RECEIVED))
+            .unwrap()
+            .unwrap()
+            .text()
+            .unwrap(),
         MARKER
     );
     db.pragma_update(None, "user_version", 3).unwrap();

@@ -4,7 +4,7 @@ use super::{Worker, deadline};
 use crate::link::*;
 use damson_core::{
     MessageError,
-    history::{Entry, Key},
+    history::{Content, Entry, Key},
     sqlite::Error,
 };
 use damson_transport::{Event, ReceiveError, SendError};
@@ -58,8 +58,31 @@ impl Check {
 }
 
 pub(super) fn body(entry: Entry, sending: bool) -> Body {
+    let text = match entry.content {
+        Content::Text(text) => text,
+        Content::File(file) => {
+            let state = match (entry.key, file.complete) {
+                (Key::Incoming(_), true) => "File saved",
+                (Key::Incoming(_), false) => "File save unconfirmed",
+                (Key::Outgoing(_), true) => "File delivered",
+                (Key::Outgoing(_), false) => "File delivery unconfirmed",
+            };
+            let text = format!("{state} · {} bytes\n{}", file.size, file.name.as_str());
+            return match entry.key {
+                Key::Incoming(_) => Body::Theirs(text),
+                Key::Outgoing(_) => Body::Mine(
+                    text,
+                    if file.complete {
+                        Delivery::Delivered
+                    } else {
+                        Delivery::Unconfirmed
+                    },
+                ),
+            };
+        }
+    };
     match entry.key {
-        Key::Incoming(_) => Body::Theirs(entry.text),
+        Key::Incoming(_) => Body::Theirs(text),
         Key::Outgoing(key) => {
             let delivery = match entry.confirmation {
                 Some(saved) if saved == key => Delivery::Delivered,
@@ -67,7 +90,7 @@ pub(super) fn body(entry: Entry, sending: bool) -> Body {
                 None if sending => Delivery::Sending,
                 None => Delivery::Unconfirmed,
             };
-            Body::Mine(entry.text, delivery)
+            Body::Mine(text, delivery)
         }
     }
 }
@@ -253,7 +276,7 @@ impl Worker<'_> {
         };
         let ticket = check.ticket;
         let why = match self.profile.history.locate(check.key) {
-            Ok(Some((pos, entry))) if entry.text == *check.text => {
+            Ok(Some((pos, entry))) if entry.text() == Some(check.text.as_str()) => {
                 self.show(chat, pos, entry, false);
                 self.talks[i].saved = Some(ticket);
                 self.out.emit(Tell::Saved { chat, ticket });
