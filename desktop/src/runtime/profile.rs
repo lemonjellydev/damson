@@ -174,6 +174,13 @@ fn read_book(dir: &Path, id: &Id, key: &Secret) -> Result<Book> {
     Book::decode(&bytes)
 }
 
+#[cfg(windows)]
+fn lock(dir: &Path) -> Result<File> {
+    private_directory(dir, false)?;
+    super::win32::lock(dir)
+}
+
+#[cfg(not(windows))]
 fn lock(dir: &Path) -> Result<File> {
     private_directory(dir, false)?;
     let file = File::open(dir).map_err(disk)?;
@@ -208,6 +215,8 @@ impl Catalog {
                     continue;
                 }
                 let dir = entry.path();
+                #[cfg(windows)]
+                private_directory(&dir, false)?;
                 if !dir.join("profile").try_exists().map_err(disk)?
                     && !dir
                         .join("history/history.sqlite")
@@ -233,7 +242,7 @@ impl Catalog {
             .map(|(i, id)| {
                 let dir = location(&self.root, id);
                 let name = private_directory(&dir, false)
-                    .and_then(|_| keychain::load(id))
+                    .and_then(|_| keychain::load(&dir, id))
                     .and_then(|key| read_book(&dir, id, &key))
                     .map(|book| book.name)
                     .unwrap_or_else(|_| format!("Unavailable profile {}", i + 1));
@@ -249,7 +258,7 @@ impl Catalog {
         let account = *self.ids.get(id.0 as usize).ok_or(StorageUnavailable)?;
         let dir = location(&self.root, &account);
         let guard = lock(&dir)?;
-        let key = keychain::load(&account)?;
+        let key = keychain::load(&dir, &account)?;
         let book = read_book(&dir, &account, &key)?;
         Opened::start(account, dir, guard, key, book, false)
     }
@@ -278,15 +287,18 @@ impl Catalog {
         let dir = location(&self.root, &account);
         private_directory(&dir, true)?;
         let guard = lock(&dir)?;
-        // Refusing a Keychain operation must not leave a phantom profile or database.
-        if let Err(e) = keychain::store(&account, &key) {
+        // Refusing key storage must not leave a phantom profile or database.
+        if let Err(e) = keychain::store(&dir, &account, &key) {
+            drop(guard);
+            #[cfg(windows)]
+            let _ = fs::remove_file(dir.join("lock"));
             let _ = fs::remove_dir(&dir);
             return Err(e);
         }
-        let opened = match Opened::start(account, dir, guard, key, book, true) {
+        let opened = match Opened::start(account, dir.clone(), guard, key, book, true) {
             Ok(opened) => opened,
             Err(e) => {
-                let _cleanup = keychain::remove(&account);
+                let _cleanup = keychain::remove(&dir, &account);
                 return Err(e);
             }
         };
@@ -294,10 +306,11 @@ impl Catalog {
             // A directory sync can fail after publication. Keep the key
             // unless absence of the encrypted file is certain.
             if matches!(opened.dir.join("profile").try_exists(), Ok(false)) {
-                keychain::remove(&account)?;
+                keychain::remove(&dir, &account)?;
             }
             return Err(e);
         }
+        #[cfg(not(windows))]
         File::open(&self.root)
             .and_then(|dir| dir.sync_all())
             .map_err(disk)?;
@@ -352,6 +365,8 @@ impl Opened {
             Store::create(&path, cipher)
         } else {
             private_directory(&path, false).map_err(|_| IncompleteHistory)?;
+            #[cfg(windows)]
+            super::win32::check_history(&path)?;
             Store::open(&path, cipher)
         }
         .map_err(profile_error)?;

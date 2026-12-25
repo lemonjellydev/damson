@@ -1,7 +1,14 @@
 //! Serial ownership of the open profile and its connections. The window
 //! exchanges bounded commands and events without blocking on storage or I/O.
 mod delivery;
+#[cfg(not(windows))]
 mod keychain;
+#[cfg(windows)]
+mod win32;
+#[cfg(windows)]
+use win32::keys as keychain;
+#[cfg(windows)]
+pub(crate) use win32::startup_error;
 mod network;
 mod profile;
 mod vault;
@@ -55,7 +62,12 @@ pub fn start(wake: impl Fn() + Send + 'static) -> Handle {
             events: tx,
             wake: Box::new(wake),
         };
+        #[cfg(windows)]
+        let root = win32::root();
+        #[cfg(target_os = "macos")]
         let root = std::env::home_dir().map(|dir| dir.join("Library/Application Support/Damson"));
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let root: Option<std::path::PathBuf> = None;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run(root.as_deref(), rx, &output)
         }));

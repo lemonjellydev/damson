@@ -182,6 +182,9 @@ fn main() {
         if cfg!(debug_assertions) {
             eprintln!("{error}");
         }
+        #[cfg(windows)]
+        runtime::startup_error();
+        #[cfg(not(windows))]
         eprintln!("Damson can't open its window on this computer.");
         std::process::exit(1);
     }

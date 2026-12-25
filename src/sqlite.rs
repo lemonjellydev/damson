@@ -148,7 +148,7 @@ impl<P: RecordProtection> SqliteHistory<P> {
     pub fn create(directory: &Path, protection: P) -> Result<Self, Error> {
         let directory = store_path(directory)?;
         let profile = protection.profile_tag()?;
-        let mut builder = fs::DirBuilder::new();
+        let builder = &mut fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;

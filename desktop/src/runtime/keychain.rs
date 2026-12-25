@@ -1,5 +1,6 @@
 //! Fixed-length buffers are the entire boundary with Security.framework.
 use crate::link::ProfileProblem;
+use std::path::Path;
 use zeroize::Zeroizing;
 type Result<T> = std::result::Result<T, ProfileProblem>;
 
@@ -22,17 +23,17 @@ mod native {
             Err(ProfileProblem::KeysUnavailable)
         }
     }
-    pub fn store(id: &[u8; 32], key: &[u8; 32]) -> Result<()> {
+    pub fn store(_: &Path, id: &[u8; 32], key: &[u8; 32]) -> Result<()> {
         // SAFETY: Both arguments are exactly 32 readable bytes. The function retains neither.
         check(unsafe { damson_store(id.as_ptr(), key.as_ptr()) })
     }
-    pub fn load(id: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
+    pub fn load(_: &Path, id: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
         let mut key = Zeroizing::new([0; 32]);
         // SAFETY: The destination is exclusively borrowed for the synchronous 32-byte copy.
         check(unsafe { damson_load(id.as_ptr(), key.as_mut_ptr()) })?;
         Ok(key)
     }
-    pub fn remove(id: &[u8; 32]) -> Result<()> {
+    pub fn remove(_: &Path, id: &[u8; 32]) -> Result<()> {
         // SAFETY: Only the 32-byte ID is read, for the duration of this call.
         check(unsafe { damson_remove(id.as_ptr()) })
     }
@@ -41,13 +42,13 @@ mod native {
 #[cfg(not(target_os = "macos"))]
 mod native {
     use super::*;
-    pub fn store(_: &[u8; 32], _: &[u8; 32]) -> Result<()> {
+    pub fn store(_: &Path, _: &[u8; 32], _: &[u8; 32]) -> Result<()> {
         Err(ProfileProblem::KeysUnavailable)
     }
-    pub fn load(_: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
+    pub fn load(_: &Path, _: &[u8; 32]) -> Result<Zeroizing<[u8; 32]>> {
         Err(ProfileProblem::KeysUnavailable)
     }
-    pub fn remove(_: &[u8; 32]) -> Result<()> {
+    pub fn remove(_: &Path, _: &[u8; 32]) -> Result<()> {
         Err(ProfileProblem::KeysUnavailable)
     }
 }

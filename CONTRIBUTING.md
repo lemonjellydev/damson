@@ -2,9 +2,10 @@
 
 ## Build and test
 
-Use Rust 1.95 or later with rustfmt and Clippy. The default core build
-links to the system SQLite library. Install the SQLite development files
-if your platform does not include them. SQLite 3.45.3 or later is recommended.
+Use Rust 1.95 or later with rustfmt and Clippy. Windows builds SQLite
+from the source bundled with the Rust binding. Other platforms link to
+the system SQLite library. Install the SQLite development files if
+needed. SQLite 3.45.3 or later is recommended.
 
 Run the following commands from the repository root.
 
@@ -28,8 +29,12 @@ cargo test --locked --manifest-path transport/Cargo.toml
 cargo clippy --locked --manifest-path transport/Cargo.toml --all-targets -- -D warnings
 ```
 
-The desktop app uses Slint and the macOS Security framework. Building it
-requires the Xcode command line tools. The desktop has its own lockfile.
+The desktop app uses Slint and has its own lockfile. On macOS, install
+the Xcode command line tools. For 64-bit x86 Windows, use a C/C++ toolchain
+with Windows headers and install [NASM](https://www.nasm.us/) on the build
+path. Damson disables prebuilt AWS-LC assembly objects. See the
+[Windows prerequisites](https://aws.github.io/aws-lc-rs/requirements/windows.html).
+
 Run the following checks after changes to the app or its local libraries.
 
 ```sh

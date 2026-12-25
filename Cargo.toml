@@ -21,5 +21,8 @@ aws-lc-sys = { version = "=0.48.0", optional = true, default-features = false, f
 rusqlite = { version = "=0.44.0", optional = true, default-features = false, features = ["limits"] }
 zeroize = { version = "=1.9.2", optional = true, default-features = false, features = ["alloc"] }
 
+[target.'cfg(windows)'.dependencies]
+rusqlite = { version = "=0.44.0", optional = true, default-features = false, features = ["bundled-windows"] }
+
 [lints.rust]
 unsafe_code = "forbid"

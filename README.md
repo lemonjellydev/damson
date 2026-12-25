@@ -1,8 +1,9 @@
 # Damson
 
-Damson is a desktop messenger for gaming friends. The current macOS
-prototype supports private text conversations between profiles on
-one computer. It works without a hosted account.
+Damson is a desktop messenger for gaming friends. The prototype supports
+private text conversations between profiles on one computer. It works
+without a hosted account. The macOS app has been tested. The Windows
+build still needs testing on a PC.
 
 ## Desktop app
 
@@ -17,10 +18,12 @@ A display name alone cannot identify someone. Compare verification values
 over a trusted channel. If Damson closes unexpectedly, you may need
 to compare again.
 
-The app keeps friendships and encrypted history on this Mac. Profile keys
-are held in Keychain. Anyone able to open a profile in the same macOS
-account can read its conversations. There is no account recovery or
-backup service. Use disposable profiles and avoid sensitive information.
+The app keeps friendships and encrypted history on this computer.
+macOS stores each profile key in Keychain. Windows uses the current
+user's Data Protection API to protect the key in local app data.
+Anyone who can open a profile in the same operating system account can
+read its conversations. There is no account recovery or backup service.
+Use disposable profiles and avoid sensitive information.
 
 Messages can be sent while both friends are online. A check mark means
 the other app saved the message and this app saved its receipt.

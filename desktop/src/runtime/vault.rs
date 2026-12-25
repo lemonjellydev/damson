@@ -1,7 +1,9 @@
 //! Small encrypted files for profile metadata and local connection offers.
 use crate::link::ProfileProblem::{self, *};
 use aws_lc_rs::aead::{AES_256_GCM_SIV, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(windows))]
+use std::fs::File;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -33,7 +35,7 @@ pub(super) fn disk(e: io::Error) -> ProfileProblem {
 
 pub(super) fn private_directory(path: &Path, create: bool) -> Result<()> {
     if create {
-        let mut builder = fs::DirBuilder::new();
+        let builder = &mut fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -42,6 +44,10 @@ pub(super) fn private_directory(path: &Path, create: bool) -> Result<()> {
         builder.create(path).map_err(disk)?;
     }
     let meta = path.symlink_metadata().map_err(disk)?;
+    #[cfg(windows)]
+    if !super::win32::ordinary(&meta) {
+        return Err(StorageUnavailable);
+    }
     if !meta.is_dir() {
         return Err(StorageUnavailable);
     }
@@ -73,9 +79,11 @@ pub(super) fn read(
         }
     }
     let mut bytes = Zeroizing::new(Vec::new());
-    File::open(path)
-        .map_err(disk)?
-        .take(limit as u64 + 1)
+    #[cfg(windows)]
+    let file = super::win32::read_file(path).map_err(disk)?;
+    #[cfg(not(windows))]
+    let file = File::open(path).map_err(disk)?;
+    file.take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(disk)?;
     if bytes.len() > limit {
@@ -117,15 +125,23 @@ pub(super) fn write(
         file.write_all(&data)?;
         file.write_all(tag.as_ref())?;
         file.sync_all()?;
+        drop(file);
+        #[cfg(windows)]
+        {
+            super::win32::replace(&tmp, path)
+        }
+        #[cfg(not(windows))]
         fs::rename(&tmp, path)
     })();
     if let Err(e) = result {
         let _ = fs::remove_file(tmp);
         return Err(disk(e));
     }
+    #[cfg(not(windows))]
     File::open(parent)
         .and_then(|dir| dir.sync_all())
-        .map_err(disk)
+        .map_err(disk)?;
+    Ok(())
 }
 
 #[cfg(test)]
