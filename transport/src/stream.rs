@@ -24,7 +24,9 @@ pub trait RelayStream: Send + 'static {
     fn write_until(&mut self, data: &[u8], deadline: Instant) -> io::Result<usize>;
 
     /// Include buffered data and end of stream. None means poll immediately.
-    /// Preserve any bytes read during the check for the next read.
+    /// Preserve any bytes read during the check for the next read. After a
+    /// positive result the next nonempty read must return immediately with
+    /// data, EOF or an error. It must not wait to fill the supplied buffer.
     fn readable(&mut self, deadline: Option<Instant>) -> io::Result<bool>;
 
     /// Make current and future operations fail with ConnectionAborted, including

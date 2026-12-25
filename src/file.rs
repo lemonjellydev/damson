@@ -8,7 +8,7 @@ mod name;
 
 pub use name::{FileName, Unsuitable};
 use std::borrow::Cow;
-use std::io::{self, Read};
+use std::io;
 
 /// Limit on live offers. The storage reader keeps its own compatibility limit.
 pub const MAX_FILE_BYTES: u64 = 100_000_000;
@@ -43,10 +43,8 @@ fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
-fn count(input: &mut impl Read) -> io::Result<u64> {
-    let mut bytes = [0; 8];
-    input.read_exact(&mut bytes)?;
-    let value = u64::from_be_bytes(bytes);
+fn count(bytes: &[u8]) -> io::Result<u64> {
+    let value = u64::from_be_bytes(bytes.try_into().map_err(|_| invalid())?);
     if value > MAX_FILE_BYTES {
         return Err(invalid());
     }
@@ -54,40 +52,43 @@ fn count(input: &mut impl Read) -> io::Result<u64> {
 }
 
 impl Packet {
-    pub(crate) fn read(kind: u8, len: usize, stream: &mut impl Read) -> io::Result<Self> {
-        match (kind, len) {
-            (OFFER, 9..=MAX_OFFER) => {
-                let size = count(stream)?;
-                let mut buf = [0; FileName::MAX_BYTES];
-                let bytes = &mut buf[..len - 8];
-                stream.read_exact(bytes)?;
-                let name = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+    pub(crate) fn valid_header(kind: u8, size: usize) -> bool {
+        matches!(
+            (kind, size),
+            (OFFER, 9..=MAX_OFFER)
+                | (ACCEPT | CANCEL | REFUSE | SAVED, 0)
+                | (CHUNK, 1..=CHUNK_BYTES)
+                | (PROGRESS, 8)
+                | (END, 32)
+        )
+    }
+
+    pub(crate) fn decode(kind: u8, bytes: Vec<u8>) -> io::Result<Self> {
+        if !Self::valid_header(kind, bytes.len()) {
+            return Err(invalid());
+        }
+        match kind {
+            OFFER => {
+                let (size, name) = bytes.split_at(8);
+                let name = std::str::from_utf8(name).map_err(|_| invalid())?;
                 Ok(Self::Offer {
                     name: FileName::new(name).map_err(|_| invalid())?,
-                    size,
+                    size: count(size)?,
                 })
             }
-            (ACCEPT, 0) => Ok(Self::Accept),
-            (CHUNK, 1..=CHUNK_BYTES) => {
-                let mut bytes = vec![0; len];
-                stream.read_exact(&mut bytes)?;
-                Ok(Self::Chunk(bytes))
-            }
-            (PROGRESS, 8) => {
-                let n = count(stream)?;
+            ACCEPT => Ok(Self::Accept),
+            CHUNK => Ok(Self::Chunk(bytes)),
+            PROGRESS => {
+                let n = count(&bytes)?;
                 if n == 0 {
                     return Err(invalid());
                 }
                 Ok(Self::Progress(n))
             }
-            (END, 32) => {
-                let mut digest = [0; 32];
-                stream.read_exact(&mut digest)?;
-                Ok(Self::End(digest))
-            }
-            (CANCEL, 0) => Ok(Self::Cancel),
-            (REFUSE, 0) => Ok(Self::Refuse),
-            (SAVED, 0) => Ok(Self::Saved),
+            END => Ok(Self::End(bytes.try_into().map_err(|_| invalid())?)),
+            CANCEL => Ok(Self::Cancel),
+            REFUSE => Ok(Self::Refuse),
+            SAVED => Ok(Self::Saved),
             _ => Err(invalid()),
         }
     }

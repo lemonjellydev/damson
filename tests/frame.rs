@@ -9,6 +9,53 @@ const RECEIPT: &[u8] = &[
     2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0, 0, 0, 0,
 ];
 
+#[test]
+fn decoder_keeps_partial_headers_and_payloads_without_replaying() {
+    struct Intermittent<'a>(&'a [u8], bool);
+    impl Read for Intermittent<'_> {
+        fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+            self.1 = !self.1;
+            if self.1 {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            OneByte(&mut self.0).read(data)
+        }
+    }
+
+    let frames = [
+        Frame::read_from(&mut &MESSAGE[..]).unwrap(),
+        Frame::File {
+            id: ID,
+            packet: damson_core::file::Packet::Chunk(vec![13; damson_core::file::CHUNK_BYTES]),
+        },
+        Frame::Message {
+            id: ID,
+            text: "x".repeat(MAX_TEXT_BYTES),
+        },
+        Frame::Receipt { id: ID },
+    ];
+    let mut bytes = Vec::new();
+    for frame in &frames {
+        frame.write_to(&mut bytes).unwrap();
+    }
+    let mut input = Intermittent(&bytes, false);
+    let mut decoder = damson_core::frame::Decoder::default();
+    let mut pauses = 0;
+    for frame in frames {
+        loop {
+            match decoder.read(&mut input) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => pauses += 1,
+                result => {
+                    assert!(result.unwrap() == frame);
+                    break;
+                }
+            }
+        }
+    }
+    assert!(input.0.is_empty());
+    assert_eq!(pauses, bytes.len());
+}
+
 struct OneByte<T>(T);
 
 impl<T: Read> Read for OneByte<T> {

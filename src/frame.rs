@@ -4,7 +4,7 @@
 //! payload length in bytes. Integers are big-endian.
 //! The connection supplies the peer identity. A frame cannot select a peer.
 //!
-//! Set deadlines on the stream. Close it on any error, including partial I/O.
+//! Set deadlines on the stream. Close it on a fatal error or expired deadline.
 //! Reads and writes may block and must run off the UI thread.
 
 use crate::{MAX_TEXT_BYTES, file::Packet, validate};
@@ -25,31 +25,70 @@ fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
 }
 
+const HEADER: usize = 1 + 16 + 4;
+
+/// Buffered input for exactly one frame. A partial read never consumes bytes
+/// from the next frame and never reserves space for an unchecked payload.
+#[derive(Default)]
+pub struct Decoder {
+    header: [u8; HEADER],
+    filled: usize,
+    payload: Vec<u8>,
+}
+
+impl Decoder {
+    /// Resume on the same stream after WouldBlock. Discard this decoder and
+    /// close the connection on any other error.
+    pub fn read(&mut self, stream: &mut impl Read) -> io::Result<Frame> {
+        while self.filled < HEADER {
+            self.filled += read_some(stream, &mut self.header[self.filled..])?;
+            if self.filled == HEADER {
+                let kind = self.header[0];
+                let size = u32::from_be_bytes(self.header[17..].try_into().unwrap()) as usize;
+                match (kind, size) {
+                    (TEXT, 1..=MAX_TEXT_BYTES) | (RECEIPT, 0) => {}
+                    _ if Packet::valid_header(kind, size) => {}
+                    _ => return Err(invalid()),
+                }
+                self.payload.resize(size, 0);
+            }
+        }
+        while self.filled - HEADER < self.payload.len() {
+            self.filled += read_some(stream, &mut self.payload[self.filled - HEADER..])?;
+        }
+        let id = u128::from_be_bytes(self.header[1..17].try_into().unwrap());
+        self.filled = 0;
+        let payload = std::mem::take(&mut self.payload);
+        match self.header[0] {
+            RECEIPT => Ok(Frame::Receipt { id }),
+            TEXT => {
+                let text = String::from_utf8(payload).map_err(|_| invalid())?;
+                validate::<()>(&text).map_err(|_| invalid())?;
+                Ok(Frame::Message { id, text })
+            }
+            kind => Ok(Frame::File {
+                id,
+                packet: Packet::decode(kind, payload)?,
+            }),
+        }
+    }
+}
+
+fn read_some(stream: &mut impl Read, bytes: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match stream.read(bytes) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) if n > bytes.len() => return Err(invalid()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
 impl Frame {
     /// Read one frame. Reject a bad header before allocating or reading its body.
     pub fn read_from(stream: &mut impl Read) -> io::Result<Self> {
-        let mut kind = [0];
-        let mut id = [0; 16];
-        let mut size = [0; 4];
-        stream.read_exact(&mut kind)?;
-        stream.read_exact(&mut id)?;
-        stream.read_exact(&mut size)?;
-        let id = u128::from_be_bytes(id);
-        let len = u32::from_be_bytes(size) as usize;
-        match (kind[0], len) {
-            (RECEIPT, 0) => Ok(Self::Receipt { id }),
-            (TEXT, 1..=MAX_TEXT_BYTES) => {
-                let mut bytes = vec![0; len];
-                stream.read_exact(&mut bytes)?;
-                let text = String::from_utf8(bytes).map_err(|_| invalid())?;
-                validate::<()>(&text).map_err(|_| invalid())?;
-                Ok(Self::Message { id, text })
-            }
-            (kind, len) => Ok(Self::File {
-                id,
-                packet: Packet::read(kind, len, stream)?,
-            }),
-        }
+        Decoder::default().read(stream)
     }
 
     /// Write one complete frame. The caller owns flushing and delivery status.

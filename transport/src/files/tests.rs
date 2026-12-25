@@ -75,6 +75,101 @@ fn sessions() -> io::Result<(Session, Session)> {
     })
 }
 
+#[test]
+fn polling_a_split_message_leaves_other_sessions_usable() -> io::Result<()> {
+    let (mut a, mut b) = sessions()?;
+    let (mut c, mut d) = sessions()?;
+    let mut store = Messages::default();
+    let mut bytes = Vec::new();
+    Frame::Message {
+        id: 8,
+        text: "example".into(),
+    }
+    .write_to(&mut bytes)?;
+    for segment in [&bytes[..3], &bytes[3..22]] {
+        a.link.as_mut().unwrap().write(segment, deadline())?;
+        assert!(b.wait_readable(deadline())?);
+        assert_eq!(b.poll_event(deadline(), &mut store), Ok(None));
+        assert!(store.received.is_none());
+        assert!(!a.readable_now()?);
+    }
+
+    let mut sender = Messages::default();
+    let key = c
+        .send("other chat".into(), deadline(), &mut sender)
+        .unwrap();
+    let mut receiver = Messages::default();
+    assert!(matches!(
+        d.next_event(deadline(), &mut receiver),
+        Ok(Event::Received { .. })
+    ));
+    assert_eq!(
+        c.next_event(deadline(), &mut sender),
+        Ok(Event::Delivered(key))
+    );
+
+    let mut tail = bytes[22..].to_vec();
+    Frame::Receipt { id: 7 }.write_to(&mut tail)?;
+    a.link.as_mut().unwrap().write(&tail, deadline())?;
+    assert!(b.wait_readable(deadline())?);
+    assert!(matches!(
+        b.poll_event(deadline(), &mut store),
+        Ok(Some(Event::Received { is_new: true, .. }))
+    ));
+    assert_eq!(store.received.as_deref(), Some("example"));
+    assert_eq!(
+        b.poll_event(deadline(), &mut store),
+        Ok(Some(Event::IgnoredReceipt))
+    );
+    assert_eq!(b.poll_event(deadline(), &mut store), Ok(None));
+    assert!(b.pending.reading.is_none());
+    Ok(())
+}
+
+#[test]
+fn partial_input_cannot_extend_its_deadline_or_publish_a_message() -> io::Result<()> {
+    let (mut a, mut b) = sessions()?;
+    let mut store = Messages::default();
+    a.link.as_mut().unwrap().write(&[1], deadline())?;
+    assert!(b.wait_readable(deadline())?);
+    let initial = deadline();
+    assert_eq!(b.poll_event(initial, &mut store), Ok(None));
+    a.link.as_mut().unwrap().write(&[2], deadline())?;
+    assert!(b.wait_readable(deadline())?);
+    assert_eq!(b.poll_event(initial + RECEIPT_WAIT, &mut store), Ok(None));
+    assert_eq!(b.pending.reading, Some(initial));
+    b.pending.reading = Some(Instant::now());
+    assert_eq!(
+        b.poll_event(deadline(), &mut store),
+        Err(crate::ReceiveError::Closed(io::ErrorKind::TimedOut))
+    );
+    assert!(b.link.is_none() && store.received.is_none());
+    Ok(())
+}
+
+#[test]
+fn a_blocking_read_can_finish_a_polled_frame() -> io::Result<()> {
+    let (mut a, mut b) = sessions()?;
+    let mut store = Messages::default();
+    let mut bytes = Vec::new();
+    Frame::Message {
+        id: 11,
+        text: "resume".into(),
+    }
+    .write_to(&mut bytes)?;
+    a.link.as_mut().unwrap().write(&bytes[..22], deadline())?;
+    assert!(b.wait_readable(deadline())?);
+    assert_eq!(b.poll_event(deadline(), &mut store), Ok(None));
+    a.link.as_mut().unwrap().write(&bytes[22..], deadline())?;
+    assert!(matches!(
+        b.next_event(deadline(), &mut store),
+        Ok(Event::Received { .. })
+    ));
+    assert_eq!(store.received.as_deref(), Some("resume"));
+    assert!(b.pending.reading.is_none());
+    Ok(())
+}
+
 fn next(session: &mut Session) -> FileEvent {
     let event = session
         .next_event(deadline(), &mut Messages::default())

@@ -73,6 +73,8 @@ fn connect_talk(talk: Talk, lines: &Rc<VecModel<Line>>) {
     talk.on_split_or_join(|| soon(App::split_or_join));
     talk.on_grab(|| with_app(App::grab_talk));
     talk.on_older(|| soon(App::older));
+    talk.on_detach(|| soon(App::detach));
+    talk.on_file(|chat, what, id| soon(move |app| app.file(&chat, &what, &id)));
     talk.on_looked(|| soon(App::look));
     talk.on_back(|| soon(|app| app.show_page(Page::Talk)));
     talk.on_help(|what| soon(move |app| app.help(&what)));

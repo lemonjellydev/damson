@@ -2,12 +2,13 @@
 //! the rules about drafts and late answers can be tested on their own.
 
 use crate::link::{
-    Answered, Appearance, Ask, Bond, Chat, ChatId, CodeProblem, Connection, Invitation,
-    ManageProblem, Management, Problem, Profile, ProfileId, ProfileProblem, Request, RequestId,
-    Row, RowId, Sending, Tell, Ticket, put, same_name,
+    Answered, Appearance, Ask, Bond, Chat, ChatId, CodeProblem, Connection, FileAnswer, FileName,
+    FileProblem, Invitation, ManageProblem, Management, OfferId, Problem, Profile, ProfileId,
+    ProfileProblem, Request, RequestId, Row, RowId, Sending, Tell, Ticket, put, same_name,
 };
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 /// What is wrong in a conversation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,6 +64,64 @@ struct Kept {
     lost: Option<Problem>,
 }
 
+/// My file above the writing box. It goes out with the next thing I send in this chat.
+pub struct Parcel {
+    path: PathBuf,
+    /// Its name as it is, if it can't be sent like that.
+    pub name: Result<FileName, String>,
+    /// `None` until the disk has answered.
+    pub size: Option<u64>,
+    /// Core is taking it.
+    ticket: Option<Ticket>,
+    pub problem: Option<FileProblem>,
+}
+
+impl Parcel {
+    fn new(path: PathBuf) -> Self {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let exact = path.file_name().and_then(|name| name.to_str());
+        let valid = exact.and_then(|name| FileName::new(name).ok());
+        let name = valid.ok_or_else(|| name.into_owned());
+        Self {
+            problem: name.is_err().then_some(FileProblem::InvalidName),
+            path,
+            name,
+            size: None,
+            ticket: None,
+        }
+    }
+
+    pub fn sending(&self) -> bool {
+        self.ticket.is_some()
+    }
+
+    /// Waiting for another file is nothing to worry about.
+    pub fn wrong(&self) -> bool {
+        self.problem.is_some_and(|why| why != FileProblem::Busy)
+    }
+
+    /// Trying again helps with everything that isn't about the file itself.
+    pub fn ready(&self) -> bool {
+        use FileProblem::{Elsewhere, InvalidName, NotAFile, TooLarge};
+        !self.sending()
+            && !matches!(
+                self.problem,
+                Some(Elsewhere | InvalidName | NotAFile | TooLarge)
+            )
+    }
+}
+
+/// A file that the friend wants to send. Nothing of it arrives before I save it.
+pub struct Offer {
+    pub id: OfferId,
+    pub name: FileName,
+    pub size: u64,
+    /// Core has my answer.
+    pub answered: bool,
+    pub problem: Option<FileProblem>,
+    seen: bool,
+}
+
 #[derive(Default)]
 pub struct Talk {
     pub rows: Vec<Row>,
@@ -84,6 +143,8 @@ pub struct Talk {
     managing: Option<(Ticket, Management)>,
     /// The last change that didn't work.
     pub unmanaged: Option<(Management, ManageProblem)>,
+    pub parcel: Option<Parcel>,
+    pub offer: Option<Offer>,
     /// The newest row that was reported as seen.
     seen: Option<RowId>,
     open: bool,
@@ -115,6 +176,7 @@ impl Talk {
     /// The friendship is over. What belonged to its connection doesn't matter anymore.
     fn part(&mut self) {
         (self.refused, self.not_received) = (None, None);
+        (self.parcel, self.offer) = (None, None);
         self.compared = Compared::Idle;
         self.value.clear();
     }
@@ -386,7 +448,9 @@ pub struct Change {
     pub talk: Option<ChatId>,
     /// Older rows came in above the others.
     pub older: bool,
-    /// My text was saved, so the conversation goes to its end.
+    /// A friend offers a file, or an offer has ended.
+    pub offers: bool,
+    /// My text or file was saved, so the conversation goes to its end.
     pub sent: bool,
     /// Core has answered an order to keep the draft of this chat.
     pub kept: Option<ChatId>,
@@ -491,10 +555,15 @@ impl Talks {
         Some(Ask::Search { chat, ticket, text })
     }
 
+    /// Whether anything can go to this friend, now or later.
+    fn over(&mut self, id: ChatId) -> bool {
+        let over = |chat: &Chat| chat.bond != Bond::Friend;
+        self.chat(id).is_some_and(over) || self.talk(id).parting()
+    }
+
     /// One text at a time. The draft stays until core says it is saved.
     pub fn submit(&mut self, id: ChatId) -> Option<Ask> {
-        let over = |chat: &Chat| chat.bond != Bond::Friend;
-        if self.chat(id).is_some_and(over) || self.talk(id).parting() {
+        if self.over(id) {
             return None;
         }
         self.tickets += 1;
@@ -514,6 +583,82 @@ impl Talks {
         talk.kept.rest.clear();
         let chat = id;
         Some(Ask::Send { chat, ticket, text })
+    }
+
+    /// Puts a file above the writing box of this chat, in place of the one before. Nothing goes out
+    /// until I send it there.
+    pub fn attach(&mut self, id: ChatId, path: PathBuf) -> bool {
+        let known = self.chat(id).is_some();
+        if !known || self.over(id) {
+            return false;
+        }
+        let parcel = &mut self.talk(id).parcel;
+        if parcel.as_ref().is_some_and(Parcel::sending) {
+            return false;
+        }
+        *parcel = Some(Parcel::new(path));
+        true
+    }
+
+    /// The disk has answered. By then, another file can be in its place.
+    pub fn measured(&mut self, id: ChatId, path: &Path, size: Result<u64, FileProblem>) {
+        let parcel = self.talk(id).parcel.as_mut();
+        if let Some(parcel) = parcel.filter(|p| p.path == path) {
+            parcel.size = size.ok();
+            parcel.problem = parcel.problem.or(size.err());
+        }
+    }
+
+    pub fn detach(&mut self, id: ChatId) {
+        self.talk(id).parcel.take_if(|p| !p.sending());
+    }
+
+    /// The file stays above the writing box until core has offered it.
+    pub fn submit_file(&mut self, id: ChatId) -> Option<Ask> {
+        if self.over(id) {
+            return None;
+        }
+        let ticket = Ticket(self.tickets + 1);
+        let parcel = self.talk(id).parcel.as_mut().filter(|p| p.ready())?;
+        (parcel.ticket, parcel.problem) = (Some(ticket), None);
+        let path = parcel.path.clone();
+        self.tickets += 1;
+        let chat = id;
+        Some(Ask::SendFile { chat, ticket, path })
+    }
+
+    /// Only an offer that is still open gets an answer, and only one at a time.
+    pub fn answer_file(&mut self, chat: ChatId, id: OfferId, answer: FileAnswer) -> Option<Ask> {
+        let offer = self.open_offer(chat, id)?;
+        (offer.answered, offer.problem) = (true, None);
+        Some(Ask::AnswerFile {
+            chat,
+            offer: id,
+            answer,
+        })
+    }
+
+    /// There is no folder to save it in.
+    pub fn no_folder(&mut self, chat: ChatId, id: OfferId) {
+        if let Some(offer) = self.open_offer(chat, id) {
+            offer.problem = Some(FileProblem::Folder);
+        }
+    }
+
+    fn open_offer(&mut self, chat: ChatId, id: OfferId) -> Option<&mut Offer> {
+        let offer = self.talk(chat).offer.as_mut();
+        offer.filter(|o| o.id == id && !o.answered)
+    }
+
+    /// An offer has no row, so it is marked in the list until I have seen it.
+    pub fn has_new_offer(&self, id: ChatId) -> bool {
+        let offer = self.talks.get(&id).and_then(|t| t.offer.as_ref());
+        offer.is_some_and(|o| !o.seen)
+    }
+
+    pub fn see_offer(&mut self, id: ChatId) -> bool {
+        let offer = self.talk(id).offer.as_mut();
+        offer.is_some_and(|o| !std::mem::replace(&mut o.seen, true))
     }
 
     /// The end of a conversation is on the screen in a focused window.
@@ -711,7 +856,10 @@ impl Talks {
     pub fn lose_core(&mut self) {
         (self.me.connection, self.me.busy) = (Connection::Offline, false);
         for talk in self.talks.values_mut() {
-            (talk.saving, talk.managing) = (None, None);
+            (talk.saving, talk.managing, talk.offer) = (None, None, None);
+            if let Some(parcel) = &mut talk.parcel {
+                parcel.ticket = None;
+            }
         }
         self.search = Search::default();
         (self.inviting, self.joining) = (false, Joining::Idle);
@@ -795,7 +943,9 @@ impl Talks {
                 }
                 // Some of them can be there already: a recovered row, or a conversation that was
                 // opened again.
-                rows.into_iter().for_each(|row| put(&mut talk.rows, row));
+                for row in rows {
+                    put(&mut talk.rows, row);
+                }
             }
             Tell::Row { chat, row } => {
                 let talk = self.talk(chat);
@@ -830,6 +980,51 @@ impl Talks {
                 if let Some(saving) = saving.filter(|s| s.ticket == ticket) {
                     saving.checking = true;
                     change.talk = Some(chat);
+                }
+            }
+            Tell::FileSent { chat, ticket } => {
+                let parcel = &mut self.talk(chat).parcel;
+                if parcel.take_if(|p| p.ticket == Some(ticket)).is_some() {
+                    change.talk = Some(chat);
+                    change.sent = true;
+                }
+            }
+            Tell::FileRefused { chat, ticket, why } => {
+                let parcel = self.talk(chat).parcel.as_mut();
+                if let Some(parcel) = parcel.filter(|p| p.ticket == Some(ticket)) {
+                    (parcel.ticket, parcel.problem) = (None, Some(why));
+                    change.talk = Some(chat);
+                }
+            }
+            Tell::FileOffer {
+                chat,
+                offer,
+                name,
+                size,
+            } => {
+                self.talk(chat).offer = Some(Offer {
+                    id: offer,
+                    name,
+                    size,
+                    answered: false,
+                    problem: None,
+                    seen: false,
+                });
+                change.talk = Some(chat);
+                change.offers = true;
+            }
+            Tell::FileNotSaved { chat, offer, why } => {
+                let open = self.talk(chat).offer.as_mut();
+                if let Some(open) = open.filter(|o| o.id == offer) {
+                    (open.answered, open.problem) = (false, Some(why));
+                    change.talk = Some(chat);
+                }
+            }
+            Tell::FileGone { chat, offer } => {
+                let open = &mut self.talk(chat).offer;
+                if open.take_if(|o| o.id == offer).is_some() {
+                    change.talk = Some(chat);
+                    change.offers = true;
                 }
             }
             Tell::Draft { chat, text } => {
@@ -958,7 +1153,7 @@ impl Talks {
 mod tests {
     use super::*;
     use crate::link::Management::{Block, Remove, Rename, Unblock};
-    use crate::link::{Body, Delivery, Layout, Presence, RequestMatch};
+    use crate::link::{Body, Delivery, FileState, Layout, Presence, RequestMatch};
 
     const FRIEND: ChatId = ChatId(1);
 
@@ -2077,5 +2272,242 @@ mod tests {
             }
         }
         assert_eq!(runs, 32 * 36);
+    }
+
+    const OTHER: ChatId = ChatId(2);
+
+    fn someone(id: ChatId, bond: Bond) -> Chat {
+        Chat {
+            id,
+            bond,
+            ..friend()
+        }
+    }
+
+    fn two_friends() -> Talks {
+        let mut talks = Talks::default();
+        let chats = [FRIEND, OTHER].map(|id| someone(id, Bond::Friend));
+        talks.hear(Tell::Chats(chats.into()));
+        talks
+    }
+
+    fn offer(talks: &mut Talks, chat: ChatId, id: u64) -> OfferId {
+        let offer = OfferId(id);
+        let name = FileName::new("notes.txt").unwrap();
+        let size = 5;
+        let change = talks.hear(Tell::FileOffer {
+            chat,
+            offer,
+            name,
+            size,
+        });
+        assert!(change.offers && change.talk == Some(chat));
+        offer
+    }
+
+    #[test]
+    fn a_file_waits_above_the_writing_box_of_its_own_chat() {
+        let mut talks = two_friends();
+        assert!(!talks.attach(ChatId(3), "/a/notes.txt".into()));
+        assert!(talks.attach(FRIEND, "/a/notes.txt".into()));
+        // The other chat has nothing to send.
+        assert!(talks.submit_file(OTHER).is_none());
+        let Some(Ask::SendFile { chat, ticket, path }) = talks.submit_file(FRIEND) else {
+            panic!("not sent");
+        };
+        assert!(chat == FRIEND && path == Path::new("/a/notes.txt"));
+        // Until core has answered, it is neither sent twice nor replaced nor taken out.
+        assert!(talks.submit_file(FRIEND).is_none());
+        assert!(!talks.attach(FRIEND, "/b/other.txt".into()));
+        talks.detach(FRIEND);
+        assert!(talks.talk(FRIEND).parcel.is_some());
+        // An answer to something else changes nothing.
+        let late = Ticket(ticket.0 + 1);
+        assert_eq!(
+            talks.hear(Tell::FileSent { chat, ticket: late }),
+            Change::default()
+        );
+        let why = FileProblem::Busy;
+        talks.hear(Tell::FileRefused {
+            chat,
+            ticket: late,
+            why,
+        });
+        let parcel = talks.talk(chat).parcel.as_ref().unwrap();
+        assert!(parcel.sending() && parcel.problem.is_none());
+        talks.hear(Tell::FileRefused { chat, ticket, why });
+        let parcel = talks.talk(chat).parcel.as_ref().unwrap();
+        assert!(parcel.problem == Some(why) && parcel.ready() && !parcel.wrong());
+        let Some(Ask::SendFile { ticket: next, .. }) = talks.submit_file(FRIEND) else {
+            panic!("not sent again");
+        };
+        assert!(next != ticket);
+        assert!(!talks.hear(Tell::FileSent { chat, ticket }).sent);
+        assert!(talks.hear(Tell::FileSent { chat, ticket: next }).sent);
+        assert!(talks.talk(chat).parcel.is_none());
+    }
+
+    #[test]
+    fn a_file_that_can_never_be_sent_stays_with_its_reason() {
+        let mut talks = two_friends();
+        for path in ["/a/CON", "/a/..", "/"] {
+            assert!(talks.attach(FRIEND, path.into()));
+            talks.measured(FRIEND, Path::new(path), Ok(1));
+            let problem = talks.talk(FRIEND).parcel.as_ref().unwrap().problem;
+            assert_eq!(problem, Some(FileProblem::InvalidName), "{path}");
+            assert!(talks.submit_file(FRIEND).is_none());
+        }
+        for why in [FileProblem::TooLarge, FileProblem::NotAFile] {
+            assert!(talks.attach(FRIEND, "/a/b.txt".into()));
+            // The answer about a file that was there before.
+            talks.measured(FRIEND, Path::new("/"), Err(why));
+            assert!(talks.talk(FRIEND).parcel.as_ref().unwrap().ready());
+            talks.measured(FRIEND, Path::new("/a/b.txt"), Err(why));
+            assert!(talks.submit_file(FRIEND).is_none());
+        }
+        talks.detach(FRIEND);
+        assert!(talks.talk(FRIEND).parcel.is_none());
+    }
+
+    #[test]
+    fn only_the_open_offer_of_the_same_chat_can_be_answered() {
+        let mut talks = two_friends();
+        let first = offer(&mut talks, FRIEND, 1);
+        let save = || FileAnswer::Save("/folder".into());
+        assert!(talks.answer_file(OTHER, first, save()).is_none());
+        // It ended while I was looking for a folder, and another one came.
+        talks.hear(Tell::FileGone {
+            chat: FRIEND,
+            offer: first,
+        });
+        assert!(talks.answer_file(FRIEND, first, save()).is_none());
+        let second = offer(&mut talks, FRIEND, 2);
+        assert!(talks.answer_file(FRIEND, first, save()).is_none());
+        talks.no_folder(FRIEND, first);
+        talks.hear(Tell::FileNotSaved {
+            chat: FRIEND,
+            offer: first,
+            why: FileProblem::Full,
+        });
+        talks.hear(Tell::FileGone {
+            chat: FRIEND,
+            offer: first,
+        });
+        assert!(talks.talk(FRIEND).offer.as_ref().unwrap().problem.is_none());
+        let ask = talks.answer_file(FRIEND, second, save());
+        assert!(
+            matches!(ask, Some(Ask::AnswerFile { chat, offer, .. }) if chat == FRIEND && offer == second)
+        );
+        // One answer, unless the folder didn't work.
+        assert!(
+            talks
+                .answer_file(FRIEND, second, FileAnswer::Decline)
+                .is_none()
+        );
+        let why = FileProblem::Folder;
+        talks.hear(Tell::FileNotSaved {
+            chat: FRIEND,
+            offer: second,
+            why,
+        });
+        assert_eq!(
+            talks.talk(FRIEND).offer.as_ref().unwrap().problem,
+            Some(why)
+        );
+        assert!(talks.answer_file(FRIEND, second, save()).is_some());
+        assert!(talks.talk(FRIEND).offer.as_ref().unwrap().problem.is_none());
+    }
+
+    #[test]
+    fn an_offer_is_news_until_it_was_on_the_screen() {
+        let mut talks = two_friends();
+        assert!(!talks.see_offer(FRIEND));
+        offer(&mut talks, FRIEND, 1);
+        assert!(talks.has_new_offer(FRIEND) && !talks.has_new_offer(OTHER));
+        assert!(talks.see_offer(FRIEND) && !talks.see_offer(FRIEND));
+        assert!(!talks.has_new_offer(FRIEND));
+        offer(&mut talks, FRIEND, 2);
+        assert!(talks.has_new_offer(FRIEND));
+    }
+
+    #[test]
+    fn files_end_with_the_friendship_and_with_core() {
+        for bond in [Bond::Removed, Bond::Blocked] {
+            let mut talks = two_friends();
+            talks.attach(FRIEND, "/a/notes.txt".into());
+            talks.attach(OTHER, "/a/notes.txt".into());
+            offer(&mut talks, FRIEND, 1);
+            let chats = vec![someone(FRIEND, bond), someone(OTHER, Bond::Friend)];
+            talks.hear(Tell::Chats(chats));
+            let talk = talks.talk(FRIEND);
+            assert!(talk.parcel.is_none() && talk.offer.is_none());
+            assert!(!talks.attach(FRIEND, "/a/notes.txt".into()));
+            assert!(talks.submit_file(OTHER).is_some());
+            offer(&mut talks, OTHER, 2);
+            talks.lose_core();
+            let talk = talks.talk(OTHER);
+            assert!(talk.offer.is_none());
+            assert!(talk.parcel.as_ref().is_some_and(|p| !p.sending()));
+        }
+        // While core is ending the friendship, nothing goes out anymore.
+        let mut talks = two_friends();
+        talks.attach(FRIEND, "/a/notes.txt".into());
+        assert!(talks.manage(FRIEND, Block).is_some());
+        assert!(talks.submit_file(FRIEND).is_none());
+        assert!(!talks.attach(FRIEND, "/b.txt".into()));
+    }
+
+    #[test]
+    fn opening_a_chat_again_keeps_why_a_file_ended_like_that() {
+        let why = Some(FileProblem::Full);
+        let saved = || FileState::Saved(Some("notes (2).txt".into()));
+        for (known, loaded, kept) in [
+            (saved(), FileState::Saved(None), saved()),
+            (
+                FileState::Stopped(why),
+                FileState::Stopped(None),
+                FileState::Stopped(why),
+            ),
+            (
+                FileState::Unconfirmed(why),
+                FileState::Unconfirmed(None),
+                FileState::Unconfirmed(why),
+            ),
+            // The end of a file always counts more than how far it was.
+            (
+                FileState::Finishing,
+                FileState::Saved(None),
+                FileState::Saved(None),
+            ),
+            (
+                FileState::Unconfirmed(why),
+                FileState::Saved(None),
+                FileState::Saved(None),
+            ),
+        ] {
+            let mut talks = opened(0..1);
+            let row = |state| Row {
+                id: RowId(5),
+                at: None,
+                body: Body::File {
+                    mine: false,
+                    name: FileName::new("notes.txt").unwrap(),
+                    size: 5,
+                    state,
+                },
+            };
+            let chat = FRIEND;
+            talks.hear(Tell::Row {
+                chat,
+                row: row(known),
+            });
+            talks.hear(Tell::Page {
+                chat,
+                rows: vec![row(loaded)],
+                older: false,
+                more: false,
+            });
+            assert!(talks.talk(FRIEND).rows.last() == Some(&row(kept)));
+        }
     }
 }

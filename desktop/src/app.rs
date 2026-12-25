@@ -3,10 +3,10 @@
 
 use crate::link::ManageProblem::DurabilityUnknown;
 use crate::link::{
-    Answered, Ask, Bond, ChatId, Layout, Management, Profile, ProfileId, RequestId, RequestMatch,
-    Tell,
+    Answered, Ask, Bond, ChatId, FileAnswer, Layout, Management, OfferId, Profile, ProfileId,
+    RequestId, RequestMatch, RowId, Tell,
 };
-use crate::runtime::Handle;
+use crate::runtime::{self, Handle};
 use crate::talks::{Change, Compared, Finding, Joining, Talks, too_long};
 use crate::windows::{Drag, Place, Which, center, show_scale};
 use crate::{
@@ -18,6 +18,7 @@ use slint::winit_030::winit::window::WindowLevel;
 use slint::{ComponentHandle, Global, Model, ModelRc, VecModel};
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
@@ -101,6 +102,8 @@ pub struct App {
     pub place: Place,
     /// Size of the split chat at 100% scaling, for the next time it joins.
     pub chat_size: (f32, f32),
+    /// Files that are held over a window with the mouse.
+    held: Option<(Which, usize)>,
     /// Last known place of the pointer on the screen.
     pub pointer: (i32, i32),
     pub drag: Option<Drag>,
@@ -141,6 +144,7 @@ impl App {
             counting: false,
             place: Place::Inside,
             chat_size: (614.0, 620.0),
+            held: None,
             pointer: (0, 0),
             drag: None,
             snapped: false,
@@ -401,6 +405,9 @@ impl App {
             self.show_list();
             self.show_blocked();
         }
+        if change.offers && !change.chats {
+            self.show_list();
+        }
         // Another chat must never open under the text that somebody is typing.
         let adding = matches!(self.page, Page::Add | Page::Request(_));
         if let Page::Request(id) = self.page
@@ -534,6 +541,9 @@ impl App {
         };
         let on_screen = self.focused == Some(which) && talk.get_at_end();
         if let (true, Page::Talk, Some(chat)) = (on_screen, self.page, self.current) {
+            if self.talks.see_offer(chat) {
+                self.show_list();
+            }
             let ask = self.talks.seen(chat);
             self.ask(ask);
         }
@@ -765,6 +775,8 @@ impl App {
         let (mut draft, mut more, mut loading) = (String::new(), false, false);
         let (mut notice, mut ready) = (view::Notice::default(), false);
         let bond = chat.as_ref().map_or("friend", view::bond);
+        let (mut parcel, mut parcel_ready) = (None, false);
+        let (mut parcel_wrong, mut parcel_sending) = (false, false);
         if let Some(chat) = &chat {
             (page, name, state) = ("talk", chat.name.clone(), view::state(chat));
             (doing, verified, typing) = (view::doing(chat), chat.verified, chat.typing);
@@ -773,6 +785,11 @@ impl App {
             (more, loading) = (talk.more, talk.loading);
             notice = view::notice(self.broken, connection, chat, talk);
             ready = view::ready(self.broken, connection, chat, talk);
+            if let Some(file) = &talk.parcel {
+                parcel_ready = view::reachable(self.broken, connection, chat, talk) && file.ready();
+                (parcel_wrong, parcel_sending) = (file.wrong(), file.sending());
+                parcel = Some(view::parcel(file));
+            }
             // Everything else is more urgent.
             if notice.headline.is_empty() && !chat.verified && self.talks.has_namesake(chat) {
                 notice = view::namesake(&chat.name);
@@ -816,6 +833,14 @@ impl App {
             talk.set_verified(verified);
             talk.set_typing(typing);
             talk.set_ready(ready);
+            talk.set_parcel(parcel.is_some());
+            let (start, end, detail) = parcel.clone().unwrap_or_default();
+            talk.set_parcel_file(start.into());
+            talk.set_parcel_end(end.into());
+            talk.set_parcel_detail(detail.into());
+            talk.set_parcel_wrong(parcel_wrong);
+            talk.set_parcel_sending(parcel_sending);
+            talk.set_parcel_ready(parcel_ready);
             talk.set_hint(hint.as_str().into());
             talk.set_more(more);
             talk.set_loading(loading);
@@ -844,8 +869,9 @@ impl App {
         let Some(chat) = self.current else { return };
         let friend = self.talks.chat(chat).map(|c| c.name.clone());
         let friend = friend.unwrap_or_default();
-        let rows = &self.talks.talk(chat).rows;
-        let mut new = view::lines(rows, clock::now(), &chrono::Local);
+        let talk = self.talks.talk(chat);
+        let mut new = view::lines(&talk.rows, clock::now(), &chrono::Local);
+        new.extend(talk.offer.as_ref().map(view::offered));
         let compact = self.talks.look.now.compact;
         view::roll(&mut new, self.my_name(), &friend, compact);
         if self.listed != Some(chat) {
@@ -892,10 +918,112 @@ impl App {
     pub fn submit(&mut self) {
         self.keep_draft();
         if let (Page::Talk, Some(chat)) = (self.page, self.current) {
+            // The text comes first, because it can be about the file.
             let ask = self.talks.submit(chat);
+            self.ask(ask);
+            let ask = self.talks.submit_file(chat);
             self.ask(ask);
             self.show_talk();
         }
+    }
+
+    // ---- files
+
+    /// Puts a file above the writing box of this chat, wherever I am by now.
+    pub fn attach(&mut self, chat: ChatId, path: PathBuf) {
+        if self.broken || !self.talks.attach(chat, path.clone()) {
+            return;
+        }
+        self.show_talk();
+        // A disk can take a while to answer.
+        let source = path.clone();
+        let started = std::thread::Builder::new().spawn(move || {
+            let size = runtime::measure(&source);
+            soon(move |app| {
+                app.talks.measured(chat, &source, size);
+                app.show_talk();
+            });
+        });
+        if started.is_err() {
+            self.talks
+                .measured(chat, &path, Err(crate::link::FileProblem::Read));
+            self.show_talk();
+        }
+    }
+
+    pub fn detach(&mut self) {
+        if let Some(chat) = self.current {
+            self.talks.detach(chat);
+            self.show_talk();
+        }
+    }
+
+    /// The chat that takes files dropped on this window.
+    fn drop_target(&self, which: Which) -> Option<ChatId> {
+        let here = self.place != Place::Closed && self.chat_window() == which;
+        let chat = self.talks.chat(self.current?)?;
+        let free = here && self.page == Page::Talk && chat.bond == Bond::Friend;
+        free.then_some(chat.id)
+    }
+
+    /// One more file is held over this window, or none is anymore.
+    pub fn hold(&mut self, which: Which, over: bool) {
+        let before = self.held.filter(|(there, _)| *there == which);
+        self.held = over.then(|| (which, before.map_or(1, |(_, count)| count + 1)));
+        self.show_held();
+    }
+
+    fn show_held(&self) {
+        let held = self
+            .held
+            .filter(|(which, _)| self.drop_target(*which).is_some());
+        let text = match held {
+            None => "",
+            Some((_, 1)) => "Drop the file here",
+            Some(_) => "One file at a time",
+        };
+        for talk in self.talks() {
+            talk.set_dropping(text.into());
+        }
+    }
+
+    /// The system reports every dropped file on its own, after all of them were held. This runs
+    /// right away, because the next click can open another chat.
+    pub fn drop_file(&mut self, which: Which, path: PathBuf) {
+        let held = self.held.take();
+        self.show_held();
+        if held == Some((which, 1))
+            && let Some(chat) = self.drop_target(which)
+        {
+            self.attach(chat, path);
+        }
+    }
+
+    /// `id` belongs to the chat that the file was shown in, not to the one that is open now.
+    pub fn file(&mut self, chat: &str, what: &str, id: &str) {
+        let (Some(Item::Chat(chat)), Ok(id)) = (item(chat), id.parse()) else {
+            return;
+        };
+        match what {
+            "Save" => match runtime::downloads() {
+                Some(folder) => self.answer_file(chat, OfferId(id), FileAnswer::Save(folder)),
+                None => self.talks.no_folder(chat, OfferId(id)),
+            },
+            "Decline" => self.answer_file(chat, OfferId(id), FileAnswer::Decline),
+            "Stop" => self.ask(Ask::StopFile {
+                chat,
+                row: RowId(id),
+            }),
+            _ => {}
+        }
+        self.show_lines(false);
+    }
+
+    /// Does nothing if this offer has ended or was answered already.
+    fn answer_file(&mut self, chat: ChatId, offer: OfferId, answer: FileAnswer) {
+        let ask = self.talks.answer_file(chat, offer, answer);
+        self.ask(ask);
+        self.show_lines(false);
     }
 
     // ---- looking for messages

@@ -364,6 +364,11 @@ pub fn listen(window: &slint::Window, which: Which) {
                 let focused = *focused;
                 soon(move |app| app.focus(which, focused));
             }
+            WindowEvent::HoveredFile(_) => with_app(|app| app.hold(which, true)),
+            WindowEvent::HoveredFileCancelled => with_app(|app| app.hold(which, false)),
+            WindowEvent::DroppedFile(path) => {
+                with_app(|app| app.drop_file(which, path.clone()));
+            }
             WindowEvent::Resized(_) if which == Which::Chat => soon(App::note_chat_size),
             WindowEvent::ScaleFactorChanged { .. } => {
                 window.with_winit_window(finish);

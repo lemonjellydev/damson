@@ -5,6 +5,47 @@
 //! Types that hold message texts, invitation codes or comparison values have no `Debug`, so none of
 //! them ends up in an error message or a log by accident.
 
+pub use damson_core::file::FileName;
+
+/// A live offer, scoped to this process. It cannot authorize another request.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct OfferId(pub u64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileProblem {
+    NotConnected,
+    Busy,
+    NotAFile,
+    Elsewhere,
+    InvalidName,
+    TooLarge,
+    Read,
+    Folder,
+    Full,
+    Write,
+    Leftover,
+    History,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum FileAnswer {
+    Save(std::path::PathBuf),
+    Decline,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum FileState {
+    Waiting,
+    /// Bytes written on the receiving side.
+    Transferring(u64),
+    /// No cancellation once the sender has sent the end marker.
+    Finishing,
+    /// The new local name if a collision required a numbered copy.
+    Saved(Option<String>),
+    Stopped(Option<FileProblem>),
+    Unconfirmed(Option<FileProblem>),
+}
+
 /// Names a profile on this computer.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ProfileId(pub u64);
@@ -160,6 +201,12 @@ pub enum Delivery {
 pub enum Body {
     Theirs(String),
     Mine(String, Delivery),
+    File {
+        mine: bool,
+        name: FileName,
+        size: u64,
+        state: FileState,
+    },
     /// The record is damaged. Only its place is known.
     Unreadable,
 }
@@ -172,10 +219,26 @@ pub struct Row {
     pub body: Body,
 }
 
+/// Whether the window knows this file better than the disk, which keeps how it ended but not why.
+fn says_more(known: &Row, row: &Row) -> bool {
+    use FileState::{Saved, Stopped, Unconfirmed};
+    let (Body::File { state: old, .. }, Body::File { state: new, .. }) = (&known.body, &row.body)
+    else {
+        return false;
+    };
+    matches!(
+        (old, new),
+        (Saved(Some(_)), Saved(None))
+            | (Stopped(Some(_)), Stopped(None))
+            | (Unconfirmed(Some(_)), Unconfirmed(None))
+    )
+}
+
 /// A recovered insert can arrive after newer rows. Reopening or confirming a known
 /// message must update that same position in both the worker and the window.
 pub fn put(rows: &mut Vec<Row>, row: Row) {
     match rows.binary_search_by_key(&row.id, |known| known.id) {
+        Ok(at) if says_more(&rows[at], &row) => {}
         Ok(at) => rows[at] = row,
         Err(at) => rows.insert(at, row),
     }
@@ -362,6 +425,20 @@ pub enum Ask {
         ticket: Ticket,
         text: String,
     },
+    SendFile {
+        chat: ChatId,
+        ticket: Ticket,
+        path: std::path::PathBuf,
+    },
+    AnswerFile {
+        chat: ChatId,
+        offer: OfferId,
+        answer: FileAnswer,
+    },
+    StopFile {
+        chat: ChatId,
+        row: RowId,
+    },
     Invite,
     Revoke,
     Join {
@@ -475,6 +552,32 @@ pub enum Tell {
     NotReceived {
         chat: ChatId,
         why: Option<Problem>,
+    },
+    /// A durable outgoing file row preceded this event.
+    FileSent {
+        chat: ChatId,
+        ticket: Ticket,
+    },
+    FileRefused {
+        chat: ChatId,
+        ticket: Ticket,
+        why: FileProblem,
+    },
+    FileOffer {
+        chat: ChatId,
+        offer: OfferId,
+        name: FileName,
+        size: u64,
+    },
+    /// A recoverable failure. Keep the offer open.
+    FileNotSaved {
+        chat: ChatId,
+        offer: OfferId,
+        why: FileProblem,
+    },
+    FileGone {
+        chat: ChatId,
+        offer: OfferId,
     },
     Invitation(Option<Invitation>),
     NoInvitation(Problem),

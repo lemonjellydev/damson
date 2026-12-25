@@ -2,10 +2,11 @@
 
 use crate::clock::Moment;
 use crate::link::{
-    Answered, Body, Bond, Chat, CodeProblem, Connection, Delivery, ManageProblem, Management,
-    Presence, Problem, ProfileProblem, RequestMatch, Row, match_start,
+    Answered, Body, Bond, Chat, CodeProblem, Connection, Delivery, FileName, FileProblem,
+    FileState, ManageProblem, Management, Presence, Problem, ProfileProblem, RequestMatch, Row,
+    match_start,
 };
-use crate::talks::{Compared, Finding, Joining, Search, Talk, Talks, Trouble};
+use crate::talks::{Compared, Finding, Joining, Offer, Parcel, Search, Talk, Talks, Trouble};
 use crate::{ChatItem, Hit, Line};
 use chrono::TimeZone;
 use slint::StyledText;
@@ -113,6 +114,9 @@ pub fn list(talks: &Talks, find: &str, order: &str) -> Vec<ChatItem> {
         ..Default::default()
     });
     let mut chats: Vec<_> = talks.chats.iter().map(row).collect();
+    for (item, chat) in chats.iter_mut().zip(&talks.chats) {
+        item.unread += i32::from(talks.has_new_offer(chat.id));
+    }
     // Sorting keeps the order of equal rows.
     if order == ORDERS[1] {
         chats.sort_by_key(|c| c.state == "offline");
@@ -126,7 +130,8 @@ pub fn list(talks: &Talks, find: &str, order: &str) -> Vec<ChatItem> {
 /// The conversation as lines, with one for each new day. "Delivered" is marked once, at my newest
 /// message. Whatever isn't delivered is always marked.
 pub fn lines(rows: &[Row], now: i64, zone: &impl TimeZone) -> Vec<Line> {
-    let newest = rows.iter().rposition(|r| matches!(r.body, Body::Mine(..)));
+    let mine = |r: &Row| matches!(r.body, Body::Mine(..) | Body::File { mine: true, .. });
+    let newest = rows.iter().rposition(mine);
     let now = Moment::new(zone, now);
     let mut lines = Vec::with_capacity(rows.len() + 8);
     let mut before: Option<Moment> = None;
@@ -148,6 +153,22 @@ pub fn lines(rows: &[Row], now: i64, zone: &impl TimeZone) -> Vec<Line> {
         let (text, mine, delivery) = match &row.body {
             Body::Theirs(text) => (text, false, None),
             Body::Mine(text, delivery) => (text, true, Some(*delivery)),
+            Body::File {
+                mine,
+                name,
+                size,
+                state,
+            } => {
+                let mut line = file(*mine, name, *size, state);
+                line.id = row.id.0.to_string().into();
+                line.clock = at.map(Moment::time).unwrap_or_default().into();
+                line.first = first;
+                if *mine && matches!(state, FileState::Saved(_)) && newest == Some(i) {
+                    line.mark = "delivered".into();
+                }
+                lines.push(line);
+                continue;
+            }
             Body::Unreadable => {
                 lines.push(Line {
                     kind: "lost".into(),
@@ -182,12 +203,140 @@ pub fn lines(rows: &[Row], now: i64, zone: &impl TimeZone) -> Vec<Line> {
     lines
 }
 
+/// A file in the conversation. In every state it says once what it is.
+fn file(mine: bool, name: &FileName, size: u64, state: &FileState) -> Line {
+    let whole = bytes(size, size);
+    let done = |written: u64| {
+        let part = if size == 0 {
+            1.0
+        } else {
+            written as f64 / size as f64
+        };
+        part.min(1.0) as f32
+    };
+    let (mut detail, mut note, mut moving, mut part) = (whole.clone(), String::new(), false, 0.0);
+    match state {
+        FileState::Waiting => {
+            moving = true;
+            detail = format!("{whole}, not accepted yet");
+        }
+        FileState::Transferring(written) => {
+            (moving, part) = (true, done(*written));
+            let unit = whole.rsplit(' ').next().unwrap_or_default();
+            let number = bytes(*written, size);
+            let number = number.strip_suffix(unit).unwrap_or(&number).trim_end();
+            detail = format!("{number} of {whole}");
+        }
+        FileState::Finishing => {
+            part = 1.0;
+            detail = "Finishing".into();
+        }
+        FileState::Saved(None) if mine => {}
+        FileState::Saved(None) => detail = format!("{whole}, saved"),
+        FileState::Saved(Some(name)) => detail = format!("{whole}, saved as {name}"),
+        FileState::Stopped(None) => detail = format!("{whole}, stopped"),
+        FileState::Stopped(Some(why)) => {
+            detail = format!("{whole}, stopped");
+            note = file_problem(*why).into();
+        }
+        FileState::Unconfirmed(why) => {
+            note = if mine {
+                "Not confirmed. It may have arrived.".into()
+            } else {
+                "Not confirmed. It may be in your folder.".into()
+            };
+            if let Some(why) = why {
+                note = format!("Not confirmed. {}", file_problem(*why));
+            }
+        }
+    }
+    let (start, end) = name.shown();
+    Line {
+        kind: "file".into(),
+        label: name.as_str().into(),
+        file: start.into(),
+        file_end: end.into(),
+        detail: detail.into(),
+        note: note.into(),
+        bar: matches!(state, FileState::Transferring(_) | FileState::Finishing),
+        part,
+        moving,
+        mine,
+        ..Default::default()
+    }
+}
+
+/// Stands at the end of the conversation until I answer it.
+pub fn offered(offer: &Offer) -> Line {
+    let (start, end) = offer.name.shown();
+    Line {
+        kind: "file".into(),
+        id: offer.id.0.to_string().into(),
+        label: offer.name.as_str().into(),
+        file: start.into(),
+        file_end: end.into(),
+        detail: bytes(offer.size, offer.size).into(),
+        note: offer.problem.map_or("", file_problem).into(),
+        offer: true,
+        answered: offer.answered,
+        ..Default::default()
+    }
+}
+
+/// The file above the writing box: its name in two parts, and what there is to know about it.
+pub fn parcel(parcel: &Parcel) -> (String, String, String) {
+    let (start, end) = match &parcel.name {
+        Ok(name) => name.shown(),
+        Err(name) => (name.as_str(), ""),
+    };
+    let detail = match (parcel.problem, parcel.size) {
+        (Some(problem), _) => file_problem(problem).into(),
+        (None, Some(size)) => bytes(size, size),
+        (None, None) => String::new(),
+    };
+    (start.into(), end.into(), detail)
+}
+
+/// A size like systems show it, in the unit that fits `whole`.
+fn bytes(size: u64, whole: u64) -> String {
+    // From this size on, the smaller unit would be rounded up to 1000.
+    let (unit, name) = match whole {
+        0..1_000 => return format!("{size} {}", if whole == 1 { "byte" } else { "bytes" }),
+        1_000..999_500 => (1_000, "KB"),
+        _ => (1_000_000, "MB"),
+    };
+    let tenths = |n: u64| (n * 10 + unit / 2) / unit;
+    if tenths(whole) < 100 {
+        let tenths = tenths(size);
+        format!("{}.{} {name}", tenths / 10, tenths % 10)
+    } else {
+        format!("{} {name}", (size + unit / 2) / unit)
+    }
+}
+
+fn file_problem(problem: FileProblem) -> &'static str {
+    match problem {
+        FileProblem::NotConnected => "There is no connection.",
+        FileProblem::Busy => "Another file is still on its way.",
+        FileProblem::NotAFile => "Only single files can be sent.",
+        FileProblem::Elsewhere => "Choose a file on a local fixed drive.",
+        FileProblem::InvalidName => "Please rename it. Some computers don't allow this name.",
+        FileProblem::TooLarge => "A file can have up to 100 MB.",
+        FileProblem::Read => "The file can't be read, or it has changed.",
+        FileProblem::Folder => "It can't be saved in this folder.",
+        FileProblem::Full => "The disk is full.",
+        FileProblem::Write => "The file couldn't be saved.",
+        FileProblem::Leftover => "An unfinished file is still in your folder.",
+        FileProblem::History => "The chat couldn't be saved.",
+    }
+}
+
 /// Says who wrote each message, and groups them into runs.
 pub fn roll(lines: &mut [Line], me: &str, friend: &str, compact: bool) {
     // Who wrote last, unless a new day came after it.
     let mut last = None;
     for (i, line) in lines.iter_mut().enumerate() {
-        if line.kind != "text" {
+        if line.kind != "text" && line.kind != "file" {
             last = None;
             line.space = if i == 0 { 6.0 } else { 12.0 };
             continue;
@@ -235,7 +384,7 @@ pub fn hits(search: &Search, me: &str, friend: &str, now: i64, zone: &impl TimeZ
         let (name, text) = match &row.body {
             Body::Mine(text, _) => (me, text),
             Body::Theirs(text) => (friend, text),
-            Body::Unreadable => return None,
+            Body::File { .. } | Body::Unreadable => return None,
         };
         let at = row.at.and_then(|at| Moment::new(zone, at));
         let time = at.map(|at| format!("{}, {}", at.day(now), at.time()));
@@ -416,10 +565,15 @@ pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) ->
     }
 }
 
+/// Whether anything can go out right now.
+pub fn reachable(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) -> bool {
+    let there = connection == Connection::Online && state(chat) != "offline";
+    !broken && there && !talk.parting()
+}
+
 /// Whether a text can go out right now.
 pub fn ready(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) -> bool {
-    let there = connection == Connection::Online && state(chat) != "offline";
-    !broken && there && !talk.saving() && !talk.parting()
+    reachable(broken, connection, chat, talk) && !talk.saving()
 }
 
 pub fn connection(connection: Connection) -> &'static str {
@@ -1186,5 +1340,113 @@ mod tests {
         let said = notice(false, Connection::Offline, &friend, talks.talk(chat));
         assert_eq!(said.headline, "Your text isn't saved");
         assert!(said.detail.starts_with("The disk is full."));
+    }
+
+    #[test]
+    fn sizes_use_the_unit_of_the_whole_file() {
+        for (size, whole, text) in [
+            (0, 0, "0 bytes"),
+            (1, 1, "1 byte"),
+            (999, 999, "999 bytes"),
+            (1_000, 1_000, "1.0 KB"),
+            (9_949, 9_949, "9.9 KB"),
+            (9_950, 9_950, "10 KB"),
+            (999_499, 999_499, "999 KB"),
+            (999_500, 999_500, "1.0 MB"),
+            (100_000_000, 100_000_000, "100 MB"),
+            (0, 2_400_000, "0.0 MB"),
+            (1_250_000, 2_400_000, "1.3 MB"),
+            (999, 12_000, "1 KB"),
+        ] {
+            assert_eq!(bytes(size, whole), text);
+        }
+    }
+
+    #[test]
+    fn a_file_is_only_delivered_or_saved_if_that_is_certain() {
+        let row = |mine, state| Row {
+            id: RowId(7),
+            at: None,
+            body: Body::File {
+                mine,
+                name: FileName::new("notes.txt").unwrap(),
+                size: 2_000_000,
+                state,
+            },
+        };
+        let shown = |mine, state| lines(&[row(mine, state)], NOW, &chrono::Utc).remove(0);
+        let full = || Some(FileProblem::Full);
+        for (state, mine, theirs, note, moving) in [
+            (
+                FileState::Transferring(500_000),
+                "0.5 of 2.0 MB",
+                "0.5 of 2.0 MB",
+                "",
+                true,
+            ),
+            (FileState::Finishing, "Finishing", "Finishing", "", false),
+            (FileState::Saved(None), "2.0 MB", "2.0 MB, saved", "", false),
+            (
+                FileState::Stopped(None),
+                "2.0 MB, stopped",
+                "2.0 MB, stopped",
+                "",
+                false,
+            ),
+            (
+                FileState::Stopped(full()),
+                "2.0 MB, stopped",
+                "2.0 MB, stopped",
+                "The disk is full.",
+                false,
+            ),
+            (
+                FileState::Unconfirmed(full()),
+                "2.0 MB",
+                "2.0 MB",
+                "Not confirmed. The disk is full.",
+                false,
+            ),
+        ] {
+            let certain = matches!(state, FileState::Saved(_));
+            for (own, detail) in [(true, mine), (false, theirs)] {
+                let line = shown(own, state.clone());
+                assert_eq!((line.detail.as_str(), line.note.as_str()), (detail, note));
+                assert_eq!((line.moving, line.offer), (moving, false));
+                assert_eq!(line.mark == "delivered", own && certain, "{detail}");
+                assert_eq!((line.id.as_str(), line.mine), ("7", own));
+            }
+        }
+        let line = shown(false, FileState::Saved(Some("notes (2).txt".into())));
+        assert_eq!(line.detail, "2.0 MB, saved as notes (2).txt");
+        let [mine, theirs] = [true, false].map(|own| shown(own, FileState::Unconfirmed(None)).note);
+        assert!(mine.contains("may have arrived") && theirs.contains("may be in your folder"));
+        assert!(shown(true, FileState::Waiting).moving);
+        // Only my newest message carries the mark, whatever it is.
+        let text = Row {
+            id: RowId(8),
+            at: None,
+            body: Body::Mine("Here".into(), Delivery::Delivered),
+        };
+        let both = lines(
+            &[row(true, FileState::Saved(None)), text],
+            NOW,
+            &chrono::Utc,
+        );
+        assert_eq!(
+            (both[0].mark.as_str(), both[1].mark.as_str()),
+            ("", "delivered")
+        );
+    }
+
+    #[test]
+    fn progress_never_leaves_the_bar() {
+        let name = FileName::new("a").unwrap();
+        for (written, size, part) in [(0, 0, 1.0), (5, 0, 1.0), (1, 4, 0.25), (9, 4, 1.0)] {
+            assert_eq!(
+                file(true, &name, size, &FileState::Transferring(written)).part,
+                part
+            );
+        }
     }
 }

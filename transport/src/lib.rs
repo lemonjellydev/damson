@@ -1,4 +1,4 @@
-//! Blocking pairing and message exchange over authenticated connections.
+//! Pairing and message exchange over authenticated connections.
 //!
 //! Use [`pairing`] to establish an in-memory contact with a temporary
 //! invitation. Use [`Session::reconnect`] or [`Session::reconnect_relayed`]
@@ -69,6 +69,7 @@ struct Attempt {
 struct Pending {
     peer: PeerId,
     attempts: HashMap<u128, Attempt>,
+    reading: Option<Instant>,
 }
 
 impl Pending {
@@ -76,6 +77,7 @@ impl Pending {
         Self {
             peer,
             attempts: HashMap::new(),
+            reading: None,
         }
     }
 
@@ -83,7 +85,13 @@ impl Pending {
         self.attempts
             .values()
             .map(|a| a.deadline)
+            .chain(self.reading)
             .fold(deadline, Instant::min)
+    }
+
+    fn expired(&self) -> bool {
+        let now = Instant::now();
+        self.reading.is_some_and(|t| now >= t) || self.attempts.values().any(|a| now >= a.deadline)
     }
 
     fn start<E>(
@@ -160,6 +168,7 @@ pub struct SavedPeer<'a> {
 pub struct Session {
     link: Option<tls::Link>,
     pending: Pending,
+    decoder: damson_core::frame::Decoder,
     files: Option<files::Files>,
 }
 
@@ -179,6 +188,7 @@ impl Session {
         Ok(Self {
             link: Some(link),
             pending: Pending::new(peer),
+            decoder: Default::default(),
             files: None,
         })
     }
@@ -276,12 +286,7 @@ impl Session {
         let limit = self.pending.limit(until);
         let link = self.link.as_mut().ok_or(io::ErrorKind::NotConnected)?;
         let result = link.wait_readable(limit);
-        if self
-            .pending
-            .attempts
-            .values()
-            .any(|a| Instant::now() >= a.deadline)
-        {
+        if self.pending.expired() {
             self.link.take();
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -294,17 +299,45 @@ impl Session {
     /// Poll without sleeping. A positive result can also indicate a closed
     /// socket. Read one event with its own deadline to distinguish these.
     pub fn readable_now(&mut self) -> io::Result<bool> {
-        if self
-            .pending
-            .attempts
-            .values()
-            .any(|a| Instant::now() >= a.deadline)
-        {
+        if self.pending.expired() {
             self.link.take();
             return Err(io::ErrorKind::TimedOut.into());
         }
         let link = self.link.as_mut().ok_or(io::ErrorKind::NotConnected)?;
         Ok(!link.waiting())
+    }
+
+    /// Read at most one event from available input. A partial TLS record or
+    /// frame stays with this session. Poll again even when the stream goes
+    /// quiet so the initial absolute deadline can expire. A quiet connection
+    /// with no frame in progress does not start a deadline.
+    ///
+    /// Disk writes and outgoing replies still run on the calling thread.
+    pub fn poll_event<H: History>(
+        &mut self,
+        deadline: Instant,
+        store: &mut H,
+    ) -> Result<Option<Event>, ReceiveError<H::Error>> {
+        if !self
+            .readable_now()
+            .map_err(|e| ReceiveError::Closed(e.kind()))?
+        {
+            return Ok(None);
+        }
+        let limit = self.pending.limit(deadline);
+        self.pending.reading = Some(limit);
+        let link = self
+            .link
+            .as_mut()
+            .ok_or(ReceiveError::Closed(io::ErrorKind::NotConnected))?;
+        let frame = link.poll_frame(&mut self.decoder, limit).map_err(|e| {
+            self.link.take();
+            ReceiveError::Closed(e.kind())
+        })?;
+        match frame {
+            None => Ok(None),
+            Some(frame) => self.handle_frame(frame, limit, store).map(Some),
+        }
     }
 
     /// Read one event. Use the same profile store as for sends. A failed
@@ -322,11 +355,21 @@ impl Session {
             .as_mut()
             .ok_or(ReceiveError::Closed(io::ErrorKind::NotConnected))?;
         let frame = link
-            .read(limit, |mut r| Frame::read_from(&mut r))
+            .read(limit, |mut r| self.decoder.read(&mut r))
             .map_err(|e| {
                 self.link.take();
                 ReceiveError::Closed(e.kind())
             })?;
+        self.handle_frame(frame, limit, store)
+    }
+
+    fn handle_frame<H: History>(
+        &mut self,
+        frame: Frame,
+        limit: Instant,
+        store: &mut H,
+    ) -> Result<Event, ReceiveError<H::Error>> {
+        self.pending.reading = None;
         match frame {
             Frame::File { id, packet } => self
                 .receive_packet(id, packet, limit)

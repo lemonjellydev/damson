@@ -950,6 +950,7 @@ impl Session {
         Ok(Self {
             link: Some(link),
             pending: crate::Pending::new(peer),
+            decoder: Default::default(),
             files: Some(crate::files::Files::default()),
         })
     }

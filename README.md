@@ -1,7 +1,7 @@
 # Damson
 
-Damson is a desktop messenger. The prototype supports private text
-conversations between profiles on one computer without a hosted account.
+Damson is a desktop messenger. The prototype lets profiles on one computer
+exchange encrypted messages and files without a hosted account.
 
 ## Desktop app
 
@@ -53,6 +53,24 @@ the other app saved the message and this app saved its receipt.
 If confirmation is missing, the message may have arrived. Reconnecting
 does not send it again.
 
+### Files
+
+Drop a single file into a chat and press **Send** to offer it. Each file
+can be up to 100 MB. The other person sees the name and size before
+deciding whether to save it. A file and its accompanying text have
+separate delivery confirmations.
+
+**Save** writes an ordinary, unencrypted copy to Downloads. If a file
+with that name already exists, Damson tries a numbered name. The folder
+must support hard links and the system's download marker. Damson never
+opens a download for you. Only open files you trust.
+
+Both people must stay connected during the transfer. Reconnecting does
+not resume it. If the sender sees no confirmation, the recipient may
+still have a copy. File history records the original name, size and
+outcome. It cannot restore a deleted file. The first file record upgrades
+older history so earlier versions of Damson cannot open it.
+
 ## Messaging core
 
 [`damson-core`](src/lib.rs) tracks outgoing messages, matches delivery
@@ -86,8 +104,10 @@ request starts, sending it again requires a new user action.
 
 Profile sessions also support file offers up to 100 MB. The recipient
 must accept before content is sent. A file receipt follows a successful
-save. Transfers end when the connection closes. The desktop app currently
-declines file offers. Both peers need the same invitation and chat protocol.
+save. Transfers end when the connection closes. Both peers need the same
+invitation and chat protocol. `Session::poll_event` keeps incomplete input
+between calls so a slow sender can share a worker with other chats.
+Storage and outgoing writes can still block.
 
 The transport library can reconnect saved profiles over a loopback socket
 or an approved relay stream. Both require the public key and shared secret

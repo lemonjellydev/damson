@@ -2,6 +2,8 @@
 //! exchanges bounded commands and events without blocking on storage or I/O.
 mod delivery;
 mod drafts;
+mod files;
+pub(crate) use files::measure;
 #[cfg(not(windows))]
 mod keychain;
 #[cfg(windows)]
@@ -9,7 +11,14 @@ mod win32;
 #[cfg(windows)]
 use win32::keys as keychain;
 #[cfg(windows)]
-pub(crate) use win32::window_error;
+pub(crate) use win32::{downloads, window_error};
+
+/// Where the browser puts files.
+#[cfg(not(windows))]
+pub(crate) fn downloads() -> Option<std::path::PathBuf> {
+    let home = std::env::home_dir().filter(|home| home.is_absolute())?;
+    Some(home.join("Downloads"))
+}
 mod network;
 mod profile;
 mod search;
@@ -173,16 +182,22 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
                     }
                 }
                 worker.finish_drafts();
+                worker.finish_files();
                 break;
             }
             Err(RecvTimeoutError::Disconnected) => {
                 worker.finish_drafts();
+                worker.finish_files();
                 break;
             }
             Ok(ask) => worker.command(ask),
             Err(RecvTimeoutError::Timeout) => {}
         }
+        let disk = worker.poll_files();
         delay = worker.poll();
+        if disk {
+            delay = delay.min(Duration::from_millis(2));
+        }
         if worker.advance_search() {
             delay = Duration::ZERO;
         }
@@ -198,6 +213,7 @@ struct ReceiveFailure {
 }
 
 struct Talk {
+    files: files::Transfers,
     session: Option<Session>,
     listener: Option<Offer>,
     dial: Option<Dial>,
@@ -241,6 +257,7 @@ impl Talk {
 
     fn new() -> Self {
         Self {
+            files: files::Transfers::default(),
             session: None,
             listener: None,
             dial: None,
@@ -311,6 +328,9 @@ impl Worker<'_> {
             | Ask::Search { chat: id, .. }
             | Ask::KeepDraft { chat: id, .. }
             | Ask::Send { chat: id, .. }
+            | Ask::SendFile { chat: id, .. }
+            | Ask::StopFile { chat: id, .. }
+            | Ask::AnswerFile { chat: id, .. }
             | Ask::Seen { chat: id, .. }
             | Ask::Verify { chat: id, .. } => Some(*id),
             _ => None,
@@ -334,6 +354,15 @@ impl Worker<'_> {
                         });
                         return;
                     }
+                    Ask::SendFile { chat, ticket, .. } => {
+                        self.out.emit(Tell::FileRefused {
+                            chat,
+                            ticket,
+                            why: FileProblem::NotConnected,
+                        });
+                        return;
+                    }
+                    Ask::AnswerFile { .. } | Ask::StopFile { .. } => return,
                     Ask::Send { chat, ticket, .. } => {
                         self.out.emit(Tell::Refused {
                             chat,
@@ -370,6 +399,13 @@ impl Worker<'_> {
                 });
             }
             Ask::Search { chat, ticket, text } => self.start_search(chat, ticket, text),
+            Ask::SendFile { chat, ticket, path } => self.select_file(chat, ticket, path),
+            Ask::AnswerFile {
+                chat,
+                offer,
+                answer,
+            } => self.answer_file(chat, offer, answer),
+            Ask::StopFile { chat, row } => self.stop_file(chat, row),
             Ask::SetAppearance { ticket, value } => {
                 let result = self.profile.set_appearance(value);
                 self.out.emit(Tell::AppearanceSaved { ticket, result });

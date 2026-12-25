@@ -352,17 +352,71 @@ impl Link {
         Ok(value)
     }
 
+    /// Drain buffered plaintext first. Limit the number of socket operations
+    /// so even a stream of TLS control records must yield to other sessions.
+    pub(super) fn poll_frame(
+        &mut self,
+        decoder: &mut damson_core::frame::Decoder,
+        deadline: Instant,
+    ) -> io::Result<Option<damson_core::frame::Frame>> {
+        self.socket.deadline = deadline;
+        let mut budget = 8;
+        loop {
+            self.socket.remaining()?;
+            match decoder.read(&mut self.tls.reader()) {
+                Ok(frame) => {
+                    self.socket.remaining()?;
+                    return Ok(Some(frame));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+            if budget == 0 {
+                return Ok(None);
+            }
+            budget -= 1;
+            let read = match &mut self.socket.stream {
+                Wire::Local(tcp) => {
+                    tcp.set_nonblocking(true)?;
+                    let result = self.tls.read_tls(tcp);
+                    tcp.set_nonblocking(false)?;
+                    result
+                }
+                Wire::Relay(relay) => {
+                    if !relay.readable(None)? {
+                        return Ok(None);
+                    }
+                    self.tls.read_tls(&mut self.socket)
+                }
+            };
+            match read {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+            self.tls.process_new_packets().map_err(|_| refused())?;
+            self.flush_records()?;
+        }
+    }
+
+    fn flush_records(&mut self) -> io::Result<()> {
+        while self.tls.wants_write() {
+            if self.tls.write_tls(&mut self.socket)? == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn write(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<()> {
         self.socket.deadline = deadline;
         self.socket.remaining()?;
         // A maximum-length frame with its header exceeds rustls's default buffer.
         for chunk in bytes.chunks(16 * 1024) {
             self.tls.writer().write_all(chunk)?;
-            while self.tls.wants_write() {
-                if self.tls.write_tls(&mut self.socket)? == 0 {
-                    return Err(io::ErrorKind::WriteZero.into());
-                }
-            }
+            self.flush_records()?;
         }
         self.socket.remaining()?;
         Ok(())

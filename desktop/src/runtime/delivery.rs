@@ -61,24 +61,16 @@ pub(super) fn body(entry: Entry, sending: bool) -> Body {
     let text = match entry.content {
         Content::Text(text) => text,
         Content::File(file) => {
-            let state = match (entry.key, file.status) {
-                (_, FileStatus::Stopped) => "File transfer stopped",
-                (Key::Incoming(_), FileStatus::Complete) => "File saved",
-                (Key::Incoming(_), FileStatus::Unconfirmed) => "File save unconfirmed",
-                (Key::Outgoing(_), FileStatus::Complete) => "File delivered",
-                (Key::Outgoing(_), FileStatus::Unconfirmed) => "File delivery unconfirmed",
+            let state = match file.status {
+                FileStatus::Stopped => FileState::Stopped(None),
+                FileStatus::Complete => FileState::Saved(None),
+                FileStatus::Unconfirmed => FileState::Unconfirmed(None),
             };
-            let text = format!("{state} · {} bytes\n{}", file.size, file.name.as_str());
-            return match entry.key {
-                Key::Incoming(_) => Body::Theirs(text),
-                Key::Outgoing(_) => Body::Mine(
-                    text,
-                    if file.status == FileStatus::Complete {
-                        Delivery::Delivered
-                    } else {
-                        Delivery::Unconfirmed
-                    },
-                ),
+            return Body::File {
+                mine: matches!(entry.key, Key::Outgoing(_)),
+                name: file.name,
+                size: file.size,
+                state,
             };
         }
     };
@@ -121,6 +113,11 @@ impl Worker<'_> {
                     .rows
                     .into_iter()
                     .map(|(pos, entry)| {
+                        if entry.is_ok()
+                            && let Some(live) = t.files.live_row(RowId(pos))
+                        {
+                            return live;
+                        }
                         let body = entry
                             .map(|e| {
                                 let sending = t.sending.contains(&e.key);
@@ -193,11 +190,18 @@ impl Worker<'_> {
             return;
         }
         self.talks[i].saved = None;
+        // A text can be queued behind one full file window on this stream.
+        // File progress can never extend the absolute receipt deadline.
+        let limit = if self.talks[i].files.queued_bytes() {
+            45
+        } else {
+            5
+        };
         let Some(session) = &mut self.talks[i].session else {
             refuse(Problem::NotConnected);
             return;
         };
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + Duration::from_secs(limit);
         let result = session.send(text.clone(), until, &mut self.profile.history);
         match result {
             Ok(key) => {
@@ -303,39 +307,31 @@ impl Worker<'_> {
 
     pub(super) fn receive(&mut self, i: usize) -> bool {
         let chat = ChatId(i as u64);
+        // A 16 KiB piece can span many polls. The session keeps the first
+        // deadline, so later traffic cannot keep an incomplete frame alive.
+        let limit = if self.talks[i].files.queued_bytes() {
+            Instant::now() + Duration::from_secs(12)
+        } else {
+            deadline()
+        };
         let Some(session) = self.talks[i].session.as_mut() else {
             return false;
         };
-        match session.readable_now() {
-            Ok(false) => return false,
-            Err(_) => {
-                self.disconnect(i);
-                return true;
-            }
-            Ok(true) => {}
-        }
-        match session.next_event(deadline(), &mut self.profile.history) {
-            Ok(Event::Received { key, is_new }) => {
+        match session.poll_event(limit, &mut self.profile.history) {
+            Ok(None) => return false,
+            Ok(Some(Event::Received { key, is_new })) => {
                 let key = Key::Incoming(key);
                 if self.refresh(chat, key, is_new) {
                     self.received_row(chat, key, is_new);
                 }
             }
-            Ok(Event::Delivered(key)) => {
+            Ok(Some(Event::Delivered(key))) => {
                 let key = Key::Outgoing(key);
                 self.talks[i].sending.remove(&key);
                 self.refresh(chat, key, false);
             }
-            Ok(Event::File(damson_transport::FileEvent::Offered { file, .. })) => {
-                if session.refuse_file(file, deadline()).is_err() {
-                    self.disconnect(i);
-                }
-            }
-            Ok(Event::File(
-                damson_transport::FileEvent::Stopping | damson_transport::FileEvent::Stopped(_),
-            )) => {}
-            Ok(Event::File(_)) => self.disconnect(i),
-            Ok(Event::IgnoredReceipt) => {}
+            Ok(Some(Event::File(event))) => self.file_event(chat, event),
+            Ok(Some(Event::IgnoredReceipt)) => {}
             Err(ReceiveError::Closed(_)) => self.disconnect(i),
             Err(ReceiveError::ReceiptLost(key, _)) => {
                 self.refresh(chat, Key::Incoming(key), true);
@@ -377,6 +373,7 @@ impl Worker<'_> {
             return;
         };
         t.sending.clear();
+        self.disconnect_files(i);
         for key in session.finish() {
             self.refresh(ChatId(i as u64), Key::Outgoing(key), false);
         }

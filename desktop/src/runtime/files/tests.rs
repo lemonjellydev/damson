@@ -1,0 +1,463 @@
+use super::super::vault::{Secret, hex, private_directory};
+use super::*;
+use damson_core::{
+    history::{Content, FileStatus, History},
+    sqlite::EncryptedRecords,
+};
+use damson_transport::{Event, Identity, Role};
+use std::fs;
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+
+const PEER: PeerId = PeerId(7);
+const CHAT: ChatId = ChatId(0);
+
+struct Folder(PathBuf);
+impl Folder {
+    fn new() -> Self {
+        let folder = std::env::temp_dir().join(hex(&random::<16>().unwrap()));
+        private_directory(&folder, true).unwrap();
+        Self(folder.canonicalize().unwrap())
+    }
+    fn count(&self) -> usize {
+        fs::read_dir(&self.0).unwrap().count()
+    }
+}
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Side {
+    files: Transfers,
+    session: Option<Session>,
+    store: Store,
+    root: Folder,
+    key: Secret,
+    out: Output,
+    events: Receiver<Tell>,
+    last: Option<RowId>,
+    counter: u64,
+    texts: usize,
+}
+fn profile(name: &str) -> Identity {
+    use aws_lc_rs::signature::{ML_DSA_65_SIGNING, PqdsaKeyPair};
+    let pair = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+    let data = pair.to_pkcs8v1().unwrap();
+    Identity::from_pkcs8(data.as_ref(), name).unwrap()
+}
+fn pair() -> (Side, Side) {
+    let a = profile("North");
+    let b = profile("South");
+    let secret = random::<32>().unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let client =
+        TcpStream::connect_timeout(&listener.local_addr().unwrap(), Duration::from_secs(2))
+            .unwrap();
+    let server = listener.accept().unwrap().0;
+    let (a, b) = thread::scope(|scope| {
+        let job = scope.spawn(|| {
+            Session::reconnect(
+                client,
+                Role::Client,
+                &a,
+                PEER,
+                b.public_key(),
+                &secret,
+                until(),
+            )
+            .unwrap()
+        });
+        let other = Session::reconnect(
+            server,
+            Role::Server,
+            &b,
+            PEER,
+            a.public_key(),
+            &secret,
+            until(),
+        )
+        .unwrap();
+        (job.join().unwrap(), other)
+    });
+    (Side::new(a), Side::new(b))
+}
+impl Side {
+    fn new(session: Session) -> Self {
+        let root = Folder::new();
+        let key = Secret::new(random().unwrap());
+        let store = Store::create(
+            &root.0.join("history"),
+            EncryptedRecords::new(&key).unwrap(),
+        )
+        .unwrap();
+        let (events, rx) = mpsc::sync_channel(256);
+        let out = Output {
+            events,
+            wake: Box::new(|| {}),
+        };
+        Self {
+            files: Transfers::default(),
+            session: Some(session),
+            store,
+            root,
+            key,
+            out,
+            events: rx,
+            last: None,
+            counter: 0,
+            texts: 0,
+        }
+    }
+    fn run(&mut self, act: impl FnOnce(&mut Transfers, &mut Context) -> ConnectionResult) {
+        let mut c = Context {
+            chat: CHAT,
+            peer: PEER,
+            root: &self.root.0,
+            session: self.session.as_mut(),
+            store: &mut self.store,
+            last: &mut self.last,
+            counter: &mut self.counter,
+            out: &self.out,
+        };
+        if act(&mut self.files, &mut c).is_err() {
+            panic!("unexpected connection failure");
+        }
+    }
+    fn disconnect(&mut self) {
+        self.session.take();
+        self.run(|f, c| {
+            f.disconnected(c);
+            Ok(())
+        });
+    }
+    fn tick(&mut self) {
+        self.run(|f, c| f.poll(c));
+        if let Some(session) = &mut self.session
+            && let Some(event) = session.poll_event(until(), &mut self.store).unwrap()
+        {
+            match event {
+                Event::File(e) => self.run(|f, c| f.network(c, e)),
+                Event::Delivered(_) | Event::Received { is_new: true, .. } => self.texts += 1,
+                _ => panic!("unexpected receipt"),
+            }
+        }
+    }
+    fn send(&mut self, path: &Path) {
+        self.run(|f, c| {
+            f.select(c, Ticket(7), path.to_path_buf());
+            Ok(())
+        });
+    }
+    fn accept(&mut self, folder: &Path) {
+        let id = self.files.incoming.as_ref().unwrap().id;
+        self.run(|f, c| f.answer(c, id, FileAnswer::Save(folder.to_path_buf())));
+    }
+    fn ask(&mut self) -> OfferId {
+        let offer = self.files.incoming.as_ref().unwrap().id;
+        assert!(
+            self.events
+                .try_iter()
+                .any(|e| matches!(e,Tell::FileOffer{offer:id,..} if id==offer))
+        );
+        offer
+    }
+    fn reopen(&mut self) -> Vec<FileStatus> {
+        self.store = Store::open(
+            &self.root.0.join("history"),
+            EncryptedRecords::new(&self.key).unwrap(),
+        )
+        .unwrap();
+        self.store
+            .page(PEER, None)
+            .unwrap()
+            .entries
+            .into_iter()
+            .filter_map(|entry| match entry.unwrap().content {
+                Content::File(f) => Some(f.status),
+                _ => None,
+            })
+            .collect()
+    }
+    fn idle(&self) -> bool {
+        let f = &self.files;
+        !f.active()
+            && f.incoming.is_none()
+            && f.selecting.is_none()
+            && f.canceled.is_none()
+            && f.refused.is_none()
+    }
+}
+fn drive(a: &mut Side, b: &mut Side, until: impl Fn(&Side, &Side) -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !until(a, b) {
+        assert!(Instant::now() < end, "file event timed out");
+        a.tick();
+        b.tick();
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+fn all_done(a: &Side, b: &Side) -> bool {
+    a.idle() && b.idle()
+}
+
+#[test]
+fn simultaneous_files_need_acceptance_and_leave_confirmed_history() {
+    let (mut a, mut b) = pair();
+    let left = Folder::new();
+    let right = Folder::new();
+    let path = |f: &Folder| f.0.join("report.txt");
+    let one = vec![7u8; 256_111];
+    let two = vec![13u8; 99_103];
+    fs::write(path(&left), &one).unwrap();
+    fs::write(path(&right), &two).unwrap();
+    a.store.save_draft(PEER, "draft").unwrap();
+    a.send(&path(&left));
+    b.send(&path(&right));
+    drive(&mut a, &mut b, |a, b| {
+        a.files.incoming.is_some() && b.files.incoming.is_some()
+    });
+    for side in [&mut a, &mut b] {
+        let _ = side.ask();
+        assert_eq!(side.files.upload.as_ref().unwrap().sent, 0);
+        assert!(side.reopen() == [FileStatus::Unconfirmed]);
+    }
+    assert_eq!(a.store.draft(PEER).unwrap().as_deref(), Some("draft"));
+    a.accept(&left.0);
+    b.accept(&right.0);
+    drive(&mut a, &mut b, |a, b| {
+        a.files.upload.as_ref().is_some_and(|u| u.sent > 0)
+            && b.files.upload.as_ref().is_some_and(|u| u.sent > 0)
+    });
+    a.session
+        .as_mut()
+        .unwrap()
+        .send("also text".into(), until(), &mut a.store)
+        .unwrap();
+    drive(&mut a, &mut b, |a, b| {
+        all_done(a, b) && a.texts == 1 && b.texts == 1
+    });
+    for side in [&mut a, &mut b] {
+        assert!(side.reopen() == [FileStatus::Complete, FileStatus::Complete]);
+        assert!(side.events.try_iter().any(|e|matches!(e,Tell::Row{row:Row{body:Body::File{mine:false,state:FileState::Saved(Some(ref name)),..},..},..} if name=="report (2).txt")));
+    }
+    assert_eq!((left.count(), right.count()), (2, 2));
+    assert!(fs::read(path(&left)).unwrap() == one);
+    assert!(fs::read(path(&right)).unwrap() == two);
+    assert!(fs::read(left.0.join("report (2).txt")).unwrap() == two);
+    assert!(fs::read(right.0.join("report (2).txt")).unwrap() == one);
+}
+
+#[test]
+fn stale_clicks_cannot_accept_or_cancel_a_later_offer() {
+    let (mut a, mut b) = pair();
+    let source = Folder::new();
+    let out = Folder::new();
+    let path = source.0.join("empty");
+    fs::write(&path, []).unwrap();
+    a.send(&path);
+    drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+    let old = b.ask();
+    let row = a.last.unwrap();
+    b.run(|f, c| f.answer(c, old, FileAnswer::Decline));
+    drive(&mut a, &mut b, all_done);
+    a.send(&path);
+    drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+    assert!(b.ask() != old);
+    b.run(|f, c| f.answer(c, old, FileAnswer::Save(out.0.clone())));
+    a.run(|f, c| f.stop(c, row));
+    assert!(b.files.incoming.as_ref().unwrap().preparing.is_none());
+    assert!(b.reopen().is_empty() && out.count() == 0);
+    b.accept(&out.0.join("missing"));
+    drive(&mut a, &mut b, |_, b| {
+        b.files.incoming.as_ref().unwrap().preparing.is_none()
+    });
+    assert!(b.events.try_iter().any(|e| matches!(
+        e,
+        Tell::FileNotSaved {
+            why: FileProblem::Folder,
+            ..
+        }
+    )));
+    assert!(b.reopen().is_empty());
+    b.accept(&out.0);
+    drive(&mut a, &mut b, all_done);
+    assert!(a.reopen() == [FileStatus::Stopped, FileStatus::Complete]);
+    assert!(b.reopen() == [FileStatus::Complete]);
+    assert!(fs::read(out.0.join("empty")).unwrap().is_empty());
+}
+
+#[test]
+fn cancel_or_disconnect_before_the_end_never_publishes() {
+    for stop in 0..3 {
+        let (mut a, mut b) = pair();
+        let source = Folder::new();
+        let out = Folder::new();
+        let path = source.0.join("file");
+        fs::write(&path, vec![42; 234_567]).unwrap();
+        a.send(&path);
+        drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+        b.accept(&out.0);
+        drive(&mut a, &mut b, |a, _| {
+            a.files.upload.as_ref().unwrap().written > 0
+        });
+        match stop {
+            0 => a.run(|f, c| f.stop(c, c.last.unwrap())),
+            1 => b.run(|f, c| f.stop(c, c.last.unwrap())),
+            _ => {
+                a.disconnect();
+                b.disconnect();
+            }
+        }
+        drive(&mut a, &mut b, all_done);
+        assert!(a.reopen() == [FileStatus::Stopped]);
+        assert!(b.reopen() == [FileStatus::Stopped]);
+        assert_eq!(out.count(), 0);
+    }
+}
+
+#[test]
+fn disconnect_after_complete_keeps_the_file_but_cannot_deliver_a_receipt() {
+    let (mut a, mut b) = pair();
+    let source = Folder::new();
+    let out = Folder::new();
+    let path = source.0.join("file");
+    fs::write(&path, b"complete file").unwrap();
+    a.send(&path);
+    drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+    b.accept(&out.0);
+    drive(&mut a, &mut b, |_, b| {
+        b.files
+            .download
+            .as_ref()
+            .is_some_and(|d| d.receipt.state == FileState::Finishing)
+    });
+    b.run(|f, c| f.stop(c, c.last.unwrap()));
+    a.disconnect();
+    b.disconnect();
+    drive(&mut a, &mut b, all_done);
+    assert!(a.reopen() == [FileStatus::Unconfirmed]);
+    assert!(b.reopen() == [FileStatus::Complete]);
+    assert_eq!(fs::read(out.0.join("file")).unwrap(), b"complete file");
+}
+
+#[test]
+fn source_changes_during_consent_stop_the_transfer() {
+    let (mut a, mut b) = pair();
+    let source = Folder::new();
+    let out = Folder::new();
+    let path = source.0.join("file");
+    fs::write(&path, b"original").unwrap();
+    a.send(&path);
+    drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+    fs::write(&path, b"changed").unwrap();
+    b.accept(&out.0);
+    drive(&mut a, &mut b, all_done);
+    assert!(a.reopen() == [FileStatus::Stopped]);
+    assert!(b.reopen() == [FileStatus::Stopped]);
+    assert_eq!(out.count(), 0);
+}
+
+#[test]
+fn a_private_or_oversized_source_is_refused_before_any_offer() {
+    let (mut a, mut b) = pair();
+    let folder = Folder::new();
+    let path = folder.0.join("large");
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(damson_core::file::MAX_FILE_BYTES + 1)
+        .unwrap();
+    let inside = a.root.0.join("private");
+    fs::write(&inside, []).unwrap();
+    for (p, expected) in [
+        (&path, FileProblem::TooLarge),
+        (&inside, FileProblem::NotAFile),
+        (&folder.0, FileProblem::NotAFile),
+    ] {
+        a.send(p);
+        drive(&mut a, &mut b, all_done);
+        assert!(
+            a.events
+                .try_iter()
+                .any(|e| matches!(e,Tell::FileRefused{why,..} if why==expected))
+        );
+    }
+    assert!(b.events.try_recv().is_err());
+    assert!(a.reopen().is_empty() && b.reopen().is_empty());
+}
+
+#[test]
+fn closing_immediately_after_save_waits_for_the_scratch_file() {
+    let (mut a, mut b) = pair();
+    let source = Folder::new();
+    let out = Folder::new();
+    let path = source.0.join("file");
+    fs::write(&path, b"example").unwrap();
+    a.send(&path);
+    drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+    b.accept(&out.0);
+    // Deliberately skip the poll that would accept the file on the wire.
+    b.disconnect();
+    assert!(b.files.disk_active());
+    let limit = until();
+    while b.files.disk_active() {
+        assert!(Instant::now() < limit);
+        b.tick();
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(out.count(), 0);
+    assert!(b.reopen().is_empty());
+}
+
+#[test]
+fn rapid_offers_are_limited_before_sending_or_recording() {
+    let (mut a, mut b) = pair();
+    let source = Folder::new();
+    let path = source.0.join("example");
+    fs::write(&path, []).unwrap();
+    for _ in 0..OFFER_LIMIT {
+        a.send(&path);
+        drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+        let id = b.ask();
+        b.run(|f, c| f.answer(c, id, FileAnswer::Decline));
+        drive(&mut a, &mut b, all_done);
+    }
+    a.send(&path);
+    assert!(a.events.try_iter().any(|e| matches!(
+        e,
+        Tell::FileRefused {
+            why: FileProblem::Busy,
+            ..
+        }
+    )));
+    assert!(a.idle() && b.idle());
+    assert_eq!(a.reopen().len(), OFFER_LIMIT);
+    assert!(b.reopen().is_empty());
+}
+
+#[test]
+fn text_can_wait_for_queued_bytes_until_stop_is_acknowledged() {
+    for cancel_at_sender in [true, false] {
+        let (mut a, mut b) = pair();
+        let source = Folder::new();
+        let out = Folder::new();
+        let path = source.0.join("file");
+        fs::write(&path, vec![8; 100_000]).unwrap();
+        a.send(&path);
+        drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+        assert!(!a.files.queued_bytes());
+        b.accept(&out.0);
+        drive(&mut a, &mut b, |a, _| {
+            a.files.upload.as_ref().is_some_and(|u| u.sent > 0)
+        });
+        assert!(a.files.queued_bytes() && b.files.queued_bytes());
+        let side = if cancel_at_sender { &mut a } else { &mut b };
+        side.run(|f, c| f.stop(c, c.last.unwrap()));
+        assert!(side.files.queued_bytes());
+        drive(&mut a, &mut b, all_done);
+        assert!(!a.files.queued_bytes() && !b.files.queued_bytes());
+        assert_eq!(out.count(), 0);
+    }
+}

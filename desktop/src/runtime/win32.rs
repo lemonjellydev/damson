@@ -21,7 +21,9 @@ use windows_sys::Win32::{
         MOVEFILE_WRITE_THROUGH, MoveFileExW,
     },
     System::{Com::CoTaskMemFree, WindowsProgramming::DRIVE_FIXED},
-    UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath},
+    UI::Shell::{
+        FOLDERID_Downloads, FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
+    },
 };
 
 pub(crate) fn window_error() {
@@ -39,16 +41,21 @@ pub(crate) fn window_error() {
 }
 
 pub(super) fn root() -> Option<PathBuf> {
+    let path = folder(&FOLDERID_LocalAppData)?;
+    local_folder(&path).then(|| path.join("Damson"))
+}
+
+/// Where the browser puts files. It can be on any disk.
+pub(crate) fn downloads() -> Option<PathBuf> {
+    folder(&FOLDERID_Downloads)
+}
+
+fn folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
     let mut name = null_mut();
     // SAFETY: The current user's folder is returned as a task-allocated,
     // NUL-terminated UTF-16 path. Release it even when the lookup fails.
     unsafe {
-        let result = SHGetKnownFolderPath(
-            &FOLDERID_LocalAppData,
-            KF_FLAG_DONT_VERIFY as u32,
-            null_mut(),
-            &mut name,
-        );
+        let result = SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY as u32, null_mut(), &mut name);
         if name.is_null() {
             return None;
         }
@@ -60,16 +67,16 @@ pub(super) fn root() -> Option<PathBuf> {
             None
         };
         CoTaskMemFree(name.cast());
-        path.filter(|p| local_folder(p)).map(|p| p.join("Damson"))
+        path
     }
 }
 
-fn local_folder(path: &Path) -> bool {
+pub(super) fn local_folder(path: &Path) -> bool {
     use std::path::{Component, Prefix};
     let Some(Component::Prefix(prefix)) = path.components().next() else {
         return false;
     };
-    let Prefix::Disk(letter) = prefix.kind() else {
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
         return false;
     };
     let drive = [letter as u16, b':' as u16, b'\\' as u16, 0];
