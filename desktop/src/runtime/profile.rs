@@ -1608,6 +1608,81 @@ mod tests {
     }
 
     #[test]
+    fn asking_again_replaces_only_the_same_persons_request() {
+        use crate::link::{Answered, Request, RequestMatch};
+        use crate::runtime::Offer;
+        use damson_transport::pairing::{Code, Waiting};
+        use std::time::Duration;
+        let identity = |name| {
+            let key = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+            Identity::from_pkcs8(key.to_pkcs8v1().unwrap().as_ref(), name).unwrap()
+        };
+        let [host, friend, namesake] = ["Host", "Remote", "Remote"].map(identity);
+        let mut offer = Offer::new(&host).unwrap();
+        let code = offer.code().unwrap();
+        let until = Instant::now() + Duration::from_secs(8);
+        let mut next = 0;
+        // Every list that the window would get while this profile asks.
+        let mut ask = |offer: &mut Offer, profile: &Identity| -> (Waiting, Vec<Vec<Request>>) {
+            let code = Code::parse(&code).unwrap();
+            let mut opening = code.begin_request(profile, until).unwrap();
+            let mut shown = Vec::new();
+            loop {
+                assert!(Instant::now() < until);
+                if offer.poll(&mut next, &[]) {
+                    shown.push(offer.requests());
+                }
+                if let Some(waiting) = opening.poll() {
+                    return (waiting.unwrap(), shown);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let ids = |list: &[Request]| list.iter().map(|r| r.id).collect::<Vec<_>>();
+
+        let (mut stale, _) = ask(&mut offer, &friend);
+        let first = offer.requests()[0].id;
+        let (mut other, _) = ask(&mut offer, &namesake);
+        let both = offer.requests();
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].name, both[1].name);
+        let second = both[1].id;
+
+        // The first request is still open on both sides when the same person asks again.
+        assert!(!stale.ready());
+        let (mut live, shown) = ask(&mut offer, &friend);
+        let now = offer.requests();
+        assert_eq!(now.len(), 2);
+        assert_eq!(now[0].id, second);
+        let third = now[1].id;
+        assert!(third != first && third != second);
+        assert!(now.iter().all(|r| r.known == RequestMatch::New));
+        // The window must never see the earlier request next to the one that replaced it.
+        assert_eq!(
+            shown.iter().map(|l| ids(l)).collect::<Vec<_>>(),
+            [ids(&now)]
+        );
+
+        // An answer to the earlier request must not reach either of the others.
+        for accept in [true, false] {
+            assert!(matches!(offer.answer(first, accept), Err(Answered::Gone)));
+        }
+        assert_eq!(ids(&offer.requests()), [second, third]);
+        while !stale.ready() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!other.ready() && !live.ready());
+
+        let key = friend.public_key().to_vec();
+        let accepted = std::thread::spawn(move || live.decision(until).unwrap().unwrap());
+        let contact = offer.answer(third, true).ok().unwrap();
+        assert!(contact.public_key() == key);
+        assert!(accepted.join().unwrap().public_key() == host.public_key());
+        assert!(other.decision(until).is_err());
+    }
+
+    #[test]
     fn closing_during_a_send_preserves_only_the_unsent_draft_on_reopen() {
         use crate::link::{Ask, Problem, Sending, Tell, Ticket};
         use crate::runtime::{Check, Output, Talk, Worker};

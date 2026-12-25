@@ -34,7 +34,7 @@ impl Link {
         {
             return Err(refused());
         }
-        let mut socket = TimedSocket::local(stream, deadline)?;
+        let mut socket = TimedSocket::new(stream, deadline)?;
         let cipher =
             RandomizedNonceKey::new(&AES_256_GCM_SIV, rendezvous).map_err(|_| refused())?;
         let mut offer = [0; OFFER_LEN];

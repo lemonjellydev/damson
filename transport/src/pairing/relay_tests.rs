@@ -1,0 +1,298 @@
+use super::*;
+use crate::tests::{profile, streams};
+use std::io::{Read, Write};
+
+const PAIR: [RelayRoute; 2] = [
+    RelayRoute {
+        number: 7,
+        endpoint: [1; 32],
+    },
+    RelayRoute {
+        number: 19,
+        endpoint: [2; 32],
+    },
+];
+
+struct TestStream(TcpStream, RelayRoute);
+
+impl RelayStream for TestStream {
+    fn route(&self) -> RelayRoute {
+        self.1
+    }
+    fn read_until(&mut self, data: &mut [u8], deadline: Instant) -> io::Result<usize> {
+        self.0.set_read_timeout(Some(
+            deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(timeout)?,
+        ))?;
+        self.0.read(data)
+    }
+    fn write_until(&mut self, data: &[u8], deadline: Instant) -> io::Result<usize> {
+        self.0.set_write_timeout(Some(
+            deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(timeout)?,
+        ))?;
+        self.0.write(data)
+    }
+    fn readable(&mut self, until: Option<Instant>) -> io::Result<bool> {
+        if let Some(deadline) = until {
+            self.0.set_read_timeout(Some(
+                deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or_else(timeout)?,
+            ))?;
+        } else {
+            self.0.set_nonblocking(true)?;
+        }
+        let result = self.0.peek(&mut [0]);
+        self.0.set_nonblocking(false)?;
+        match result {
+            Ok(_) => Ok(true),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn interrupt(&self) -> Box<dyn FnOnce() + Send> {
+        let stream = self.0.try_clone().unwrap();
+        Box::new(move || {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        })
+    }
+}
+
+fn ready(invite: &mut Invitation, opening: &mut Opening, until: Instant) -> io::Result<Waiting> {
+    let mut id = None;
+    loop {
+        if id.is_none() {
+            id = invite.poll_receive().transpose()?;
+        }
+        if let Some(wait) = opening.poll() {
+            let wait = wait?;
+            assert!(id == Some(wait.id()));
+            return Ok(wait);
+        }
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn send(
+    invite: &mut Invitation,
+    identity: &Identity,
+    index: usize,
+    until: Instant,
+) -> io::Result<Waiting> {
+    let code = RelayCode::parse(&invite.code()?, |pair| pair == PAIR)?;
+    let (incoming, outgoing) = streams()?;
+    invite.begin_relay_receive(TestStream(incoming, PAIR[index]), until)?;
+    let mut opening = code.begin_request(identity, TestStream(outgoing, PAIR[index]), until)?;
+    ready(invite, &mut opening, until)
+}
+
+#[test]
+fn retry_retires_only_the_previous_request_from_that_key() -> io::Result<()> {
+    let until = Instant::now() + REQUEST_TIMEOUT;
+    let mut invite = Invitation::create_relayed(&profile("North"), PAIR)?;
+    let person = profile("West");
+    let old = send(&mut invite, &person, 0, until)?;
+    let other = send(&mut invite, &profile("West"), 1, until)?;
+    let new = send(&mut invite, &person, 1, until)?;
+    assert!(old.id() != new.id());
+    assert!(invite.approve_pending(old.id(), until)?.is_none());
+    assert!(invite.pending().len() == 2);
+    assert!(invite.pending().contains(&new.id()));
+    assert!(invite.pending().contains(&other.id()));
+    assert!(old.decision(until).is_err());
+    invite.decline(new.id(), until)?;
+    assert!(new.decision(until)?.is_none());
+    invite.decline(other.id(), until)?;
+    assert!(other.decision(until)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn a_delayed_first_attempt_cannot_supersede_a_later_decision() -> io::Result<()> {
+    let until = Instant::now() + REQUEST_TIMEOUT;
+    let mut invite = Invitation::create_relayed(&profile("North"), PAIR)?;
+    let person = profile("South");
+    let (blocked, slow) = streams()?;
+    let code = RelayCode::parse(&invite.code()?, |pair| pair == PAIR)?;
+    invite.begin_relay_receive(TestStream(blocked, PAIR[0]), until)?;
+    let new = send(&mut invite, &person, 1, until)?;
+    invite.decline(new.id(), until)?;
+    assert!(new.decision(until)?.is_none());
+    let mut opening = code.begin_request(&person, TestStream(slow, PAIR[0]), until)?;
+    assert!(ready(&mut invite, &mut opening, until).is_err());
+    assert!(invite.pending().is_empty());
+    assert_eq!(invite.0.as_ref().unwrap().remaining, MAX_ATTEMPTS - 2);
+    Ok(())
+}
+
+#[test]
+fn malformed_or_unapproved_routes_never_become_local_codes() -> io::Result<()> {
+    let identity = profile("North");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let mut local = Invitation::create(&identity, &listener)?;
+    let mut relayed = Invitation::create_relayed(&identity, PAIR)?;
+    let code = relayed.code()?;
+    assert!(code.starts_with("04"));
+    assert_eq!(code.len(), 2 * RELAY_SIZE);
+    assert!(Code::parse(&code).is_err());
+    assert!(RelayCode::parse(&local.code()?, |_| true).is_err());
+    assert!(RelayCode::parse(&code, |_| false).is_err());
+    let RelayCode(Code(bytes)) = RelayCode::parse(&code, |_| true)?;
+    for index in [0, 1, 2] {
+        let mut bad = bytes.clone();
+        bad[index] = 0;
+        assert!(RelayCode::parse(&hex(&bad), |_| true).is_err());
+    }
+    for bad in [
+        format!("{code}00"),
+        code[2..].to_owned(),
+        format!("0X{}", &code[2..]),
+    ] {
+        assert!(RelayCode::parse(&bad, |_| true).is_err());
+    }
+    for route in [
+        RelayRoute {
+            number: PAIR[0].number,
+            ..PAIR[1]
+        },
+        RelayRoute {
+            endpoint: PAIR[0].endpoint,
+            ..PAIR[1]
+        },
+        RelayRoute {
+            endpoint: [0; 32],
+            ..PAIR[1]
+        },
+    ] {
+        assert!(Invitation::create_relayed(&identity, [PAIR[0], route]).is_err());
+    }
+    let (a, b) = streams()?;
+    let until = Instant::now() + REQUEST_TIMEOUT;
+    assert!(
+        local
+            .begin_relay_receive(TestStream(a, PAIR[0]), until)
+            .is_err()
+    );
+    assert!(relayed.begin_receive(b, until).is_err());
+    let (a, b) = streams()?;
+    let stale = RelayRoute {
+        number: PAIR[0].number,
+        endpoint: [9; 32],
+    };
+    assert!(
+        relayed
+            .begin_relay_receive(TestStream(a, stale), until)
+            .is_err()
+    );
+    assert!(
+        RelayCode::parse(&code, |r| r == PAIR)?
+            .begin_request(&identity, TestStream(b, stale), until)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_changed_backup_is_refused_even_on_the_original_primary() -> io::Result<()> {
+    let mut owner = Invitation::create_relayed(&profile("North"), PAIR)?;
+    let RelayCode(Code(mut raw)) = RelayCode::parse(&owner.code()?, |_| true)?;
+    raw[RELAY_SIZE - 1] ^= 1;
+    let code = RelayCode::parse(&hex(&raw), |_| true)?;
+    let until = Instant::now() + REQUEST_TIMEOUT;
+    let (a, b) = streams()?;
+    owner.begin_relay_receive(TestStream(a, PAIR[0]), until)?;
+    let mut request = code.begin_request(&profile("South"), TestStream(b, PAIR[0]), until)?;
+    assert!(ready(&mut owner, &mut request, until).is_err());
+    assert!(owner.pending().is_empty());
+    assert_eq!(owner.0.as_ref().unwrap().remaining, MAX_ATTEMPTS);
+    Ok(())
+}
+
+#[test]
+fn each_route_has_one_slot_and_both_expire_together() -> io::Result<()> {
+    let mut owner = Invitation::create_relayed(&profile("North"), PAIR)?;
+    let until = Instant::now() + REQUEST_TIMEOUT;
+    let mut clients = Vec::new();
+    for route in PAIR {
+        let (a, b) = streams()?;
+        clients.push(b);
+        owner.begin_relay_receive(TestStream(a, route), until)?;
+        let (extra, _peer) = streams()?;
+        assert_eq!(
+            owner
+                .begin_relay_receive(TestStream(extra, route), until)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+    owner.0.as_mut().unwrap().expires.left = Duration::ZERO;
+    assert!(!owner.is_active());
+    for mut client in clients {
+        client.set_read_timeout(Some(Duration::from_secs(1)))?;
+        assert_eq!(client.read(&mut [0])?, 0);
+    }
+    assert!(owner.code().is_err());
+    Ok(())
+}
+
+#[test]
+fn a_full_list_still_allows_the_same_person_to_replace_their_own_request() -> io::Result<()> {
+    let mut owner = Invitation::create_relayed(&profile("North"), PAIR)?;
+    let user = profile("South");
+    let until = Instant::now() + Duration::from_secs(12);
+    let stale = send(&mut owner, &user, 0, until)?;
+    let mut waiting = Vec::new();
+    for _ in 1..MAX_PENDING {
+        waiting.push(send(&mut owner, &profile("Other"), 1, until)?);
+    }
+    assert!(send(&mut owner, &profile("Stranger"), 1, until).is_err());
+    let next = send(&mut owner, &user, 1, until)?;
+    assert_eq!(owner.pending().len(), MAX_PENDING);
+    assert!(owner.approve_pending(stale.id(), until)?.is_none());
+    assert!(owner.pending().contains(&next.id()));
+    assert!(waiting.iter().all(|w| owner.pending().contains(&w.id())));
+    owner.revoke();
+    assert!(next.decision(until).is_err());
+    Ok(())
+}
+
+#[test]
+fn only_the_approved_route_can_start_a_chat() -> io::Result<()> {
+    let mut owner = Invitation::create_relayed(&profile("North"), PAIR)?;
+    let until = Instant::now() + REQUEST_TIMEOUT;
+    let other = send(&mut owner, &profile("West"), 0, until)?;
+    let guest = profile("South");
+    let selected = send(&mut owner, &guest, 1, until)?;
+    let id = selected.id();
+    let (a, mut b) = streams()?;
+    owner.begin_relay_receive(TestStream(a, PAIR[0]), until)?;
+    std::thread::scope(|scope| -> io::Result<()> {
+        let join = scope.spawn(move || -> io::Result<()> {
+            let contact = selected.decision(until)?.ok_or_else(refused)?;
+            assert_eq!(contact.name(), "North");
+            assert_eq!(contact.start_chat(PeerId(1), until)?.finish().count(), 0);
+            Ok(())
+        });
+        let contact = owner.approve(id, until)?;
+        assert!(contact.public_key() == guest.public_key());
+        assert!(!owner.is_active());
+        assert!(owner.approve_pending(other.id(), until)?.is_none());
+        assert!(other.decision(until).is_err());
+        b.set_read_timeout(Some(Duration::from_secs(1)))?;
+        assert_eq!(b.read(&mut [0])?, 0);
+        assert_eq!(contact.start_chat(PeerId(2), until)?.finish().count(), 0);
+        join.join().unwrap()
+    })
+}

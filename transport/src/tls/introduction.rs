@@ -6,6 +6,7 @@ use super::{
     Identity, Link, Role, SIGNATURE, client_connection, exact_peer, provider, refused,
     server_connection, validate,
 };
+use crate::stream::Wire;
 use ::aws_lc_rs::{
     digest,
     signature::{ML_DSA_65_SIGNING, PqdsaKeyPair},
@@ -25,7 +26,6 @@ use rustls::{
 };
 use rustls::{DistinguishedName, RootCertStore};
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -195,7 +195,7 @@ impl InvitationKey {
 
     pub(crate) fn accept(
         &self,
-        stream: TcpStream,
+        stream: impl Into<Wire>,
         deadline: Instant,
         raw: bool,
     ) -> io::Result<Link> {
@@ -212,7 +212,7 @@ impl InvitationKey {
 
     fn accept_with(
         &self,
-        stream: TcpStream,
+        stream: impl Into<Wire>,
         deadline: Instant,
         requester: RequesterTrust,
     ) -> io::Result<Link> {
@@ -361,7 +361,7 @@ impl ServerCertVerifier for Pin {
 }
 
 pub(crate) fn connect(
-    stream: TcpStream,
+    stream: impl Into<Wire>,
     pin: [u8; 32],
     profile: &Identity,
     deadline: Instant,
@@ -370,7 +370,7 @@ pub(crate) fn connect(
 }
 
 fn connect_with(
-    stream: TcpStream,
+    stream: impl Into<Wire>,
     pin: [u8; 32],
     profile: &Identity,
     deadline: Instant,
@@ -415,12 +415,7 @@ impl Link {
         {
             return false;
         }
-        let socket = &self.socket.stream;
-        if socket.set_nonblocking(true).is_err() {
-            return false;
-        }
-        let idle = matches!(socket.peek(&mut [0]),Err(e) if e.kind()==io::ErrorKind::WouldBlock);
-        socket.set_nonblocking(false).is_ok() && idle
+        self.socket.stream.idle()
     }
 
     pub(crate) fn request_id(&self) -> io::Result<[u8; 32]> {

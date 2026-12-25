@@ -103,29 +103,32 @@ impl Offer {
         self.requests.iter().map(|(r, _)| r.clone()).collect()
     }
     pub fn poll(&mut self, next: &mut u64, friends: &[Friend]) -> bool {
-        let count = self.requests.len();
-        let pending = self.invitation.pending();
-        self.requests.retain(|(_, id)| pending.contains(id));
+        let mut changed = false;
         if let Ok(id) = self.receive(|key| !blocked(friends, key))
             && let Some((name, key)) = self.invitation.requester(id)
         {
-            let Some((known, name)) = classify(name, key, friends) else {
+            if let Some((known, name)) = classify(name, key, friends) {
+                *next += 1;
+                self.requests.push((
+                    Request {
+                        id: RequestId(*next),
+                        known,
+                        name: name.to_owned(),
+                        at: now(),
+                    },
+                    id,
+                ));
+                changed = true;
+            } else {
                 self.invitation.dismiss(id);
-                return self.requests.len() != count;
-            };
-            *next += 1;
-            self.requests.push((
-                Request {
-                    id: RequestId(*next),
-                    known,
-                    name: name.to_owned(),
-                    at: now(),
-                },
-                id,
-            ));
-            return true;
+            }
         }
-        self.requests.len() != count
+        // Receiving can end an earlier request by the same person. Drop it
+        // before anyone sees both and takes them for two people.
+        let pending = self.invitation.pending();
+        let count = self.requests.len();
+        self.requests.retain(|(_, id)| pending.contains(id));
+        changed || self.requests.len() != count
     }
     // An old button press must never approve a request whose identity
     // warning has changed since the window was drawn.

@@ -1,4 +1,4 @@
-//! Blocking pairing and message exchange on loopback.
+//! Blocking pairing and message exchange over authenticated connections.
 //!
 //! Use [`pairing`] to establish an in-memory contact with a temporary
 //! invitation. Use [`Session::reconnect`] for saved profiles and
@@ -8,7 +8,10 @@
 //! authentication. Keep the same profile store for the entire session.
 
 pub mod pairing;
+mod stream;
 mod tls;
+
+pub use stream::RelayStream;
 
 pub use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 pub use tls::{Identity, Role};

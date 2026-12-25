@@ -1,8 +1,9 @@
-//! Full TLS handshakes for loopback pairing and chat.
+//! Full TLS handshakes for pairing and chat.
 
 mod introduction;
 pub(super) use introduction::{Comparison, InvitationKey, connect};
 
+use crate::stream::Wire;
 use rustls::client::Resumption;
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, aws_lc_rs};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -172,15 +173,18 @@ fn validate(tls: &Connection, protocol: &[u8]) -> io::Result<()> {
 // Reset the socket timeout to the remaining budget before every operation.
 // A slow trickle of partial records must not extend an absolute deadline.
 struct TimedSocket {
-    stream: TcpStream,
+    stream: Wire,
     deadline: Instant,
 }
 impl TimedSocket {
-    fn local(stream: TcpStream, deadline: Instant) -> io::Result<Self> {
-        if !stream.local_addr()?.ip().is_loopback() || !stream.peer_addr()?.ip().is_loopback() {
-            return Err(refused());
+    fn new(stream: impl Into<Wire>, deadline: Instant) -> io::Result<Self> {
+        let stream = stream.into();
+        if let Wire::Local(tcp) = &stream {
+            if !tcp.local_addr()?.ip().is_loopback() || !tcp.peer_addr()?.ip().is_loopback() {
+                return Err(refused());
+            }
+            tcp.set_nonblocking(false)?;
         }
-        stream.set_nonblocking(false)?;
         let socket = Self { stream, deadline };
         socket.remaining()?;
         Ok(socket)
@@ -193,23 +197,33 @@ impl TimedSocket {
             .ok_or_else(|| io::ErrorKind::TimedOut.into())
     }
 
-    fn read_with(
-        &mut self,
-        mut read: impl FnMut(&mut TcpStream) -> io::Result<usize>,
-    ) -> io::Result<usize> {
+    // A readiness check includes EOF. Never consume a partial TLS record.
+    fn read_or_peek(&mut self, data: &mut [u8], peek: bool) -> io::Result<usize> {
+        let read = |s: &mut TcpStream, buf: &mut [u8]| {
+            if peek { s.peek(buf) } else { s.read(buf) }
+        };
         loop {
-            let result = match self.stream.set_read_timeout(Some(self.remaining()?)) {
-                Ok(()) => read(&mut self.stream),
-                // After a reset, macOS can reject a timeout change while
-                // encrypted records are still waiting in the receive buffer.
-                // Only try an immediate read. Never reuse an earlier timeout.
-                Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
-                    self.stream.set_nonblocking(true)?;
-                    let result = read(&mut self.stream);
-                    self.stream.set_nonblocking(false)?;
-                    result
-                }
-                Err(e) => return Err(e),
+            let remaining = self.remaining()?;
+            let result = match &mut self.stream {
+                Wire::Relay(stream) if peek => match stream.readable(Some(self.deadline)) {
+                    Ok(true) => Ok(1),
+                    Ok(false) => Err(io::ErrorKind::TimedOut.into()),
+                    Err(error) => Err(error),
+                },
+                Wire::Relay(stream) => stream.read_until(data, self.deadline),
+                Wire::Local(stream) => match stream.set_read_timeout(Some(remaining)) {
+                    Ok(()) => read(stream, data),
+                    // After a reset, macOS can reject a timeout change while
+                    // encrypted records are still waiting in the receive buffer.
+                    // Only try an immediate read. Never reuse an earlier timeout.
+                    Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                        stream.set_nonblocking(true)?;
+                        let result = read(stream, data);
+                        stream.set_nonblocking(false)?;
+                        result
+                    }
+                    Err(e) => return Err(e),
+                },
             };
             match result {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -229,22 +243,29 @@ fn normalize_timeout(e: io::Error) -> io::Error {
 
 impl Read for TimedSocket {
     fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
-        self.read_with(|stream| stream.read(data))
+        self.read_or_peek(data, false)
     }
 }
 
 impl Write for TimedSocket {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         loop {
-            self.stream.set_write_timeout(Some(self.remaining()?))?;
-            match self.stream.write(data) {
+            let remaining = self.remaining()?;
+            let result = match &mut self.stream {
+                Wire::Relay(stream) => stream.write_until(data, self.deadline),
+                Wire::Local(stream) => {
+                    stream.set_write_timeout(Some(remaining))?;
+                    stream.write(data)
+                }
+            };
+            match result {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 other => return other.map_err(normalize_timeout),
             }
         }
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
+        self.remaining().map(|_| ())
     }
 }
 
@@ -289,12 +310,12 @@ impl Link {
     }
 
     fn handshake(
-        stream: TcpStream,
+        stream: impl Into<Wire>,
         mut tls: Connection,
         protocol: &[u8],
         deadline: Instant,
     ) -> io::Result<Self> {
-        let mut socket = TimedSocket::local(stream, deadline)?;
+        let mut socket = TimedSocket::new(stream, deadline)?;
         tls.complete_io(&mut socket)?;
         socket.remaining()?;
         validate(&tls, protocol)?;
@@ -309,7 +330,7 @@ impl Link {
         }
         // Peek without consuming a partial TLS record or starting a frame.
         self.socket.deadline = until;
-        match self.socket.read_with(|stream| stream.peek(&mut [0])) {
+        match self.socket.read_or_peek(&mut [0], true) {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(false),
             Err(e) => Err(e),
@@ -373,7 +394,7 @@ mod tests {
         drop(peer);
 
         let mut socket = TimedSocket {
-            stream,
+            stream: stream.into(),
             deadline: Instant::now() + timeout,
         };
         let mut received = [0];

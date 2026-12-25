@@ -67,14 +67,19 @@ still exposes record sizes, order and which records belong together.
 Schema 3 histories upgrade to schema 4 on the first saved draft.
 Versions before schema 3 are unsupported.
 
-## Local transport
+## Transport
 
 [`damson-transport`](transport/src/lib.rs) provides temporary invitations,
-mutual authentication and encrypted message exchange over loopback.
-Connections are limited to one computer. Each profile has an ML-DSA-65
+mutual authentication and encrypted message exchange. The desktop app
+connects profiles on one computer. Each profile has an ML-DSA-65
 signing key. The TLS 1.3 handshake requires X25519MLKEM768, and messages
 use AES-256-GCM. Pairing uses a fresh invitation key. The requester
 discloses a public key and display name to the inviter before approval.
+
+Applications can also supply a relay stream for a new invitation and its
+chat. The application must validate both relay operators and temporary
+endpoint keys. It can try the backup before sending a request. Once the
+request starts, sending it again requires a new user action.
 
 The transport library can reconnect saved profiles over an existing
 loopback socket. It requires the public key and shared secret saved during

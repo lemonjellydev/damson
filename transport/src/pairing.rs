@@ -1,11 +1,12 @@
-//! Temporary invitations for two profiles on one computer.
+//! Temporary invitations over loopback or a pair of selected relay endpoints.
 //!
 //! Parsing a code does no I/O. Only an explicit send starts a request. Run
 //! network operations on a worker and never log codes or comparison values.
 //! Treat pending requests as unverified. A forwarded code can reach anyone.
 
 use crate::{
-    CertificateDer, Identity, Role, Session,
+    CertificateDer, Identity, RelayStream, Role, Session,
+    stream::Wire,
     tls::{self, InvitationKey, Link},
 };
 use aws_lc_rs::{constant_time::verify_slices_are_equal, rand};
@@ -28,6 +29,8 @@ const APPROVED: u8 = 3;
 // Format version, loopback port, SHA-256 pin of the fresh invitation key, random secret.
 const VERSION: u8 = 1;
 const PROFILE_VERSION: u8 = 2;
+const RELAY_VERSION: u8 = 4;
+const RELAY_SIZE: usize = SIZE + 2 * 32;
 
 /// Single-line display names are labels, never identity checks.
 pub fn valid_name(name: &str) -> bool {
@@ -67,7 +70,51 @@ fn read_name(link: &mut Link, until: Instant) -> io::Result<String> {
     })
 }
 const SIZE: usize = 1 + 2 + 32 + 32;
-pub struct Code([u8; SIZE]);
+pub struct Code(Vec<u8>);
+
+/// One temporary endpoint. Numbers refer to entries in the application's
+/// trusted relay list. The code never supplies a network address.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RelayRoute {
+    pub number: u8,
+    pub endpoint: [u8; 32],
+}
+
+/// A distinct code type prevents treating an operator number as a TCP port.
+pub struct RelayCode(Code);
+
+impl RelayCode {
+    /// Validate the complete pair against the local operator list, including
+    /// endpoint key encoding and independent operators, before any lookup or dial.
+    pub fn parse(text: &str, approve: impl FnOnce([RelayRoute; 2]) -> bool) -> io::Result<Self> {
+        let code = Code::decode(text, RELAY_SIZE)?;
+        let routes = code.routes()?;
+        if !approve(routes) {
+            return Err(refused());
+        }
+        Ok(Self(code))
+    }
+
+    pub fn routes(&self) -> [RelayRoute; 2] {
+        self.0.routes().expect("validated relay invitation")
+    }
+
+    /// The caller owns route selection and must prevent direct addressing.
+    /// Use the chosen, already probed connection once. After starting this
+    /// operation, never automatically send the request on a second route.
+    pub fn begin_request(
+        self,
+        profile: &Identity,
+        stream: impl RelayStream,
+        deadline: Instant,
+    ) -> io::Result<Opening> {
+        if !self.routes().contains(&stream.route()) {
+            return Err(refused());
+        }
+        self.0
+            .begin(profile, deadline, Some(Wire::Relay(Box::new(stream))))
+    }
+}
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
@@ -97,7 +144,7 @@ pub struct Opening {
 
 enum OpeningState {
     Connecting,
-    Connected(TcpStream),
+    Connected(Box<dyn FnOnce() + Send>),
     Stopped,
 }
 
@@ -107,10 +154,10 @@ impl Opening {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        if let OpeningState::Connected(socket) =
+        if let OpeningState::Connected(interrupt) =
             std::mem::replace(&mut *state, OpeningState::Stopped)
         {
-            let _ = socket.shutdown(std::net::Shutdown::Both);
+            interrupt();
         }
     }
 
@@ -145,9 +192,15 @@ impl Drop for Opening {
 
 impl Code {
     fn new(port: u16, pin: [u8; 32]) -> io::Result<Self> {
-        let mut bytes = [0; SIZE];
-        bytes[0] = VERSION;
-        bytes[1..3].copy_from_slice(&port.to_be_bytes());
+        Self::header(VERSION, port.to_be_bytes(), pin)
+    }
+
+    // One TCP port or two operator numbers, followed by the pin and secret.
+    // Relay invitations append both temporary endpoint keys to this header.
+    fn header(version: u8, destination: [u8; 2], pin: [u8; 32]) -> io::Result<Self> {
+        let mut bytes = vec![0; SIZE];
+        bytes[0] = version;
+        bytes[1..3].copy_from_slice(&destination);
         bytes[3..35].copy_from_slice(&pin);
         rand::fill(&mut bytes[35..]).map_err(|_| refused())?;
         Ok(Self(bytes))
@@ -155,22 +208,48 @@ impl Code {
 
     /// Accept only the complete code emitted by this version. Drop it to decline.
     pub fn parse(text: &str) -> io::Result<Self> {
-        if text.len() != 2 * SIZE
+        let code = Self::decode(text, SIZE)?;
+        if !matches!(code.0[0], VERSION | PROFILE_VERSION) || code.port() == 0 {
+            return Err(invalid());
+        }
+        Ok(code)
+    }
+
+    fn decode(text: &str, size: usize) -> io::Result<Self> {
+        if text.len() != 2 * size
             || !text
                 .bytes()
                 .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
         {
             return Err(invalid());
         }
-        let mut bytes = [0; SIZE];
+        let mut bytes = vec![0; size];
         for (i, b) in bytes.iter_mut().enumerate() {
             *b = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).map_err(|_| invalid())?;
         }
-        let code = Self(bytes);
-        if !matches!(code.0[0], VERSION | PROFILE_VERSION) || code.port() == 0 {
+        Ok(Self(bytes))
+    }
+
+    fn routes(&self) -> io::Result<[RelayRoute; 2]> {
+        if self.0.len() != RELAY_SIZE || self.0[0] != RELAY_VERSION {
             return Err(invalid());
         }
-        Ok(code)
+        let route = |i: usize| -> io::Result<RelayRoute> {
+            let start = SIZE + i * 32;
+            let number = self.0[1 + i];
+            let endpoint = self.0[start..start + 32]
+                .try_into()
+                .map_err(|_| invalid())?;
+            if number == 0 || endpoint == [0; 32] {
+                return Err(invalid());
+            }
+            Ok(RelayRoute { number, endpoint })
+        };
+        let pair = [route(0)?, route(1)?];
+        if pair[0].number == pair[1].number || pair[0].endpoint == pair[1].endpoint {
+            return Err(invalid());
+        }
+        Ok(pair)
     }
 
     fn port(&self) -> u16 {
@@ -180,16 +259,25 @@ impl Code {
     /// Contact only the pinned invitation listener. Sending discloses this
     /// profile's public certificate to the inviter, even if they later decline.
     pub fn send_request(self, profile: &Identity, deadline: Instant) -> io::Result<Waiting> {
-        self.request(profile, deadline, None)
+        self.request(profile, deadline, None, None)
     }
 
     /// Start the same explicit request on a worker with a cancellation handle.
     pub fn begin_request(self, profile: &Identity, deadline: Instant) -> io::Result<Opening> {
+        self.begin(profile, deadline, None)
+    }
+
+    fn begin(
+        self,
+        profile: &Identity,
+        deadline: Instant,
+        route: Option<Wire>,
+    ) -> io::Result<Opening> {
         let profile = profile.clone();
         let state = Arc::new(Mutex::new(OpeningState::Connecting));
         let cancel = state.clone();
         let job = std::thread::Builder::new()
-            .spawn(move || self.request(&profile, deadline, Some(&cancel)))?;
+            .spawn(move || self.request(&profile, deadline, Some(&cancel), route))?;
         Ok(Opening {
             state,
             job: Some(job),
@@ -201,6 +289,7 @@ impl Code {
         profile: &Identity,
         deadline: Instant,
         cancel: Option<&Mutex<OpeningState>>,
+        route: Option<Wire>,
     ) -> io::Result<Waiting> {
         if let Some(state) = cancel
             && matches!(*state.lock().map_err(|_| refused())?, OpeningState::Stopped)
@@ -210,23 +299,31 @@ impl Code {
         if !(1..=MAX_CERT).contains(&profile.certificate.len()) {
             return Err(invalid());
         }
-        if profile.is_raw() != (self.0[0] == PROFILE_VERSION) {
+        if profile.is_raw() != (self.0[0] != VERSION)
+            || (self.0[0] == RELAY_VERSION) != route.is_some()
+        {
             return Err(invalid());
         }
         let until = deadline.min(Instant::now() + REQUEST_TIMEOUT);
-        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port()));
-        let stream = TcpStream::connect_timeout(
-            &address,
-            until
-                .checked_duration_since(Instant::now())
-                .ok_or_else(timeout)?,
-        )?;
+        let stream = match route {
+            Some(stream) => stream,
+            None => {
+                let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port()));
+                TcpStream::connect_timeout(
+                    &address,
+                    until
+                        .checked_duration_since(Instant::now())
+                        .ok_or_else(timeout)?,
+                )?
+                .into()
+            }
+        };
         if let Some(cancel) = cancel {
             let mut state = cancel.lock().map_err(|_| refused())?;
             if matches!(*state, OpeningState::Stopped) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            *state = OpeningState::Connected(stream.try_clone()?);
+            *state = OpeningState::Connected(stream.interrupt()?);
         }
         let pin = self.0[3..35].try_into().map_err(|_| invalid())?;
         let mut link = tls::connect(stream, pin, profile, until)?;
@@ -357,7 +454,8 @@ struct Pending {
 // The listener can still revoke, decline and expire while a new caller
 // is proving key possession. A canceled handshake cannot publish a request.
 struct Incoming {
-    cancel: TcpStream,
+    sequence: u64,
+    cancel: Option<Box<dyn FnOnce() + Send>>,
     job: Option<std::thread::JoinHandle<io::Result<(Pending, RequestId)>>>,
     until: Instant,
 }
@@ -365,14 +463,20 @@ struct Incoming {
 impl Drop for Incoming {
     fn drop(&mut self) {
         if let Some(job) = self.job.take() {
-            let _ = self.cancel.shutdown(std::net::Shutdown::Both);
+            if let Some(interrupt) = self.cancel.take() {
+                interrupt();
+            }
             let _ = job.join();
         }
     }
 }
 
 struct Active {
-    incoming: Option<Incoming>,
+    // At most MAX_ATTEMPTS proven keys. Remember newer requests even after
+    // decline so a slower handshake cannot undo the decision.
+    latest: HashMap<Vec<u8>, u64>,
+    sequence: u64,
+    incoming: [Option<Incoming>; 2],
     profile: Identity,
     key: InvitationKey,
     code: Code,
@@ -429,22 +533,46 @@ impl Invitation {
         if profile.is_raw() {
             code.0[0] = PROFILE_VERSION;
         }
-        Ok(Self(Some(Active {
-            incoming: None,
+        Ok(Self::with_key(profile, key, code))
+    }
+
+    /// Both preapproved endpoints share one temporary pin, lifetime, attempt
+    /// budget and approval. Use a fresh endpoint for each route, per invitation.
+    pub fn create_relayed(profile: &Identity, routes: [RelayRoute; 2]) -> io::Result<Self> {
+        if !profile.is_raw() || !(1..=MAX_CERT).contains(&profile.certificate.len()) {
+            return Err(invalid());
+        }
+        let key = InvitationKey::generate()?;
+        let mut code = Code::header(RELAY_VERSION, routes.map(|r| r.number), key.pin)?;
+        for route in routes {
+            code.0.extend_from_slice(&route.endpoint);
+        }
+        code.routes()?;
+        Ok(Self::with_key(profile, key, code))
+    }
+
+    fn with_key(profile: &Identity, key: InvitationKey, code: Code) -> Self {
+        Self(Some(Active {
+            latest: HashMap::new(),
+            sequence: 0,
+            incoming: [None, None],
             profile: profile.clone(),
             key,
             code,
             pending: HashMap::new(),
             remaining: MAX_ATTEMPTS,
             expires: Expiry::new(Instant::now(), SystemTime::now()),
-        })))
+        }))
     }
 
     fn active(&mut self) -> io::Result<(&mut Active, Instant)> {
         let now = Instant::now();
         let active = self.0.as_mut().ok_or_else(refused)?;
         active.pending.retain(|_, pending| pending.link.waiting());
-        if active.remaining == 0 && active.pending.is_empty() && active.incoming.is_none() {
+        if active.remaining == 0
+            && active.pending.is_empty()
+            && active.incoming.iter().all(Option::is_none)
+        {
             self.revoke();
             return Err(refused());
         }
@@ -480,29 +608,60 @@ impl Invitation {
     /// five seconds, or less if given an earlier deadline.
     pub fn receive(&mut self, stream: TcpStream, deadline: Instant) -> io::Result<RequestId> {
         self.begin_receive(stream, deadline)?;
-        self.finish_receive(|_| true)
+        self.finish_receive(0, |_| true)
     }
 
     /// Start at most one bounded handshake without blocking the invitation owner.
     pub fn begin_receive(&mut self, stream: TcpStream, deadline: Instant) -> io::Result<()> {
         let (active, expires) = self.active()?;
-        if stream.local_addr()? != SocketAddr::from((Ipv4Addr::LOCALHOST, active.code.port()))
+        if active.code.0[0] == RELAY_VERSION
+            || stream.local_addr()? != SocketAddr::from((Ipv4Addr::LOCALHOST, active.code.port()))
             || !stream.peer_addr()?.ip().is_loopback()
         {
             return Err(refused());
         }
-        if active.pending.len() >= MAX_PENDING || active.remaining == 0 || active.incoming.is_some()
-        {
+        Self::start(active, 0, stream.into(), deadline.min(expires))
+    }
+
+    /// Permit one handshake per selected endpoint. A silent connection on
+    /// either endpoint cannot occupy the other endpoint's handshake slot.
+    /// If probing, answer on the first read after admission. The stream is
+    /// dropped without reading when its slot is busy.
+    pub fn begin_relay_receive(
+        &mut self,
+        stream: impl RelayStream,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let (active, expires) = self.active()?;
+        let route = stream.route();
+        let slot = active
+            .code
+            .routes()?
+            .iter()
+            .position(|r| *r == route)
+            .ok_or_else(refused)?;
+        Self::start(
+            active,
+            slot,
+            Wire::Relay(Box::new(stream)),
+            deadline.min(expires),
+        )
+    }
+
+    fn start(active: &mut Active, slot: usize, stream: Wire, deadline: Instant) -> io::Result<()> {
+        // A proven retry can replace its own pending request, even at capacity.
+        if active.remaining == 0 || active.incoming[slot].is_some() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        let until = deadline.min(expires).min(Instant::now() + REQUEST_TIMEOUT);
+        active.sequence = active.sequence.checked_add(1).ok_or_else(refused)?;
+        let until = deadline.min(Instant::now() + REQUEST_TIMEOUT);
         let key = active.key.clone();
         let raw = active.profile.is_raw();
-        let expected = active.code.0;
-        let cancel = stream.try_clone()?;
+        let expected = active.code.0.clone();
+        let cancel = Some(stream.interrupt()?);
         let job = std::thread::Builder::new().spawn(move || {
             let mut link = key.accept(stream, until, raw)?;
-            let mut code = [0; SIZE];
+            let mut code = vec![0; expected.len()];
             link.read(until, |r| r.read_exact(&mut code))?;
             verify_slices_are_equal(&code, &expected).map_err(|_| refused())?;
             let name = if raw {
@@ -514,7 +673,8 @@ impl Invitation {
             let id = RequestId(link.request_id()?);
             Ok((Pending { name, link, proven }, id))
         })?;
-        active.incoming = Some(Incoming {
+        active.incoming[slot] = Some(Incoming {
+            sequence: active.sequence,
             cancel,
             job: Some(job),
             until,
@@ -533,33 +693,54 @@ impl Invitation {
         &mut self,
         allow: impl FnOnce(&[u8]) -> bool,
     ) -> Option<io::Result<RequestId>> {
-        let incoming = self.0.as_ref()?.incoming.as_ref()?;
-        if !incoming.job.as_ref()?.is_finished() {
-            return None;
-        }
-        Some(self.finish_receive(allow))
+        // Give both routes a turn even if one route keeps completing first.
+        let (slot, _) = self
+            .0
+            .as_ref()?
+            .incoming
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, entry)| Some((slot, entry.as_ref()?)))
+            .filter(|(_, entry)| entry.job.as_ref().is_some_and(|job| job.is_finished()))
+            .min_by_key(|(_, entry)| entry.sequence)?;
+        Some(self.finish_receive(slot, allow))
     }
 
-    fn finish_receive(&mut self, allow: impl FnOnce(&[u8]) -> bool) -> io::Result<RequestId> {
+    fn finish_receive(
+        &mut self,
+        slot: usize,
+        allow: impl FnOnce(&[u8]) -> bool,
+    ) -> io::Result<RequestId> {
         let active = self.0.as_mut().ok_or_else(refused)?;
-        let incoming = active.incoming.as_mut().ok_or_else(refused)?;
+        let incoming = active.incoming[slot].as_mut().ok_or_else(refused)?;
+        let sequence = incoming.sequence;
         let result = incoming.job.take().ok_or_else(refused)?.join();
         let (active, expires) = self.active()?;
-        let until = active
-            .incoming
+        let until = active.incoming[slot]
             .take()
             .ok_or_else(refused)?
             .until
             .min(expires);
         let (mut pending, id) = result.map_err(|_| refused())??;
-        // A TCP connect alone must not consume the invitation. Only a
+        // Connecting alone must not consume the invitation. Only a
         // proven requester presenting the correct code spends an attempt.
         active.remaining = active.remaining.checked_sub(1).ok_or_else(refused)?;
         if pending.proven == active.profile.certificate
             || !allow(&pending.proven)
             || active.pending.contains_key(&id)
-            || active.pending.len() >= MAX_PENDING
+            || active
+                .latest
+                .get(pending.proven.as_ref())
+                .is_some_and(|latest| *latest >= sequence)
         {
+            return Err(refused());
+        }
+        // Never carry an old decision over to the replacement connection.
+        active.latest.insert(pending.proven.to_vec(), sequence);
+        active
+            .pending
+            .retain(|_, other| other.proven != pending.proven);
+        if active.pending.len() >= MAX_PENDING {
             return Err(refused());
         }
         pending.link.write(&[READY], until)?;
@@ -621,6 +802,7 @@ impl Invitation {
         };
         let active = self.0.take().ok_or_else(refused)?;
         drop(active.pending);
+        drop(active.incoming);
         drop(active.key);
         let until = deadline.min(expires).min(Instant::now() + REQUEST_TIMEOUT);
         pending.link.write(&[APPROVED], until)?;
@@ -766,6 +948,9 @@ impl Session {
         })
     }
 }
+
+#[cfg(test)]
+mod relay_tests;
 
 #[cfg(test)]
 mod tests {
