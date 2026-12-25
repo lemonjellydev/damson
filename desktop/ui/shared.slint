@@ -169,6 +169,8 @@ export global Options {
     in property <int> zoom: 100;
     // The part that is open, a place in `names`.
     in property <int> part;
+    // Why the look isn't saved.
+    in property <string> problem;
     callback choose(string, int);
     out property <[string]> names: ["Appearance", "About"];
 }

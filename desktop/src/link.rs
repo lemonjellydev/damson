@@ -46,6 +46,41 @@ pub enum ProfileProblem {
     IncompleteHistory,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Layout {
+    #[default]
+    List,
+    Shelf,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Appearance {
+    pub dark: bool,
+    pub layout: Layout,
+    pub compact: bool,
+    pub zoom: u16,
+}
+
+impl Appearance {
+    pub fn normalized(mut self) -> Self {
+        if !matches!(self.zoom, 100 | 125 | 150) {
+            self.zoom = Self::default().zoom;
+        }
+        self
+    }
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            dark: false,
+            layout: Layout::List,
+            compact: false,
+            zoom: 100,
+        }
+    }
+}
+
 /// My own connection. A friend's is their `Presence`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Connection {
@@ -176,6 +211,10 @@ pub enum Ask {
     CreateProfile(String),
     /// One profile for as long as the program runs. Opening it also goes online.
     OpenProfile(ProfileId),
+    SetAppearance {
+        ticket: Ticket,
+        value: Appearance,
+    },
     GoOnline,
     GoOffline,
     /// Try this friend again now.
@@ -218,7 +257,13 @@ pub enum Ask {
 pub enum Tell {
     /// The profiles on this computer, once after the start and whenever they change.
     Profiles(Vec<Profile>),
+    /// Once before Opened. The profile picker uses the initial window defaults.
+    Appearance(Appearance),
     Opened(Profile),
+    AppearanceSaved {
+        ticket: Ticket,
+        result: Result<(), ProfileProblem>,
+    },
     /// Nothing is open. The person can try again or choose another one.
     NotOpened(ProfileProblem),
     Connection(Connection),

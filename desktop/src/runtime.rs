@@ -116,6 +116,7 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
         }
     };
     let Ok(catalog) = catalog else { return };
+    out.emit(Tell::Appearance(opened.appearance()));
     out.emit(Tell::Opened(opened.profile(id)));
     let mut worker = Worker {
         profile: opened,
@@ -308,6 +309,10 @@ impl Worker<'_> {
             return;
         }
         match ask {
+            Ask::SetAppearance { ticket, value } => {
+                let result = self.profile.set_appearance(value);
+                self.out.emit(Tell::AppearanceSaved { ticket, result });
+            }
             Ask::GoOnline | Ask::GoOffline => {
                 self.online = ask == Ask::GoOnline;
                 if !self.online {

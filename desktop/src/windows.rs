@@ -4,6 +4,7 @@
 use crate::Art;
 use crate::app::{App, later, soon, with_app};
 use crate::dock::{self, Rect, Side};
+use crate::link::Layout;
 use slint::winit_030::{CustomApplicationHandler, EventResult, WinitWindowAccessor, winit};
 use slint::{ComponentHandle, Global, PhysicalPosition, PhysicalSize};
 use std::time::Duration;
@@ -78,10 +79,9 @@ impl App {
     }
 
     pub fn side(&self) -> Side {
-        if self.layout == 2 {
-            Side::Below
-        } else {
-            Side::Right
+        match self.talks.look.now.layout {
+            Layout::Shelf => Side::Below,
+            Layout::List => Side::Right,
         }
     }
 
@@ -275,8 +275,8 @@ impl App {
         window.set_maximized(!window.is_maximized());
     }
 
-    pub fn choose_layout(&mut self, layout: i32) {
-        self.layout = layout;
+    /// `layout` is 1 for the side list and 2 for the shelf on top.
+    pub fn show_layout(&mut self, layout: i32) {
         self.main.set_layout(layout);
         for options in self.options() {
             options.set_layout(layout);
@@ -375,15 +375,19 @@ pub fn listen(window: &slint::Window, which: Which) {
 
 /// Applies the interface size to both windows. They grow or shrink with it, so everything fits.
 pub fn show_scale(app: &mut App) {
+    // My choice comes on top of the display's own scaling.
+    let zoom = f32::from(app.talks.look.now.zoom) / 100.0;
     for which in [Which::Main, Which::Chat] {
         let window = app.window(which);
         // Slint's own setting for trying other scales. If it is set, it stands for the display.
         let forced = std::env::var("SLINT_SCALE_FACTOR").ok();
+        let forced = forced.and_then(|v| v.parse::<f32>().ok());
         let real = window.with_winit_window(|w| w.scale_factor() as f32);
         // Without a real window yet, there is nothing to change.
-        let Some(real) = real else { continue };
-        let display = forced.and_then(|v| v.parse::<f32>().ok()).unwrap_or(real);
-        let (before, wanted) = (window.scale_factor(), display * app.zoom as f32 / 100.0);
+        let Some(display) = forced.or(real) else {
+            continue;
+        };
+        let (before, wanted) = (window.scale_factor(), display * zoom);
         if (before - wanted).abs() > 0.001 {
             let size = window.size();
             let grown = |v: u32| (v as f32 * wanted / before).round() as u32;
@@ -400,8 +404,9 @@ pub fn show_scale(app: &mut App) {
 pub fn center(app: &App) {
     let mut whole = rect(app.main.window());
     if let Some(screen) = app.screen() {
-        whole.x = screen.x + ((screen.w - whole.w) / 2).max(0);
-        whole.y = screen.y + ((screen.h - whole.h) / 2).max(0);
+        (whole.w, whole.h) = (whole.w.min(screen.w), whole.h.min(screen.h));
+        whole.x = screen.x + (screen.w - whole.w) / 2;
+        whole.y = screen.y + (screen.h - whole.h) / 2;
     }
     place(app.main.window(), whole);
 }

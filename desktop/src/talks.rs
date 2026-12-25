@@ -2,8 +2,8 @@
 //! the rules about drafts and late answers can be tested on their own.
 
 use crate::link::{
-    Answered, Ask, Chat, ChatId, CodeProblem, Connection, Invitation, Problem, Profile, ProfileId,
-    ProfileProblem, Request, RequestId, Row, RowId, Tell, Ticket, put,
+    Answered, Appearance, Ask, Chat, ChatId, CodeProblem, Connection, Invitation, Problem, Profile,
+    ProfileId, ProfileProblem, Request, RequestId, Row, RowId, Tell, Ticket, put,
 };
 use std::collections::HashMap;
 use std::ops::Range;
@@ -207,6 +207,17 @@ impl Me {
     }
 }
 
+/// How the window looks. A choice shows at once and is saved behind it, one at a time.
+#[derive(Default)]
+pub struct Look {
+    pub now: Appearance,
+    /// What the profile holds, or what core was last asked to save in it.
+    asked: Appearance,
+    saving: Option<Ticket>,
+    /// Why the last choice isn't saved.
+    pub problem: Option<ProfileProblem>,
+}
+
 /// How long a value for comparing is, in characters.
 const VALUE: usize = 64;
 
@@ -219,6 +230,7 @@ fn bare(text: &str) -> String {
 #[derive(Default)]
 pub struct Talks {
     pub me: Me,
+    pub look: Look,
     pub chats: Vec<Chat>,
     talks: HashMap<ChatId, Talk>,
     pub invitation: Option<Invitation>,
@@ -238,6 +250,8 @@ pub struct Talks {
 pub struct Change {
     /// My profile or my connection.
     pub me: bool,
+    /// How the window looks, or whether that is saved.
+    pub look: bool,
     pub chats: bool,
     pub talk: Option<ChatId>,
     /// Older rows came in above the others.
@@ -257,6 +271,41 @@ impl Talks {
 
     pub fn talk(&mut self, id: ChatId) -> &mut Talk {
         self.talks.entry(id).or_default()
+    }
+
+    /// Changes how the window looks. Choosing the same again retries what wasn't saved.
+    pub fn choose_look(&mut self, value: Appearance) -> Option<Ask> {
+        let again = self.look.problem.take().is_some();
+        self.look.now = value;
+        if again {
+            self.save_look()
+        } else {
+            self.next_look()
+        }
+    }
+
+    /// The newest choice, unless core is still busy with the one before.
+    pub fn next_look(&mut self) -> Option<Ask> {
+        if self.look.saving.is_some() {
+            return None;
+        }
+        self.last_look()
+    }
+
+    /// The newest choice, right before the program ends. Nobody waits for the one before anymore.
+    pub fn last_look(&mut self) -> Option<Ask> {
+        if self.look.now == self.look.asked {
+            return None;
+        }
+        self.save_look()
+    }
+
+    fn save_look(&mut self) -> Option<Ask> {
+        self.me.opened.as_ref()?;
+        self.tickets += 1;
+        let (ticket, value) = (Ticket(self.tickets), self.look.now);
+        (self.look.asked, self.look.saving) = (value, Some(ticket));
+        Some(Ask::SetAppearance { ticket, value })
     }
 
     pub fn older(&mut self, id: ChatId) -> Option<Ask> {
@@ -370,6 +419,22 @@ impl Talks {
                 (self.me.busy, self.me.problem) = (false, None);
                 self.me.opened = Some(profile);
                 change.me = true;
+            }
+            Tell::Appearance(value) => {
+                self.look = Look {
+                    now: value,
+                    asked: value,
+                    ..Look::default()
+                };
+                change.look = true;
+            }
+            Tell::AppearanceSaved { ticket, result } => {
+                if self.look.saving.take_if(|t| *t == ticket).is_some() {
+                    // A newer choice is saved next, so only that one's result matters.
+                    let newest = self.look.now == self.look.asked;
+                    self.look.problem = result.err().filter(|_| newest);
+                    change.look = true;
+                }
             }
             Tell::NotOpened(why) => {
                 (self.me.busy, self.me.problem) = (false, Some(why));
@@ -498,7 +563,7 @@ impl Talks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::link::{Body, Delivery, Presence};
+    use crate::link::{Body, Delivery, Layout, Presence};
 
     const FRIEND: ChatId = ChatId(1);
 
@@ -933,5 +998,126 @@ mod tests {
         submit(&mut talks, "first");
         talks.lose_core();
         assert_eq!(talks.unsent(), ["Alpha"], "nobody saves it anymore");
+    }
+
+    const PLAIN: Appearance = Appearance {
+        dark: false,
+        layout: Layout::List,
+        compact: false,
+        zoom: 100,
+    };
+    const DARK: Appearance = Appearance {
+        dark: true,
+        ..PLAIN
+    };
+    const LARGE: Appearance = Appearance { zoom: 150, ..DARK };
+
+    /// With an open profile that holds this look.
+    fn looking(value: Appearance) -> Talks {
+        let mut talks = Talks::default();
+        assert!(talks.hear(Tell::Appearance(value)).look);
+        talks.hear(Tell::Opened(Profile {
+            id: ProfileId(1),
+            name: "Me".into(),
+        }));
+        talks
+    }
+
+    /// The ticket of an order to save exactly this look.
+    fn saves(ask: Option<Ask>, wanted: Appearance) -> Ticket {
+        match ask {
+            Some(Ask::SetAppearance { ticket, value }) if value == wanted => ticket,
+            _ => panic!("this look isn't being saved"),
+        }
+    }
+
+    fn answer(talks: &mut Talks, ticket: Ticket, result: Result<(), ProfileProblem>) -> bool {
+        talks.hear(Tell::AppearanceSaved { ticket, result }).look
+    }
+
+    #[test]
+    fn the_look_of_a_profile_is_shown_and_not_saved_again() {
+        let mut talks = looking(LARGE);
+        assert!(talks.look.now == LARGE);
+        assert!(talks.next_look().is_none() && talks.last_look().is_none());
+        assert!(talks.choose_look(LARGE).is_none(), "nothing changed");
+    }
+
+    #[test]
+    fn only_the_newest_of_several_quick_choices_is_saved() {
+        let mut talks = looking(PLAIN);
+        let first = saves(talks.choose_look(DARK), DARK);
+        let compact = Appearance {
+            compact: true,
+            ..DARK
+        };
+        assert!(talks.choose_look(compact).is_none(), "one at a time");
+        assert!(talks.choose_look(LARGE).is_none(), "one at a time");
+        assert!(talks.look.now == LARGE, "a choice shows at once");
+        assert!(answer(&mut talks, first, Ok(())));
+        let second = saves(talks.next_look(), LARGE);
+        assert!(talks.next_look().is_none(), "one at a time");
+        assert!(answer(&mut talks, second, Ok(())));
+        assert!(talks.next_look().is_none() && talks.look.now == LARGE);
+        // Back at what is being saved already, there is nothing left to do.
+        let third = saves(talks.choose_look(DARK), DARK);
+        assert!(talks.choose_look(PLAIN).is_none() && talks.choose_look(DARK).is_none());
+        answer(&mut talks, third, Ok(()));
+        assert!(talks.next_look().is_none());
+    }
+
+    #[test]
+    fn an_old_answer_about_the_look_changes_nothing() {
+        let mut talks = looking(PLAIN);
+        let old = saves(talks.choose_look(DARK), DARK);
+        answer(&mut talks, old, Ok(()));
+        let new = saves(talks.choose_look(LARGE), LARGE);
+        assert!(!answer(&mut talks, old, Err(ProfileProblem::DiskFull)));
+        assert!(talks.look.problem.is_none() && talks.look.now == LARGE);
+        assert!(
+            talks.next_look().is_none(),
+            "the new one is still on its way"
+        );
+        assert!(answer(&mut talks, new, Ok(())));
+    }
+
+    #[test]
+    fn a_look_that_is_not_saved_stays_and_can_be_saved_again() {
+        let mut talks = looking(PLAIN);
+        let failed = saves(talks.choose_look(DARK), DARK);
+        answer(&mut talks, failed, Err(ProfileProblem::DiskFull));
+        assert_eq!(talks.look.problem, Some(ProfileProblem::DiskFull));
+        assert!(talks.look.now == DARK);
+        assert!(talks.next_look().is_none(), "never again on its own");
+        let again = saves(talks.choose_look(DARK), DARK);
+        assert_eq!(talks.look.problem, None);
+        // The result of an older choice says nothing about a newer one.
+        assert!(talks.choose_look(LARGE).is_none());
+        answer(&mut talks, again, Err(ProfileProblem::DiskFull));
+        assert_eq!(talks.look.problem, None);
+        let newest = saves(talks.next_look(), LARGE);
+        answer(&mut talks, newest, Ok(()));
+        assert_eq!(talks.look.problem, None);
+        // The profile still holds the first look, so going back to it is a change like any other.
+        saves(talks.choose_look(PLAIN), PLAIN);
+    }
+
+    #[test]
+    fn the_newest_look_is_handed_over_before_the_end() {
+        let mut talks = looking(PLAIN);
+        let first = saves(talks.choose_look(DARK), DARK);
+        assert!(talks.last_look().is_none(), "it is on its way already");
+        assert!(talks.choose_look(LARGE).is_none());
+        let last = saves(talks.last_look(), LARGE);
+        assert!(!answer(&mut talks, first, Ok(())));
+        assert!(talks.next_look().is_none() && talks.last_look().is_none());
+        assert!(answer(&mut talks, last, Ok(())));
+    }
+
+    #[test]
+    fn without_a_profile_no_look_is_saved() {
+        let mut talks = Talks::default();
+        assert!(talks.choose_look(DARK).is_none() && talks.last_look().is_none());
+        assert!(talks.look.now == DARK);
     }
 }

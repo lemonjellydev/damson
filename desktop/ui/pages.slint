@@ -176,6 +176,11 @@ component Choice inherits VerticalLayout {
 
 component Appearance inherits VerticalLayout {
     spacing: 14px;
+    if Options.problem != "": VerticalLayout {
+        spacing: 7px;
+        Paragraph { text: Options.problem; color: Skin.problem; }
+        HorizontalLayout { alignment: start; TextButton { label: "Try Again"; clicked => { Options.choose("save", 0); } } }
+    }
     Choice {
         title: "Where your chats are";
         Thumb { label: "Side list"; on: Options.layout == 1; clicked => { Options.choose("layout", 1); } Mini { } }

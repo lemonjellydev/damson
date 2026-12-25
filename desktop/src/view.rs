@@ -307,6 +307,11 @@ pub fn profile_problem(problem: ProfileProblem) -> &'static str {
     }
 }
 
+/// Why the look that I chose is gone after a restart.
+pub fn not_saved(problem: ProfileProblem) -> String {
+    format!("This look isn't saved. {}", profile_problem(problem))
+}
+
 /// Why there is no code.
 pub fn no_code(problem: Problem) -> String {
     format!("There is no code. {}", why(problem))

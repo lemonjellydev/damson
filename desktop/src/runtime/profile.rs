@@ -4,7 +4,7 @@ use super::{
     vault::{self, Result, Secret, disk, hex, private_directory, random},
 };
 use crate::link::{
-    ChatId, Profile, ProfileId,
+    Appearance, ChatId, Layout, Profile, ProfileId,
     ProfileProblem::{self, *},
 };
 use aws_lc_rs::signature::{ML_DSA_65_SIGNING, PqdsaKeyPair};
@@ -42,6 +42,7 @@ pub(super) struct Friend {
 }
 
 struct Book {
+    appearance: Appearance,
     name: String,
     signing: Zeroizing<Vec<u8>>,
     history: Secret,
@@ -91,7 +92,18 @@ impl Book {
         let mut buf = Zeroizing::new(Vec::with_capacity(
             MAX_DER + 256 + self.friends.len() * (MAX_DER + 300),
         ));
-        buf.push(1);
+        // Keep the original format readable by older clients until a profile
+        // needs to store non-default preferences.
+        if self.appearance == Appearance::default() {
+            buf.push(1);
+        } else {
+            let a = self.appearance;
+            let flags = u8::from(a.dark)
+                | (u8::from(a.compact) << 1)
+                | (u8::from(a.layout == Layout::Shelf) << 2);
+            buf.extend_from_slice(&[2, flags]);
+            buf.extend_from_slice(&a.zoom.to_be_bytes());
+        }
         field(&mut buf, self.name.as_bytes())?;
         field(&mut buf, &self.signing)?;
         buf.extend_from_slice(&self.history[..]);
@@ -110,9 +122,27 @@ impl Book {
 
     fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader(bytes);
-        if r.array::<1>()? != [1] {
-            return Err(NewerHistory);
-        }
+        let appearance = match r.array()? {
+            [1] => Appearance::default(),
+            [2] => {
+                let [flags] = r.array()?;
+                if flags & !7 != 0 {
+                    return Err(IncompleteHistory);
+                }
+                Appearance {
+                    dark: flags & 1 != 0,
+                    compact: flags & 2 != 0,
+                    layout: if flags & 4 == 0 {
+                        Layout::List
+                    } else {
+                        Layout::Shelf
+                    },
+                    zoom: u16::from_be_bytes(r.array()?),
+                }
+                .normalized()
+            }
+            _ => return Err(NewerHistory),
+        };
         let name = r.name()?;
         let signing = Zeroizing::new(r.field()?.to_vec());
         let history = Zeroizing::new(r.array()?);
@@ -151,6 +181,7 @@ impl Book {
             return Err(IncompleteHistory);
         }
         Ok(Self {
+            appearance,
             name,
             signing,
             history,
@@ -298,6 +329,7 @@ impl Catalog {
             .and_then(|pair| pair.to_pkcs8v1())
             .map_err(|_| KeysUnavailable)?;
         let book = Book {
+            appearance: Appearance::default(),
             name: name.to_owned(),
             signing: Zeroizing::new(signing.as_ref().to_vec()),
             history: Zeroizing::new(random()?),
@@ -441,6 +473,22 @@ impl Opened {
             self.book.encode(closing)?,
         )
     }
+    pub fn appearance(&self) -> Appearance {
+        self.book.appearance
+    }
+
+    pub fn set_appearance(&mut self, value: Appearance) -> Result<()> {
+        let previous = self.book.appearance;
+        self.book.appearance = value.normalized();
+        // A failed sync can follow replacement. Always perform a requested
+        // save, even when the value matches our last confirmed settings.
+        if let Err(e) = self.save() {
+            self.book.appearance = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+
     pub fn profile(&self, id: ProfileId) -> Profile {
         Profile {
             id,
@@ -617,6 +665,7 @@ mod tests {
         let correct = hex(&f.remote[..]);
         let key = Zeroizing::new(random().unwrap());
         let book = Book {
+            appearance: Appearance::default(),
             name: "Local".into(),
             signing: Zeroizing::new(signing.as_ref().to_vec()),
             history: Zeroizing::new(random().unwrap()),
@@ -742,8 +791,171 @@ mod tests {
     }
 
     #[test]
+    fn original_profiles_use_defaults_and_settings_have_strict_boundaries() {
+        let mut book = Book {
+            appearance: Appearance::default(),
+            name: "Local".into(),
+            signing: Zeroizing::new(random::<32>().unwrap().to_vec()),
+            history: Zeroizing::new(random().unwrap()),
+            friends: vec![friend(3)],
+        };
+        let original = book.encode(false).unwrap();
+        assert_eq!(original[0], 1);
+        assert_eq!(
+            Book::decode(&original).unwrap().appearance,
+            Appearance::default()
+        );
+        for layout in [Layout::List, Layout::Shelf] {
+            for dark in [false, true] {
+                for compact in [false, true] {
+                    for zoom in [100, 125, 150] {
+                        book.appearance = Appearance {
+                            dark,
+                            layout,
+                            compact,
+                            zoom,
+                        };
+                        let bytes = book.encode(false).unwrap();
+                        let restored = Book::decode(&bytes).unwrap();
+                        assert_eq!(restored.appearance, book.appearance);
+                        assert_eq!(restored.friends[0].peer, PeerId(3));
+                    }
+                }
+            }
+        }
+        let mut raw = book.encode(false).unwrap();
+        assert_eq!(&raw[..4], &[2, 7, 0, 150]);
+        assert!(raw[4..] == original[1..]);
+        for n in 0..raw.len() {
+            assert!(Book::decode(&raw[..n]).is_err());
+        }
+        raw[2..4].copy_from_slice(&u16::MAX.to_be_bytes());
+        let restored = Book::decode(&raw).unwrap();
+        assert_eq!(restored.appearance.zoom, 100);
+        assert!(restored.appearance.dark);
+        raw[1] |= 8;
+        assert!(matches!(Book::decode(&raw), Err(IncompleteHistory)));
+        raw[0] = 255;
+        assert!(matches!(Book::decode(&raw), Err(NewerHistory)));
+    }
+
+    #[test]
+    fn appearance_changes_survive_reopening_and_failed_saves_keep_the_last_choice() {
+        use crate::link::{Ask, Tell, Ticket};
+        use crate::runtime::{Output, Talk, Worker};
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(hex(&random::<16>().unwrap()));
+        private_directory(&root, true).unwrap();
+        let account: Id = hex(&random::<16>().unwrap()).as_bytes().try_into().unwrap();
+        let dir = location(&root, &account);
+        private_directory(&dir, true).unwrap();
+        let signing = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
+            .unwrap()
+            .to_pkcs8v1()
+            .unwrap();
+        let mut contact = friend(8);
+        contact.active = true;
+        contact.verified = true;
+        let key = Zeroizing::new(random().unwrap());
+        let book = Book {
+            appearance: Appearance::default(),
+            name: "Local".into(),
+            signing: Zeroizing::new(signing.as_ref().to_vec()),
+            history: Zeroizing::new(random().unwrap()),
+            friends: vec![contact],
+        };
+        let start = |book, create| {
+            Opened::start(
+                account,
+                dir.clone(),
+                lock(&dir).unwrap(),
+                key.clone(),
+                book,
+                create,
+            )
+            .unwrap()
+        };
+        let (events, rx) = std::sync::mpsc::sync_channel(8);
+        let output = Output {
+            events,
+            wake: Box::new(|| {}),
+        };
+        let mut worker = Worker {
+            profile: start(book, true),
+            root: &root,
+            out: &output,
+            talks: vec![Talk::new()],
+            online: false,
+            offer: None,
+            joining: None,
+            request_id: 0,
+            turn: 0,
+        };
+        let value = Appearance {
+            dark: true,
+            zoom: 125,
+            layout: Layout::Shelf,
+            compact: false,
+        };
+        worker.command(Ask::SetAppearance {
+            ticket: Ticket(1),
+            value,
+        });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Tell::AppearanceSaved {
+                ticket: Ticket(1),
+                result: Ok(())
+            })
+        ));
+        let running = read_book(&dir, &account, &key).unwrap();
+        assert_eq!(running.appearance, value);
+        assert!(!running.friends[0].verified);
+        assert!(worker.profile.friend(ChatId(0)).verified);
+
+        worker.profile.dir = dir.join("absent");
+        worker.command(Ask::SetAppearance {
+            ticket: Ticket(2),
+            value: Appearance::default(),
+        });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Tell::AppearanceSaved {
+                ticket: Ticket(2),
+                result: Err(StorageUnavailable)
+            })
+        ));
+        assert_eq!(worker.profile.appearance(), value);
+        assert!(rx.try_recv().is_err());
+        worker.profile.dir = dir.clone();
+        worker.profile.close().unwrap();
+        drop(worker);
+
+        let saved = read_book(&dir, &account, &key).unwrap();
+        assert!(saved.friends[0].verified);
+        let mut again = start(saved, false);
+        assert_eq!(again.appearance(), value);
+        again
+            .set_appearance(Appearance { zoom: 101, ..value })
+            .unwrap();
+        assert_eq!(again.appearance().zoom, 100);
+        again.set_appearance(Appearance::default()).unwrap();
+        again.close().unwrap();
+        let original = vault::read(&dir.join("profile"), &key, &account, MAX_BOOK).unwrap();
+        assert_eq!(original[0], 1);
+        let reset = Book::decode(&original).unwrap();
+        assert_eq!(reset.appearance, Appearance::default());
+        assert!(reset.friends[0].verified);
+        drop(again);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_pending_contact_stays_pending_and_cannot_be_verified() {
         let mut book = Book {
+            appearance: Appearance::default(),
             name: String::from("Local"),
             signing: Zeroizing::new(random::<32>().unwrap().to_vec()),
             history: Zeroizing::new(random().unwrap()),

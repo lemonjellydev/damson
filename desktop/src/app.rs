@@ -1,10 +1,10 @@
 //! What the program knows and how it gets onto the screen: my profile, chats, conversations, adding
 //! friends and settings.
 
-use crate::link::{Ask, ChatId, Profile, ProfileId, RequestId, Tell};
+use crate::link::{Ask, ChatId, Layout, Profile, ProfileId, RequestId, Tell};
 use crate::runtime::Handle;
 use crate::talks::{Change, Compared, Joining, Talks};
-use crate::windows::{Drag, Place, Which, show_scale};
+use crate::windows::{Drag, Place, Which, center, show_scale};
 use crate::{
     ChatItem, ChatWindow, Invite, Line, MainWindow, Mine, Options, Person, ProfileItem, Question,
     Skin, Start, Talk, clock, view,
@@ -76,11 +76,6 @@ pub struct App {
     pub focused: Option<Which>,
     /// The expiry of my code is counted down on the screen.
     counting: bool,
-    /// Interface size in percent, on top of the display's own scaling.
-    pub zoom: i32,
-    /// 1 for the side list, 2 for the shelf on top.
-    pub layout: i32,
-    compact: bool,
     pub place: Place,
     /// Size of the split chat at 100% scaling, for the next time it joins.
     pub chat_size: (f32, f32),
@@ -118,9 +113,6 @@ impl App {
             find: String::new(),
             focused: None,
             counting: false,
-            zoom: 100,
-            layout: 1,
-            compact: false,
             place: Place::Inside,
             chat_size: (614.0, 620.0),
             pointer: (0, 0),
@@ -269,6 +261,8 @@ impl App {
             let _ = slint::quit_event_loop();
             return;
         }
+        let look = self.talks.last_look();
+        self.ask(look);
         self.ask(Ask::Shutdown);
         self.main.set_closing(true);
         let _ = self.chat.hide();
@@ -279,6 +273,8 @@ impl App {
     /// No window event comes anymore, so this waits for core right here.
     pub fn end_now(&mut self) {
         if self.ending.is_none() {
+            // Core takes these in order, so what comes last is saved before it closes.
+            self.asks.extend(self.talks.last_look());
             self.asks.push_back(Ask::Shutdown);
         }
         let end = *self.ending.get_or_insert_with(|| Instant::now() + ENDING);
@@ -300,6 +296,11 @@ impl App {
         if change.stopped {
             // Unasked, it is as if core had ended by itself.
             return self.lose_core();
+        }
+        if change.look {
+            let ask = self.talks.next_look();
+            self.ask(ask);
+            self.show_look();
         }
         if change.me {
             self.show_me();
@@ -639,7 +640,7 @@ impl App {
             talk.set_problem(notice.headline.into());
             talk.set_problem_note(notice.detail.as_str().into());
             talk.set_problem_action(notice.action.into());
-            talk.set_compact(self.compact);
+            talk.set_compact(self.talks.look.now.compact);
             talk.set_joined(self.place == Place::Inside);
             talk.set_can_go_back(can_go_back);
             // Setting the same text again would move the cursor.
@@ -663,7 +664,8 @@ impl App {
         let friend = friend.unwrap_or_default();
         let rows = &self.talks.talk(chat).rows;
         let mut new = view::lines(rows, clock::now(), &chrono::Local);
-        view::roll(&mut new, self.my_name(), &friend, self.compact);
+        let compact = self.talks.look.now.compact;
+        view::roll(&mut new, self.my_name(), &friend, compact);
         if self.listed != Some(chat) {
             self.listed = Some(chat);
             self.lines.set_vec(new);
@@ -853,31 +855,56 @@ impl App {
 
     // ---- settings
 
+    /// `what` is a part of the look, "save" to try saving it again, or "part" for a page.
     pub fn choose(&mut self, what: &str, value: i32) {
+        let mut look = self.talks.look.now;
         match what {
-            "layout" => self.choose_layout(value.clamp(1, 2)),
-            "zoom" => {
-                self.zoom = value.clamp(100, 200);
-                for options in self.options() {
-                    options.set_zoom(self.zoom);
-                }
-                show_scale(self);
-            }
-            "compact" => {
-                self.compact = value == 1;
-                self.show_talk();
-                self.show_lines(false);
-            }
-            "dark" => {
-                Skin::get(&self.main).set_dark(value == 1);
-                Skin::get(&self.chat).set_dark(value == 1);
-            }
-            "part" => {
+            "layout" if value == 2 => look.layout = Layout::Shelf,
+            "layout" => look.layout = Layout::List,
+            "zoom" => look.zoom = u16::try_from(value).unwrap_or(100),
+            "compact" => look.compact = value == 1,
+            "dark" => look.dark = value == 1,
+            "save" => {}
+            _ => {
                 for options in self.options() {
                     options.set_part(value);
                 }
+                return;
             }
-            _ => {}
+        }
+        let ask = self.talks.choose_look(look.normalized());
+        self.ask(ask);
+        self.show_look();
+    }
+
+    /// Changes only what looks different, because a new layout or size moves the windows.
+    fn show_look(&mut self) {
+        let look = self.talks.look.now;
+        for skin in [Skin::get(&self.main), Skin::get(&self.chat)] {
+            skin.set_dark(look.dark);
+        }
+        let problem = self.talks.look.problem.map(view::not_saved);
+        for options in self.options() {
+            options.set_problem(problem.as_deref().unwrap_or_default().into());
+        }
+        let layout = if look.layout == Layout::Shelf { 2 } else { 1 };
+        if self.main.get_layout() != layout {
+            self.show_layout(layout);
+        }
+        let zoom = i32::from(look.zoom);
+        if Options::get(&self.main).get_zoom() != zoom {
+            for options in self.options() {
+                options.set_zoom(zoom);
+            }
+            show_scale(self);
+            // The size that I chose last time comes with my profile, after the window was placed.
+            if self.talks.me.opened.is_none() {
+                center(self);
+            }
+        }
+        if Talk::get(&self.main).get_compact() != look.compact {
+            self.show_talk();
+            self.show_lines(false);
         }
     }
 }
