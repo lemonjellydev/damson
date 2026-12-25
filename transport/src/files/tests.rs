@@ -7,7 +7,7 @@ use damson_core::{
     IncomingKey, MessageKey, PeerId,
     history::{Entry, History, Key, Page},
 };
-use std::time::Duration;
+const RECEIPT_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Messages {
@@ -118,7 +118,7 @@ fn empty_and_split_files_need_a_complete_save_before_a_receipt() -> io::Result<(
         let text = (0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>();
         let (id, file) = start(&mut a, &mut b, len as u64)?;
         assert!(
-            b.confirm_file(file, deadline(), || panic!("premature save"))
+            b.confirm_file(file, RECEIPT_WAIT, || panic!("premature save"))
                 .is_err()
         );
         let mut copy = Vec::new();
@@ -156,14 +156,15 @@ fn empty_and_split_files_need_a_complete_save_before_a_receipt() -> io::Result<(
         assert_eq!(text, copy);
         assert!(!a.readable_now()?);
         let mut published = false;
-        b.confirm_file(file, deadline(), || {
+        b.confirm_file(file, RECEIPT_WAIT, || {
             published = true;
             Ok(())
-        })?;
+        })
+        .unwrap();
         assert!(published);
         assert_eq!(next(&mut a), FileEvent::Saved(id));
         assert!(
-            b.confirm_file(file, deadline(), || panic!("double commit"))
+            b.confirm_file(file, RECEIPT_WAIT, || panic!("double commit"))
                 .is_err()
         );
     }
@@ -176,16 +177,75 @@ fn failed_export_never_acknowledges_delivery() -> io::Result<()> {
     let (id, file) = start(&mut a, &mut b, 0)?;
     a.end_file(id, deadline())?;
     assert!(matches!(next(&mut b), FileEvent::Complete { .. }));
-    let error = b
-        .confirm_file(file, deadline(), || Err(io::ErrorKind::StorageFull.into()))
-        .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    b.refuse_file(file, deadline())?;
     assert_eq!(next(&mut a), FileEvent::Stopped(id));
-    assert_eq!(next(&mut b), FileEvent::Stopping);
+    assert_eq!(next(&mut b), FileEvent::Stopped(file));
     assert!(!a.readable_now()?);
     let (_new, new_file) = offered(&mut a, &mut b, 2)?;
     assert!(b.accept_file(file, deadline()).is_err());
     b.accept_file(new_file, deadline())?;
+    Ok(())
+}
+
+#[test]
+fn published_file_with_failed_history_is_neither_refused_nor_confirmed() -> io::Result<()> {
+    let (mut a, mut b) = sessions()?;
+    let (id, file) = start(&mut a, &mut b, 0)?;
+    a.end_file(id, deadline())?;
+    assert!(matches!(next(&mut b), FileEvent::Complete { .. }));
+    let outcome = b.confirm_file(
+        file,
+        RECEIPT_WAIT,
+        || Err(io::ErrorKind::StorageFull.into()),
+    );
+    assert_eq!(
+        outcome,
+        Err(FileConfirmationError::Record(io::ErrorKind::StorageFull))
+    );
+    assert!(b.link.is_none());
+    assert!(matches!(
+        a.next_event(deadline(), &mut Messages::default()),
+        Err(crate::ReceiveError::Closed(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn record_and_receipt_failures_have_distinct_outcomes() -> io::Result<()> {
+    let (mut a, mut b) = sessions()?;
+    let (id, file) = start(&mut a, &mut b, 0)?;
+    a.end_file(id, deadline())?;
+    assert!(matches!(next(&mut b), FileEvent::Complete { .. }));
+    let mut committed = false;
+    let outcome = b.confirm_file(file, Duration::ZERO, || {
+        committed = true;
+        Ok(())
+    });
+    assert!(committed);
+    assert_eq!(
+        outcome,
+        Err(FileConfirmationError::ReceiptLost(io::ErrorKind::TimedOut))
+    );
+    assert!(b.link.is_none());
+    assert!(matches!(
+        a.next_event(deadline(), &mut Messages::default()),
+        Err(crate::ReceiveError::Closed(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_slow_record_does_not_consume_the_file_receipt_budget() -> io::Result<()> {
+    let (mut a, mut b) = sessions()?;
+    let (id, file) = start(&mut a, &mut b, 0)?;
+    a.end_file(id, deadline())?;
+    assert!(matches!(next(&mut b), FileEvent::Complete { .. }));
+    b.confirm_file(file, Duration::from_millis(200), || {
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(next(&mut a), FileEvent::Saved(id));
     Ok(())
 }
 
@@ -199,8 +259,8 @@ fn simultaneous_offers_and_crossed_stops_are_independent() -> io::Result<()> {
     a.cancel_file(first, deadline())?;
     b.refuse_file(file, deadline())?;
     assert_eq!(next(&mut b), FileEvent::Stopping);
-    assert_eq!(next(&mut b), FileEvent::Stopping);
-    assert_eq!(next(&mut a), FileEvent::Stopping);
+    assert_eq!(next(&mut b), FileEvent::Stopped(file));
+    assert_eq!(next(&mut a), FileEvent::Stopped(first));
     b.send_file_chunk(other, vec![13], deadline())?;
     assert_eq!(
         next(&mut a),
@@ -220,7 +280,7 @@ fn simultaneous_offers_and_crossed_stops_are_independent() -> io::Result<()> {
         }
     );
     assert_eq!(next(&mut b), FileEvent::Stopped(other));
-    assert_eq!(next(&mut a), FileEvent::Stopping);
+    assert_eq!(next(&mut a), FileEvent::Stopped(reverse));
     let (reused, current) = offered(&mut a, &mut b, 0)?;
     assert!(first != reused && current != file);
     assert!(a.cancel_file(first, deadline()).is_err());
@@ -308,7 +368,7 @@ fn no_receipt_before_end_and_no_invalid_content() -> io::Result<()> {
             Err(crate::ReceiveError::Closed(io::ErrorKind::InvalidData))
         ));
         assert!(
-            b.confirm_file(file, deadline(), || panic!("invalid export"))
+            b.confirm_file(file, RECEIPT_WAIT, || panic!("invalid export"))
                 .is_err()
         );
     }

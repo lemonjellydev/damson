@@ -330,7 +330,9 @@ impl Worker<'_> {
                     self.disconnect(i);
                 }
             }
-            Ok(Event::File(damson_transport::FileEvent::Stopping)) => {}
+            Ok(Event::File(
+                damson_transport::FileEvent::Stopping | damson_transport::FileEvent::Stopped(_),
+            )) => {}
             Ok(Event::File(_)) => self.disconnect(i),
             Ok(Event::IgnoredReceipt) => {}
             Err(ReceiveError::Closed(_)) => self.disconnect(i),

@@ -12,7 +12,7 @@ use aws_lc_rs::{
 };
 use damson_core::file::{CHUNK_BYTES, FileName, MAX_FILE_BYTES, Packet, WINDOW_BYTES};
 use std::io;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A local handle. A remote peer cannot choose the target of an old button press.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -42,6 +42,7 @@ pub enum FileEvent {
     },
     /// The recipient confirmed publication. Persist before showing delivery.
     Saved(FileId),
+    /// Both sides have stopped. The direction is now available for another file.
     Stopped(FileId),
     /// A valid packet was already in flight when the local user stopped.
     Stopping,
@@ -51,6 +52,17 @@ impl std::fmt::Debug for FileEvent {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.write_str("FileEvent")
     }
+}
+
+/// Publication and the history update happen before a receipt is attempted.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FileConfirmationError {
+    /// This file isn't awaiting confirmation. The callback did not run.
+    Inactive,
+    /// The file was published but the local history update failed.
+    Record(io::ErrorKind),
+    /// History was committed, but writing the receipt failed.
+    ReceiptLost(io::ErrorKind),
 }
 
 fn invalid() -> io::Error {
@@ -241,7 +253,7 @@ impl Files {
                 }
                 side.active = None;
                 if local_stop {
-                    return Ok((FileEvent::Stopping, None));
+                    return Ok((FileEvent::Stopped(file), None));
                 }
                 let ack = if matches!(packet, Packet::Cancel) {
                     Packet::Refuse
@@ -353,26 +365,33 @@ impl Session {
         self.send_packet(id, Packet::End(digest), until)
     }
 
-    /// After Complete, verify and publish the export, then save the local
-    /// record. Only a successful commit authorizes the final receipt. A failed
-    /// receipt write does not undo that commit.
+    /// After Complete, publish the export on the file worker. If publication
+    /// failed cleanly, use refuse_file instead. Once published, a rejection
+    /// would incorrectly tell the sender the transfer was stopped.
+    ///
+    /// The callback commits only the local history record. The receipt budget
+    /// starts afterwards and cannot extend an outstanding text deadline.
     pub fn confirm_file(
         &mut self,
         file: FileId,
-        until: Instant,
+        receipt_timeout: Duration,
         commit: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<()> {
-        let side = &mut self.files()?.incoming;
-        if !matches!(side.local(file)?.phase, Phase::Ended) {
-            return Err(inactive());
+    ) -> Result<(), FileConfirmationError> {
+        use FileConfirmationError::{Inactive, ReceiptLost, Record};
+        let side = &mut self.files().map_err(|_| Inactive)?.incoming;
+        if !matches!(side.local(file).map_err(|_| Inactive)?.phase, Phase::Ended) {
+            return Err(Inactive);
         }
         let id = side.sequence;
         if let Err(e) = commit() {
-            self.refuse_file(file, until)?;
-            return Err(e);
+            self.link.take();
+            return Err(Record(e.kind()));
         }
         side.active = None;
+        let now = Instant::now();
+        let until = now.checked_add(receipt_timeout).unwrap_or(now);
         self.send_packet(id, Packet::Saved, until)
+            .map_err(|e| ReceiptLost(e.kind()))
     }
 
     /// Stop sending before the end marker. Already sent bytes cannot be recalled.

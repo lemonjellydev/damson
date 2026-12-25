@@ -12,7 +12,7 @@ pub mod pairing;
 mod stream;
 mod tls;
 
-pub use files::{FileEvent, FileId};
+pub use files::{FileConfirmationError, FileEvent, FileId};
 pub use stream::RelayStream;
 
 pub use rustls::pki_types::{CertificateDer, PrivateKeyDer};
