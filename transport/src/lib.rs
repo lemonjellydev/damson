@@ -1,8 +1,8 @@
 //! Blocking pairing and message exchange over authenticated connections.
 //!
 //! Use [`pairing`] to establish an in-memory contact with a temporary
-//! invitation. Use [`Session::reconnect`] for saved profiles and
-//! [`Session::open`] for prearranged certificates.
+//! invitation. Use [`Session::reconnect`] or [`Session::reconnect_relayed`]
+//! for saved profiles and [`Session::open`] for prearranged certificates.
 //!
 //! Use a separate worker for each connection. Dispatch work only after
 //! authentication. Keep the same profile store for the entire session.
@@ -140,6 +140,14 @@ impl Pending {
     }
 }
 
+/// Load these three fields together from one trusted contact record.
+/// The connection address and public display name cannot supply any of them.
+pub struct SavedPeer<'a> {
+    pub peer: PeerId,
+    pub public_key: &'a [u8],
+    pub rendezvous: &'a [u8; 32],
+}
+
 /// A new connection always starts with an empty set of pending sends.
 /// Never attach a saved outgoing message or a receipt from another connection.
 /// Call `finish` on disconnect or any closed-session error, including a failed
@@ -187,6 +195,35 @@ impl Session {
         let link = tls::Link::reconnect(stream, role, identity, expected, rendezvous, deadline)
             .map_err(|e| io::Error::from(e.kind()))?;
         Self::ready(link, role, peer, deadline)
+    }
+
+    /// Resume an authorized friendship on an independently approved relay
+    /// route. Check permission before calling and again before using the
+    /// returned session. Keep the stream's interrupt handle to cancel setup.
+    /// The caller must enforce the same route policy as for invitations.
+    /// A fresh challenge binds the listener's offer to this connection.
+    pub fn reconnect_relayed(
+        stream: impl RelayStream,
+        route: pairing::RelayRoute,
+        role: Role,
+        identity: &Identity,
+        saved: SavedPeer<'_>,
+        deadline: Instant,
+    ) -> io::Result<Self> {
+        if !route.valid() || route != stream.route() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let deadline = deadline.min(Instant::now() + pairing::REQUEST_TIMEOUT);
+        let link = tls::Link::reconnect(
+            stream::Wire::Relay(Box::new(stream)),
+            role,
+            identity,
+            saved.public_key,
+            saved.rendezvous,
+            deadline,
+        )
+        .map_err(|e| io::Error::from(e.kind()))?;
+        Self::ready(link, role, saved.peer, deadline)
     }
 
     fn write(&mut self, frame: Frame, deadline: Instant) -> io::Result<()> {

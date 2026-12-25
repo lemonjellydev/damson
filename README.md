@@ -81,9 +81,10 @@ chat. The application must validate both relay operators and temporary
 endpoint keys. It can try the backup before sending a request. Once the
 request starts, sending it again requires a new user action.
 
-The transport library can reconnect saved profiles over an existing
-loopback socket. It requires the public key and shared secret saved during
-pairing. The desktop app still uses local files to arrange reconnection.
+The transport library can reconnect saved profiles over a loopback socket
+or an approved relay stream. Both require the public key and shared secret
+saved during pairing. A relay address alone cannot identify a friend.
+The desktop app still uses local files to arrange reconnection.
 
 The separate prearranged certificate API exposes
 the listening certificate to a connecting peer before authentication.

@@ -1,27 +1,28 @@
 //! Carry a fresh, protected listener pin on the connected stream.
 //! A route tells us where to try, never which profile to trust.
 use super::{InvitationKey, Link, RequesterTrust, connect_with, fingerprint, refused};
+use crate::stream::Wire;
 use crate::tls::{Identity, Role, TimedSocket};
 use ::aws_lc_rs::aead::{AES_256_GCM_SIV, Aad, MAX_TAG_LEN, NONCE_LEN, Nonce, RandomizedNonceKey};
 use rustls::pki_types::CertificateDer;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::time::Instant;
 
 pub(super) const RECONNECT: &[u8] = b"damson-reconnect/1";
 const PIN_LEN: usize = 32;
 const OFFER_LEN: usize = NONCE_LEN + PIN_LEN + MAX_TAG_LEN;
 
-fn context(listener: &[u8], caller: &[u8]) -> Vec<u8> {
+fn context(listener: &[u8], caller: &[u8], challenge: &[u8]) -> Vec<u8> {
     let mut aad = RECONNECT.to_vec();
     aad.extend_from_slice(&fingerprint(listener));
     aad.extend_from_slice(&fingerprint(caller));
+    aad.extend_from_slice(challenge);
     aad
 }
 
 impl Link {
     pub(crate) fn reconnect(
-        stream: TcpStream,
+        stream: impl Into<Wire>,
         role: Role,
         identity: &Identity,
         expected: &[u8],
@@ -35,6 +36,22 @@ impl Link {
             return Err(refused());
         }
         let mut socket = TimedSocket::new(stream, deadline)?;
+        // Local reconnect retains its original wire format. On a relay, bind
+        // the protected offer to this call before starting profile authentication.
+        let mut challenge = [0; 32];
+        let challenge: &[u8] = match &socket.stream {
+            Wire::Local(_) => &[],
+            Wire::Relay(_) => {
+                match role {
+                    Role::Client => {
+                        aws_lc_rs::rand::fill(&mut challenge).map_err(|_| refused())?;
+                        socket.write_all(&challenge)?;
+                    }
+                    Role::Server => socket.read_exact(&mut challenge)?,
+                }
+                &challenge
+            }
+        };
         let cipher =
             RandomizedNonceKey::new(&AES_256_GCM_SIV, rendezvous).map_err(|_| refused())?;
         let mut offer = [0; OFFER_LEN];
@@ -44,7 +61,7 @@ impl Link {
         let mut link = match role {
             Role::Server => {
                 let key = InvitationKey::generate()?;
-                let aad = context(identity.public_key(), expected);
+                let aad = context(identity.public_key(), expected, challenge);
                 let mut pin = key.pin;
                 let (nonce, tag) = cipher
                     .seal_in_place_separate_tag(Aad::from(aad), &mut pin)
@@ -62,7 +79,7 @@ impl Link {
             }
             Role::Client => {
                 socket.read_exact(&mut offer)?;
-                let aad = context(expected, identity.public_key());
+                let aad = context(expected, identity.public_key(), challenge);
                 let mut sealed = offer;
                 let (prefix, body) = sealed.split_at_mut(NONCE_LEN);
                 let nonce = Nonce::try_assume_unique_for_key(prefix).map_err(|_| refused())?;

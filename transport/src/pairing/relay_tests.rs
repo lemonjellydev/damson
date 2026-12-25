@@ -296,3 +296,215 @@ fn only_the_approved_route_can_start_a_chat() -> io::Result<()> {
         join.join().unwrap()
     })
 }
+
+fn saved<'a>(peer: u128, friend: &'a Identity, secret: &'a [u8; 32]) -> crate::SavedPeer<'a> {
+    crate::SavedPeer {
+        peer: PeerId(peer),
+        public_key: friend.public_key(),
+        rendezvous: secret,
+    }
+}
+
+#[test]
+fn reconnect_checks_the_selected_destination_before_writing() -> io::Result<()> {
+    let north = profile("North");
+    let south = profile("South");
+    let mut secret = [0; 32];
+    rand::fill(&mut secret).unwrap();
+    let until = Instant::now() + REQUEST_TIMEOUT;
+    let unlisted = RelayRoute {
+        number: 0,
+        ..PAIR[0]
+    };
+    let empty = RelayRoute {
+        endpoint: [0; 32],
+        ..PAIR[0]
+    };
+    for (actual, selected) in [
+        (PAIR[0], PAIR[1]),
+        (PAIR[1], PAIR[0]),
+        (unlisted, unlisted),
+        (empty, empty),
+    ] {
+        let (client, mut other) = streams()?;
+        other.set_read_timeout(Some(Duration::from_secs(1)))?;
+        let result = Session::reconnect_relayed(
+            TestStream(client, actual),
+            selected,
+            Role::Client,
+            &north,
+            saved(1, &south, &secret),
+            until,
+        );
+        assert_eq!(
+            result.err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(other.read(&mut [0])?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn relay_reconnect_requires_the_saved_profile_and_secret_on_each_route() -> io::Result<()> {
+    let north = profile("North");
+    let south = profile("South");
+    let namesake = profile("South");
+    let mut shared = [0; 32];
+    let mut unrelated = [0; 32];
+    rand::fill(&mut shared).unwrap();
+    rand::fill(&mut unrelated).unwrap();
+    let until = Instant::now() + REQUEST_TIMEOUT;
+    for route in PAIR {
+        for (person, secret, allowed) in [
+            (&south, &shared, true),
+            (&namesake, &shared, false),
+            (&south, &unrelated, false),
+        ] {
+            let (left, right) = streams()?;
+            std::thread::scope(|scope| -> io::Result<()> {
+                let job = scope.spawn(|| {
+                    Session::reconnect_relayed(
+                        TestStream(right, route),
+                        route,
+                        Role::Client,
+                        person,
+                        saved(2, &north, secret),
+                        until,
+                    )
+                });
+                let server = Session::reconnect_relayed(
+                    TestStream(left, route),
+                    route,
+                    Role::Server,
+                    &north,
+                    saved(1, &south, &shared),
+                    until,
+                );
+                let client = job.join().unwrap();
+                if allowed {
+                    let (server, client) = (server?, client?);
+                    assert!(server.pending.peer == PeerId(1) && client.pending.peer == PeerId(2));
+                    assert_eq!(server.finish().count(), 0);
+                    assert_eq!(client.finish().count(), 0);
+                } else {
+                    assert!(server.is_err() && client.is_err());
+                }
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_listener_offer_is_specific_to_one_reconnect() -> io::Result<()> {
+    let listener = profile("North");
+    let caller = profile("South");
+    let mut secret = [0; 32];
+    rand::fill(&mut secret).unwrap();
+    let until = Instant::now() + REQUEST_TIMEOUT;
+    let route = PAIR[0];
+    let mut old = [0; 60];
+    let (a, mut b) = streams()?;
+    b.set_read_timeout(Some(Duration::from_secs(2)))?;
+    std::thread::scope(|scope| -> io::Result<()> {
+        let job = scope.spawn(|| {
+            Session::reconnect_relayed(
+                TestStream(a, route),
+                route,
+                Role::Server,
+                &listener,
+                saved(1, &caller, &secret),
+                until,
+            )
+        });
+        b.write_all(&[1; 32])?;
+        b.read_exact(&mut old)?;
+        drop(b);
+        assert!(job.join().unwrap().is_err());
+        Ok(())
+    })?;
+    let mut previous = [1; 32];
+    for _ in 0..2 {
+        let (a, mut b) = streams()?;
+        b.set_read_timeout(Some(Duration::from_secs(2)))?;
+        std::thread::scope(|scope| -> io::Result<()> {
+            let job = scope.spawn(|| {
+                Session::reconnect_relayed(
+                    TestStream(a, route),
+                    route,
+                    Role::Client,
+                    &caller,
+                    saved(2, &listener, &secret),
+                    until,
+                )
+            });
+            let mut fresh = [0; 32];
+            b.read_exact(&mut fresh)?;
+            assert!(fresh != previous);
+            previous = fresh;
+            b.write_all(&old)?;
+            b.shutdown(std::net::Shutdown::Write)?;
+            // The rejected offer ends the exchange before a TLS client hello.
+            assert_eq!(b.read(&mut [0])?, 0);
+            assert_eq!(
+                job.join().unwrap().err().unwrap().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn reconnect_bounds_the_first_operation_in_either_role() -> io::Result<()> {
+    struct Observe(std::sync::mpsc::SyncSender<Instant>);
+    impl RelayStream for Observe {
+        fn route(&self) -> RelayRoute {
+            PAIR[0]
+        }
+        fn interrupt(&self) -> Box<dyn FnOnce() + Send> {
+            Box::new(|| {})
+        }
+        fn readable(&mut self, _: Option<Instant>) -> io::Result<bool> {
+            unreachable!()
+        }
+        fn read_until(&mut self, _: &mut [u8], deadline: Instant) -> io::Result<usize> {
+            self.0.try_send(deadline).unwrap();
+            Err(timeout())
+        }
+        fn write_until(&mut self, _: &[u8], deadline: Instant) -> io::Result<usize> {
+            self.0.try_send(deadline).unwrap();
+            Err(timeout())
+        }
+    }
+
+    let north = profile("North");
+    let south = profile("South");
+    let mut secret = [0; 32];
+    rand::fill(&mut secret).unwrap();
+    for role in [Role::Client, Role::Server] {
+        for seconds in [2, 60] {
+            let (send, recv) = std::sync::mpsc::sync_channel(1);
+            let start = Instant::now();
+            let limit = start + Duration::from_secs(seconds);
+            let result = Session::reconnect_relayed(
+                Observe(send),
+                PAIR[0],
+                role,
+                &north,
+                saved(1, &south, &secret),
+                limit,
+            );
+            assert_eq!(result.err().unwrap().kind(), io::ErrorKind::TimedOut);
+            let observed = recv.try_recv().unwrap();
+            let bound = Duration::from_secs(5);
+            assert!(
+                (limit.min(start + bound)..=limit.min(Instant::now() + bound)).contains(&observed)
+            );
+        }
+    }
+    Ok(())
+}

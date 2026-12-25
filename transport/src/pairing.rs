@@ -80,6 +80,12 @@ pub struct RelayRoute {
     pub endpoint: [u8; 32],
 }
 
+impl RelayRoute {
+    pub(crate) fn valid(&self) -> bool {
+        self.number != 0 && self.endpoint != [0; 32]
+    }
+}
+
 /// A distinct code type prevents treating an operator number as a TCP port.
 pub struct RelayCode(Code);
 
@@ -240,10 +246,8 @@ impl Code {
             let endpoint = self.0[start..start + 32]
                 .try_into()
                 .map_err(|_| invalid())?;
-            if number == 0 || endpoint == [0; 32] {
-                return Err(invalid());
-            }
-            Ok(RelayRoute { number, endpoint })
+            let route = RelayRoute { number, endpoint };
+            route.valid().then_some(route).ok_or_else(invalid)
         };
         let pair = [route(0)?, route(1)?];
         if pair[0].number == pair[1].number || pair[0].endpoint == pair[1].endpoint {
