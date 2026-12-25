@@ -126,7 +126,7 @@ component Found inherits Rectangle {
     border-radius: 5px;
     background: over.has-hover || root.open ? Skin.touch : transparent;
     accessible-role: list-item;
-    accessible-label: hit.name + ", " + hit.time + ": " + (root.open ? hit.whole : hit.part);
+    accessible-label: hit.name + (hit.time == "" ? "" : ", " + hit.time) + ": " + (root.open ? hit.whole : hit.part);
     accessible-action-default => { root.clicked(); }
     over := TouchArea {
         clicked => { root.clicked(); }
@@ -145,6 +145,8 @@ component Found inherits Rectangle {
 }
 
 export component SearchPage inherits Rectangle {
+    private property <bool> joined: Talk.joined;
+    changed joined => { what.write(); }
     // The message that is shown completely, or -1.
     private property <int> open: -1;
     private property <int> results: Lookup.times;
@@ -165,9 +167,10 @@ export component SearchPage inherits Rectangle {
             }
             what := Field {
                 x: 16px; y: 14px; width: parent.width - 32px;
+                text <=> Lookup.text;
                 hint: "Find messages";
                 search(text) => { Lookup.typed(text); }
-                init => { self.focus(); }
+                init => { self.write(); }
             }
         }
         Label { x: 18px; y: 51px; height: 16px; width: parent.width - 36px; text: Lookup.note; color: Lookup.failed ? Skin.problem : Skin.dim; overflow: elide; }

@@ -313,6 +313,8 @@ pub enum Tell {
         ticket: Ticket,
         rows: Vec<Row>,
         more: bool,
+        /// At least one record on the searched pages was unreadable.
+        incomplete: bool,
     },
     NotSearched {
         chat: ChatId,

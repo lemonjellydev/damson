@@ -241,6 +241,8 @@ pub struct Search {
     pub rows: Vec<Row>,
     /// There are more than these.
     pub more: bool,
+    /// Some messages couldn't be read, so they weren't searched.
+    pub incomplete: bool,
 }
 
 pub fn too_long(text: &str) -> bool {
@@ -596,9 +598,11 @@ impl Talks {
                 ticket,
                 rows,
                 more,
+                incomplete,
             } => {
                 if self.search.settle(chat, ticket) {
                     (self.search.rows, self.search.more) = (rows, more);
+                    self.search.incomplete = incomplete;
                     self.search.state = Finding::Done;
                     change.search = true;
                 }
@@ -1238,6 +1242,7 @@ mod tests {
             ticket,
             rows: rows.collect(),
             more: false,
+            incomplete: false,
         };
         talks.hear(tell).search
     }
@@ -1295,8 +1300,13 @@ mod tests {
             ticket,
             rows,
             more,
+            incomplete: true,
         };
         assert!(talks.hear(tell).search && talks.search.rows.len() == 1);
+        assert!(talks.search.incomplete);
+        // The next search starts without what was missing in this one.
+        looks_for(talks.search(FRIEND, "go"), "go");
+        assert!(!talks.search.incomplete);
     }
 
     #[test]

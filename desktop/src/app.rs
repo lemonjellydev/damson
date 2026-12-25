@@ -740,6 +740,7 @@ impl App {
     /// Takes what I type. Core looks for it once I pause.
     pub fn look_for(&mut self, text: &str) {
         self.typed += 1;
+        self.write_search(text);
         let text = text.trim();
         if text.is_empty() || too_long(text) {
             return self.search_now(text);
@@ -750,6 +751,15 @@ impl App {
                 app.search_now(&text);
             }
         });
+    }
+
+    /// Both windows carry the text, so it can move between them like the conversation.
+    fn write_search(&self, text: &str) {
+        for lookup in [Lookup::get(&self.main), Lookup::get(&self.chat)] {
+            if lookup.get_text() != text {
+                lookup.set_text(text.into());
+            }
+        }
     }
 
     fn search_now(&mut self, text: &str) {
@@ -765,6 +775,7 @@ impl App {
         self.typed += 1;
         let ask = self.talks.end_search();
         self.ask(ask);
+        self.write_search("");
         self.show_found();
     }
 

@@ -145,6 +145,8 @@ export global Talk {
 
 // Looking for messages in the open chat.
 export global Lookup {
+    // What I'm looking for. It stays when the chat changes its window.
+    in-out property <string> text;
     // The newest first.
     in property <[Hit]> hits;
     // Counts up with every new result.

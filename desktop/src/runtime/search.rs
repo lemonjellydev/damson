@@ -1,10 +1,12 @@
 //! Search decrypted pages locally without building a plaintext index.
 use super::{Talk, Worker, delivery, profile::Store};
-use crate::link::{ChatId, Problem, Row, RowId, Tell, Ticket};
-use damson_core::{PeerId, sqlite::Cursor};
+use crate::link::{ChatId, MAX_QUERY_CHARS, Problem, Row, RowId, Tell, Ticket};
+use damson_core::{
+    PeerId,
+    sqlite::{Cursor, OrderedPage},
+};
 use zeroize::Zeroizing;
 
-use crate::link::MAX_QUERY_CHARS;
 const MAX_MATCHES: usize = 50;
 
 pub(super) struct Search {
@@ -12,6 +14,7 @@ pub(super) struct Search {
     ticket: Ticket,
     query: Zeroizing<String>,
     before: Option<Cursor>,
+    incomplete: bool,
     rows: Vec<Row>,
 }
 
@@ -26,6 +29,7 @@ impl Search {
             ticket,
             query: Zeroizing::new(text.to_lowercase()),
             before: None,
+            incomplete: false,
             rows: Vec::new(),
         }))
     }
@@ -36,13 +40,20 @@ impl Search {
         let page = store
             .ordered_page(peer, self.before.as_ref())
             .map_err(delivery::problem)?;
+        Ok(self.collect(page, talk))
+    }
+
+    fn collect(&mut self, page: OrderedPage, talk: &Talk) -> Option<bool> {
         for (pos, entry) in page.rows.into_iter().rev() {
-            let entry = entry.map_err(|_| Problem::DamagedRecord)?;
+            let Ok(entry) = entry else {
+                self.incomplete = true;
+                continue;
+            };
             if crate::link::match_start(&entry.text, &self.query).is_none() {
                 continue;
             }
             if self.rows.len() == MAX_MATCHES {
-                return Ok(Some(true));
+                return Some(true);
             }
             let sending = talk.sending.contains(&entry.key);
             self.rows.push(Row {
@@ -52,7 +63,7 @@ impl Search {
             });
         }
         self.before = page.older;
-        Ok(self.before.is_none().then_some(false))
+        self.before.is_none().then_some(false)
     }
 }
 
@@ -80,6 +91,7 @@ impl Worker<'_> {
                 ticket,
                 rows: search.rows,
                 more,
+                incomplete: search.incomplete,
             }),
             Err(why) => self.out.emit(Tell::NotSearched { chat, ticket, why }),
         }
@@ -98,6 +110,29 @@ mod tests {
 
     fn query(text: &str) -> Search {
         Search::new(ChatId(0), Ticket(1), text).unwrap().unwrap()
+    }
+
+    #[test]
+    fn unreadable_rows_leave_a_gap_without_hiding_older_matches() {
+        use damson_core::history::{Entry, Key, Unreadable};
+        let row = || Entry {
+            key: Key::Incoming(IncomingKey {
+                sender: PeerId(3),
+                message: 4,
+            }),
+            text: "Visible".into(),
+            confirmation: None,
+        };
+        for (text, count) in [("visible", 1), ("absent", 0)] {
+            let mut search = query(text);
+            let page = OrderedPage {
+                rows: vec![(3, Ok(row())), (4, Err(Unreadable))],
+                older: None,
+            };
+            assert_eq!(search.collect(page, &Talk::new()), Some(false));
+            assert_eq!(search.rows.len(), count);
+            assert!(search.incomplete);
+        }
     }
 
     #[test]

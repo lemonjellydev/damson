@@ -228,12 +228,26 @@ pub fn search_note(search: &Search) -> String {
     match search.state {
         Finding::TooLong => "This text is too long to look for.".into(),
         Finding::Failed(problem) => why(problem).into(),
-        Finding::Waiting if search.rows.is_empty() => "Searching".into(),
-        Finding::Done if search.rows.is_empty() => "Nothing found".into(),
-        _ if search.more => format!("The newest {} messages with this text", search.rows.len()),
-        _ => String::new(),
+        Finding::Waiting => "Searching".into(),
+        Finding::Idle => String::new(),
+        Finding::Done => {
+            let count = search.rows.len();
+            let found = match (count, search.more) {
+                (0, _) => "Nothing found".into(),
+                (_, true) => format!("The newest {count} messages with this text"),
+                (_, false) => String::new(),
+            };
+            match (found.is_empty(), search.incomplete) {
+                (_, false) => found,
+                (true, true) => UNREAD.into(),
+                (false, true) => format!("{found}. {UNREAD}"),
+            }
+        }
     }
 }
+
+/// Damaged messages can't be searched.
+const UNREAD: &str = "Some messages couldn't be read.";
 
 /// How long my code still works. `None` once it is over. Both times are in UTC seconds.
 pub fn expires(at: i64, now: i64) -> Option<String> {
@@ -751,6 +765,7 @@ mod tests {
             ticket,
             rows,
             more: false,
+            incomplete: false,
         });
         let found = hits(&talks.search, "Me", "Alpha", NOW, &chrono::Utc);
         assert_eq!(found.len(), 2, "a damaged message has no text to show");
@@ -768,5 +783,18 @@ mod tests {
         assert!(search_note(&talks.search).starts_with("The newest 3 "));
         talks.search.rows.clear();
         assert_eq!(search_note(&talks.search), "Nothing found");
+    }
+
+    #[test]
+    fn a_search_never_hides_that_messages_were_missing() {
+        let mut search = Search::default();
+        (search.state, search.incomplete) = (Finding::Done, true);
+        let note = search_note(&search);
+        assert_eq!(note, format!("Nothing found. {UNREAD}"));
+        search.rows = rows(&[(0, Body::Theirs("Go".into()))]);
+        assert_eq!(search_note(&search), UNREAD);
+        search.more = true;
+        assert!(search_note(&search).starts_with("The newest 1 "));
+        assert!(search_note(&search).ends_with(UNREAD));
     }
 }

@@ -221,9 +221,11 @@ export component Glyph inherits Rectangle {
 
 // The search field above the list.
 export component Field inherits Rectangle {
+    in-out property <string> text <=> find.text;
     in property <string> hint: "Find a chat";
     callback search(string);
-    forward-focus: find;
+    // Writing goes on behind the text that is there.
+    public function write() { find.focus(); find.set-selection-offsets(2147483647, 2147483647); }
     height: 28px;
     border-radius: 4px;
     background: Skin.field;

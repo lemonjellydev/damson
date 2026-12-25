@@ -32,6 +32,7 @@ Use disposable profiles and avoid sensitive information.
 
 Open **Search** in a chat to find text in that conversation on this device,
 including while offline. Search shows up to 50 matches, newest first.
+It tells you if it skipped an unreadable message.
 
 Messages can be sent while both friends are online. A check mark means
 the other app saved the message and this app saved its receipt.
