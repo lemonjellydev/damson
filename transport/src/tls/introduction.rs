@@ -29,6 +29,14 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Instant;
 
+mod reconnect;
+
+enum RequesterTrust {
+    Certificate,
+    Profile,
+    SavedProfile([u8; 32]),
+}
+
 const INTRODUCE: &[u8] = b"damson-invite/1";
 const CONFIRM: &[u8] = b"damson-confirm/1";
 
@@ -191,27 +199,48 @@ impl InvitationKey {
         deadline: Instant,
         raw: bool,
     ) -> io::Result<Link> {
-        // Prove control of the requester's credential before offering a decision.
-        // Present only the temporary key until the inviter explicitly approves.
+        self.accept_with(
+            stream,
+            deadline,
+            if raw {
+                RequesterTrust::Profile
+            } else {
+                RequesterTrust::Certificate
+            },
+        )
+    }
+
+    fn accept_with(
+        &self,
+        stream: TcpStream,
+        deadline: Instant,
+        requester: RequesterTrust,
+    ) -> io::Result<Link> {
+        // A reconnect must check the saved key in the outer handshake.
+        // Only a new invitation may admit a previously unknown requester.
         let crypto = provider()?;
+        let raw = |expected| {
+            Arc::new(RawRequester {
+                expected,
+                algorithms: crypto.signature_verification_algorithms,
+            })
+        };
+        let (protocol, verifier): (_, Arc<dyn ClientCertVerifier>) = match requester {
+            RequesterTrust::Certificate => (INTRODUCE, Arc::new(Requester(crypto.clone()))),
+            RequesterTrust::Profile => (INTRODUCE, raw(None)),
+            RequesterTrust::SavedProfile(pin) => (reconnect::RECONNECT, raw(Some(pin))),
+        };
         let config = ServerConfig::builder_with_provider(crypto.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|_| refused())?
-            .with_client_cert_verifier(if raw {
-                Arc::new(RawRequester {
-                    expected: None,
-                    algorithms: crypto.signature_verification_algorithms,
-                })
-            } else {
-                Arc::new(Requester(crypto))
-            })
+            .with_client_cert_verifier(verifier)
             .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(
                 self.key.clone(),
             )));
         Link::handshake(
             stream,
-            server_connection(config, INTRODUCE)?,
-            INTRODUCE,
+            server_connection(config, protocol)?,
+            protocol,
             deadline,
         )
     }
@@ -337,6 +366,16 @@ pub(crate) fn connect(
     profile: &Identity,
     deadline: Instant,
 ) -> io::Result<Link> {
+    connect_with(stream, pin, profile, deadline, INTRODUCE)
+}
+
+fn connect_with(
+    stream: TcpStream,
+    pin: [u8; 32],
+    profile: &Identity,
+    deadline: Instant,
+    protocol: &[u8],
+) -> io::Result<Link> {
     let provider = provider()?;
     let verifier = Pin {
         expected: pin,
@@ -350,8 +389,8 @@ pub(crate) fn connect(
         .with_client_cert_resolver(profile.key.clone());
     Link::handshake(
         stream,
-        client_connection(config, INTRODUCE)?,
-        INTRODUCE,
+        client_connection(config, protocol)?,
+        protocol,
         deadline,
     )
 }

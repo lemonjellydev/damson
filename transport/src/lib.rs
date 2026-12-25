@@ -1,7 +1,8 @@
 //! Blocking pairing and message exchange on loopback.
 //!
 //! Use [`pairing`] to establish an in-memory contact with a temporary
-//! invitation, or [`Session::open`] for peers with prearranged trust.
+//! invitation. Use [`Session::reconnect`] for saved profiles and
+//! [`Session::open`] for prearranged certificates.
 //!
 //! Use a separate worker for each connection. Dispatch work only after
 //! authentication. Keep the same profile store for the entire session.
@@ -166,6 +167,25 @@ impl Session {
         })
     }
 
+    /// Reconnect two saved profiles on an already connected loopback stream.
+    /// Load the peer ID, public key and rendezvous secret together from
+    /// the authenticated contact record. This never enrolls a new contact.
+    /// The earlier of the supplied deadline and five seconds bounds setup.
+    pub fn reconnect(
+        stream: TcpStream,
+        role: Role,
+        identity: &Identity,
+        peer: PeerId,
+        expected: &[u8],
+        rendezvous: &[u8; 32],
+        deadline: Instant,
+    ) -> io::Result<Self> {
+        let deadline = deadline.min(Instant::now() + pairing::REQUEST_TIMEOUT);
+        let link = tls::Link::reconnect(stream, role, identity, expected, rendezvous, deadline)
+            .map_err(|e| io::Error::from(e.kind()))?;
+        Self::ready(link, role, peer, deadline)
+    }
+
     fn write(&mut self, frame: Frame, deadline: Instant) -> io::Result<()> {
         let mut bytes = Vec::new();
         frame.write_to(&mut bytes)?;
@@ -301,7 +321,21 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Ipv4Addr, TcpListener};
     use std::time::Duration;
+
+    pub(crate) fn profile(name: &str) -> Identity {
+        use aws_lc_rs::signature::{ML_DSA_65_SIGNING, PqdsaKeyPair};
+        let pair = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
+        let data = pair.to_pkcs8v1().unwrap();
+        Identity::from_pkcs8(data.as_ref(), name).unwrap()
+    }
+
+    pub(crate) fn streams() -> io::Result<(TcpStream, TcpStream)> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let client = TcpStream::connect_timeout(&listener.local_addr()?, Duration::from_secs(2))?;
+        Ok((listener.accept()?.0, client))
+    }
 
     fn start(pending: &mut Pending, id: u128, deadline: Instant) -> MessageKey {
         pending

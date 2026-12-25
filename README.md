@@ -49,6 +49,10 @@ signing key. The TLS 1.3 handshake requires X25519MLKEM768, and messages
 use AES-256-GCM. Pairing uses a fresh invitation key. The requester
 discloses a public key and display name to the inviter before approval.
 
+The transport library can reconnect saved profiles over an existing
+loopback socket. It requires the public key and shared secret saved during
+pairing. The desktop app still uses local files to arrange reconnection.
+
 The separate prearranged certificate API exposes
 the listening certificate to a connecting peer before authentication.
 

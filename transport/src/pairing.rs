@@ -16,7 +16,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant, SystemTime};
 
 pub const LIFETIME: Duration = Duration::from_secs(15 * 60);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PENDING: usize = 8;
 const MAX_ATTEMPTS: usize = 32;
 pub(crate) const MAX_CERT: usize = 16 * 1024;
@@ -566,25 +566,8 @@ impl Contact {
     /// Called only after saving the contact and checking its pinned identity.
     /// Both peers signal persistence before any chat frame can be sent.
     pub fn start_chat(mut self, peer: PeerId, deadline: Instant) -> io::Result<Session> {
-        let mut link = self.approved.take().ok_or_else(refused)?;
-        // The client must finish reading the final nested TLS record
-        // before the server switches the outer stream to chat frames.
-        const READY: &[u8; 14] = b"damson-ready/1";
-        if matches!(self.role, Role::Client) {
-            link.write(READY, deadline)?;
-        }
-        let mut marker = [0; 14];
-        link.read(deadline, |r| r.read_exact(&mut marker))?;
-        if marker != *READY {
-            return Err(refused());
-        }
-        if matches!(self.role, Role::Server) {
-            link.write(READY, deadline)?;
-        }
-        Ok(Session {
-            link: Some(link),
-            pending: crate::Pending::new(peer),
-        })
+        let link = self.approved.take().ok_or_else(refused)?;
+        Session::ready(link, self.role, peer, deadline)
     }
 
     pub fn peer(&self) -> PeerId {
@@ -609,7 +592,8 @@ impl Contact {
         self.verified
     }
 
-    /// Open a fresh chat using only this pair's established credentials.
+    /// Open a fresh chat using a prearranged certificate pair. Saved raw
+    /// profiles require the rendezvous secret and [Session::reconnect].
     pub fn open(&self, stream: TcpStream, role: Role, deadline: Instant) -> io::Result<Session> {
         Session::open(
             stream,
@@ -622,16 +606,38 @@ impl Contact {
     }
 }
 
+impl Session {
+    pub(super) fn ready(
+        mut link: Link,
+        role: Role,
+        peer: PeerId,
+        deadline: Instant,
+    ) -> io::Result<Self> {
+        // The client must finish reading the final nested TLS record
+        // before the server switches the outer stream to chat frames.
+        const READY: &[u8; 14] = b"damson-ready/1";
+        if matches!(role, Role::Client) {
+            link.write(READY, deadline)?;
+        }
+        let mut marker = [0; 14];
+        link.read(deadline, |r| r.read_exact(&mut marker))?;
+        if marker != *READY {
+            return Err(refused());
+        }
+        if matches!(role, Role::Server) {
+            link.write(READY, deadline)?;
+        }
+        Ok(Self {
+            link: Some(link),
+            pending: crate::Pending::new(peer),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn profile(name: &str) -> Identity {
-        use aws_lc_rs::signature::{ML_DSA_65_SIGNING, PqdsaKeyPair};
-        let pair = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING).unwrap();
-        let data = pair.to_pkcs8v1().unwrap();
-        Identity::from_pkcs8(data.as_ref(), name).unwrap()
-    }
+    use crate::tests::{profile, streams};
 
     #[test]
     fn named_profiles_require_mutual_approval_and_persistence() -> io::Result<()> {
@@ -669,6 +675,177 @@ mod tests {
         let session = contact.start_chat(PeerId(2), deadline)?;
         assert!(saved == join.join().unwrap()?);
         assert_eq!(session.finish().count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn declining_exposes_only_the_temporary_listener_key() -> io::Result<()> {
+        let local = profile("North");
+        let remote = profile("South");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut previous = None;
+        for _ in 0..2 {
+            let mut invite = Invitation::create(&local, &listener)?;
+            let code = Code::parse(&invite.code()?)?;
+            let until = Instant::now() + Duration::from_secs(5);
+            let caller = remote.clone();
+            let join = std::thread::spawn(move || -> io::Result<_> {
+                let waiting = code.send_request(&caller, until)?;
+                let presented = waiting.link.requester()?;
+                assert!(waiting.decision(until)?.is_none());
+                Ok(presented)
+            });
+            let id = invite.receive(listener.accept()?.0, until)?;
+            let (name, public) = invite.requester(id).unwrap();
+            assert!(name == remote.name && public == remote.public_key());
+            invite.decline(id, until)?;
+            let key = join.join().unwrap()?;
+            assert!(key.as_ref() != local.public_key());
+            assert!(previous.as_ref() != Some(&key));
+            previous = Some(key);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn saved_profiles_reconnect_after_the_invitation_is_gone() -> io::Result<()> {
+        let local = profile("North");
+        let remote = profile("South");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut invite = Invitation::create(&local, &listener)?;
+        let code = Code::parse(&invite.code()?)?;
+        let until = Instant::now() + Duration::from_secs(8);
+        let remote_identity = remote.clone();
+        let other = std::thread::spawn(move || -> io::Result<_> {
+            let contact = code
+                .send_request(&remote_identity, until)?
+                .decision(until)?
+                .ok_or_else(refused)?;
+            let record = (
+                contact.peer(),
+                contact.public_key().to_vec(),
+                *contact.contact_secrets().2,
+            );
+            drop(contact.start_chat(record.0, until)?);
+            Ok(record)
+        });
+        let id = invite.receive(listener.accept()?.0, until)?;
+        let contact = invite.approve(id, until)?;
+        let saved = (
+            contact.peer(),
+            contact.public_key().to_vec(),
+            *contact.contact_secrets().2,
+        );
+        drop(contact.start_chat(saved.0, until)?);
+        let received = other.join().unwrap()?;
+        drop(invite);
+        drop(listener);
+
+        for (a, b) in [(Role::Server, Role::Client), (Role::Client, Role::Server)] {
+            let (left, right) = streams()?;
+            std::thread::scope(|scope| -> io::Result<()> {
+                let join = scope.spawn(|| {
+                    Session::reconnect(
+                        right,
+                        b,
+                        &remote,
+                        received.0,
+                        &received.1,
+                        &received.2,
+                        until,
+                    )
+                });
+                let session =
+                    Session::reconnect(left, a, &local, saved.0, &saved.1, &saved.2, until)?;
+                let peer = join.join().unwrap()?;
+                assert!(session.pending.peer == saved.0 && peer.pending.peer == received.0);
+                assert_eq!(session.finish().count(), 0);
+                assert_eq!(peer.finish().count(), 0);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reconnect_rejects_replaced_profiles_and_unrelated_routes() -> io::Result<()> {
+        let a = profile("North");
+        let b = profile("South");
+        let replaced_a = profile("North");
+        let replaced_b = profile("South");
+        let mut route = [0; 32];
+        rand::fill(&mut route).unwrap();
+        let mut other = route;
+        other[0] ^= 1;
+        for (server, client, secret) in [
+            (&replaced_a, &b, &route),
+            (&a, &replaced_b, &route),
+            (&a, &b, &other),
+        ] {
+            let (left, right) = streams()?;
+            let until = Instant::now() + Duration::from_secs(3);
+            std::thread::scope(|scope| {
+                let join = scope.spawn(|| {
+                    Session::reconnect(
+                        right,
+                        Role::Client,
+                        client,
+                        PeerId(1),
+                        a.public_key(),
+                        secret,
+                        until,
+                    )
+                });
+                let res = Session::reconnect(
+                    left,
+                    Role::Server,
+                    server,
+                    PeerId(2),
+                    b.public_key(),
+                    &route,
+                    until,
+                );
+                assert!(res.is_err());
+                assert_eq!(
+                    join.join().unwrap().err().unwrap().kind(),
+                    io::ErrorKind::PermissionDenied
+                );
+            });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_reconnect_does_not_send_profile_data() -> io::Result<()> {
+        use std::io::{Read, Write};
+        let local = profile("North");
+        let expected = profile("South");
+        let mut route = [0; 32];
+        rand::fill(&mut route).unwrap();
+        for silent in [false, true] {
+            let (stream, mut observer) = streams()?;
+            observer.set_read_timeout(Some(Duration::from_secs(2)))?;
+            if !silent {
+                observer.write_all(&[0; 60])?;
+            }
+            let until = Instant::now() + Duration::from_millis(150);
+            let result = Session::reconnect(
+                stream,
+                Role::Client,
+                &local,
+                PeerId(1),
+                expected.public_key(),
+                &route,
+                until,
+            );
+            let kind = if silent {
+                io::ErrorKind::TimedOut
+            } else {
+                io::ErrorKind::PermissionDenied
+            };
+            assert_eq!(result.err().unwrap().kind(), kind);
+            assert_eq!(observer.read(&mut [0])?, 0);
+        }
         Ok(())
     }
 

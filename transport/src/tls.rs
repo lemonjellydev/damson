@@ -176,6 +176,16 @@ struct TimedSocket {
     deadline: Instant,
 }
 impl TimedSocket {
+    fn local(stream: TcpStream, deadline: Instant) -> io::Result<Self> {
+        if !stream.local_addr()?.ip().is_loopback() || !stream.peer_addr()?.ip().is_loopback() {
+            return Err(refused());
+        }
+        stream.set_nonblocking(false)?;
+        let socket = Self { stream, deadline };
+        socket.remaining()?;
+        Ok(socket)
+    }
+
     fn remaining(&self) -> io::Result<Duration> {
         self.deadline
             .checked_duration_since(Instant::now())
@@ -284,12 +294,7 @@ impl Link {
         protocol: &[u8],
         deadline: Instant,
     ) -> io::Result<Self> {
-        if !stream.local_addr()?.ip().is_loopback() || !stream.peer_addr()?.ip().is_loopback() {
-            return Err(refused());
-        }
-        stream.set_nonblocking(false)?;
-        let mut socket = TimedSocket { stream, deadline };
-        socket.remaining()?;
+        let mut socket = TimedSocket::local(stream, deadline)?;
         tls.complete_io(&mut socket)?;
         socket.remaining()?;
         validate(&tls, protocol)?;
