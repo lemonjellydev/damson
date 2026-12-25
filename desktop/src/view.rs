@@ -2,8 +2,8 @@
 
 use crate::clock::Moment;
 use crate::link::{
-    Answered, Body, Chat, CodeProblem, Connection, Delivery, Presence, Problem, ProfileProblem,
-    RequestMatch, Row, match_start,
+    Answered, Body, Bond, Chat, CodeProblem, Connection, Delivery, ManageProblem, Management,
+    Presence, Problem, ProfileProblem, RequestMatch, Row, match_start,
 };
 use crate::talks::{Compared, Finding, Joining, Search, Talk, Talks, Trouble};
 use crate::{ChatItem, Hit, Line};
@@ -13,9 +13,19 @@ use slint::StyledText;
 /// A pause of this many seconds gets a new time in the conversation.
 const PAUSE: i64 = 5 * 60;
 
+/// "friend", "removed" or "blocked"
+pub fn bond(chat: &Chat) -> &'static str {
+    match chat.bond {
+        Bond::Friend => "friend",
+        Bond::Removed => "removed",
+        Bond::Blocked => "blocked",
+    }
+}
+
 /// "play", "online" or "offline"
 pub fn state(chat: &Chat) -> &'static str {
     match chat.presence {
+        _ if chat.bond != Bond::Friend => "offline",
         Presence::Offline | Presence::Reconnecting => "offline",
         _ if chat.playing.is_some() => "play",
         Presence::Online => "online",
@@ -24,6 +34,7 @@ pub fn state(chat: &Chat) -> &'static str {
 
 pub fn doing(chat: &Chat) -> String {
     match (&chat.playing, chat.presence) {
+        _ if chat.bond != Bond::Friend => bond(chat).into(),
         (_, Presence::Offline) => "offline".into(),
         (_, Presence::Reconnecting) => "reconnecting".into(),
         (Some(playing), _) => format!("{}, {}", playing.game, duration(playing.minutes)),
@@ -34,10 +45,12 @@ pub fn doing(chat: &Chat) -> String {
 
 /// Whether they are there, for their card.
 pub fn standing(chat: &Chat) -> &'static str {
-    match chat.presence {
-        Presence::Online => "Online",
-        Presence::Reconnecting => "Reconnecting",
-        Presence::Offline => "Offline",
+    match (chat.bond, chat.presence) {
+        (Bond::Removed, _) => "Removed",
+        (Bond::Blocked, _) => "Blocked",
+        (_, Presence::Online) => "Online",
+        (_, Presence::Reconnecting) => "Reconnecting",
+        (_, Presence::Offline) => "Offline",
     }
 }
 
@@ -57,6 +70,32 @@ pub fn initial(name: &str) -> String {
         .unwrap_or_default()
 }
 
+/// A chat as a row of the list.
+fn row(chat: &Chat) -> ChatItem {
+    ChatItem {
+        id: format!("c{}", chat.id.0).into(),
+        name: chat.name.as_str().into(),
+        initial: initial(&chat.name).into(),
+        bond: bond(chat).into(),
+        state: state(chat).into(),
+        doing: doing(chat).into(),
+        brief: match (&chat.playing, state(chat)) {
+            _ if chat.bond != Bond::Friend => bond(chat).into(),
+            (Some(playing), "play") => playing.game.as_str().into(),
+            (_, state) => state.into(),
+        },
+        unread: i32::try_from(chat.unread).unwrap_or(i32::MAX),
+    }
+}
+
+/// Everybody I blocked, for the settings.
+pub fn blocked(talks: &Talks) -> Vec<ChatItem> {
+    let blocked = talks.chats.iter().filter(|c| c.bond == Bond::Blocked);
+    let mut blocked: Vec<_> = blocked.map(row).collect();
+    blocked.sort_by_cached_key(|c| c.name.to_lowercase());
+    blocked
+}
+
 /// The orders of the list. The first is the one core gives.
 pub const ORDERS: [&str; 3] = ["Newest first", "Online first", "By name"];
 
@@ -73,19 +112,7 @@ pub fn list(talks: &Talks, find: &str, order: &str) -> Vec<ChatItem> {
         brief: "asks".into(),
         ..Default::default()
     });
-    let chats = talks.chats.iter().map(|c| ChatItem {
-        id: format!("c{}", c.id.0).into(),
-        name: c.name.as_str().into(),
-        initial: initial(&c.name).into(),
-        state: state(c).into(),
-        doing: doing(c).into(),
-        brief: match (&c.playing, state(c)) {
-            (Some(playing), "play") => playing.game.as_str().into(),
-            (_, state) => state.into(),
-        },
-        unread: i32::try_from(c.unread).unwrap_or(i32::MAX),
-    });
-    let mut chats: Vec<_> = chats.collect();
+    let mut chats: Vec<_> = talks.chats.iter().map(row).collect();
     // Sorting keeps the order of equal rows.
     if order == ORDERS[1] {
         chats.sort_by_key(|c| c.state == "offline");
@@ -292,6 +319,8 @@ pub struct Notice {
 
 pub const GO_ONLINE: &str = "Go Online";
 pub const TRY_NOW: &str = "Try Now";
+pub const ADD_FRIEND: &str = "Add Friend";
+pub const UNBLOCK: &str = "Unblock";
 
 /// Whatever needs an answer comes first, then what keeps messages from going out.
 pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) -> Notice {
@@ -315,7 +344,11 @@ pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) ->
         };
         return say("Checking", detail, "");
     }
-    match talk.trouble() {
+    let trouble = match chat.bond {
+        Bond::Friend => talk.trouble(),
+        Bond::Removed | Bond::Blocked => talk.stored_trouble(),
+    };
+    match trouble {
         Some(Trouble::Sending(problem)) => {
             let detail = if talk.missed_message() {
                 format!("Incoming message unconfirmed. {}", why(problem))
@@ -344,7 +377,25 @@ pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) ->
             };
             return say("Your unsent text can't be read", detail, "");
         }
+        // There is nothing else to do here than reading.
+        Some(Trouble::History(problem)) if chat.bond != Bond::Friend => {
+            return say("Messages can't be shown", why(problem), "");
+        }
         _ => {}
+    }
+    match chat.bond {
+        Bond::Friend => {}
+        Bond::Removed => {
+            let detail = "You need a new code to become friends again.";
+            return say("You removed this friend", detail, ADD_FRIEND);
+        }
+        Bond::Blocked => {
+            return say(
+                "You blocked this person",
+                "They can't write to you.",
+                UNBLOCK,
+            );
+        }
     }
     match (connection, chat.presence) {
         (Connection::Offline, _) => {
@@ -356,7 +407,7 @@ pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) ->
         }
         _ => {}
     }
-    match talk.trouble() {
+    match trouble {
         Some(Trouble::History(problem)) => say("Messages can't be shown", why(problem), ""),
         _ => Notice::default(),
     }
@@ -364,7 +415,8 @@ pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) ->
 
 /// Whether a text can go out right now.
 pub fn ready(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) -> bool {
-    !broken && connection == Connection::Online && state(chat) != "offline" && !talk.saving()
+    let there = connection == Connection::Online && state(chat) != "offline";
+    !broken && there && !talk.saving() && !talk.parting()
 }
 
 pub fn connection(connection: Connection) -> &'static str {
@@ -418,6 +470,10 @@ pub fn advice(known: RequestMatch, name: &str, rival: bool) -> String {
             "You are already friends with {name}. If you accept, your chat stays as it is, and \
              you both have to verify each other again."
         ),
+        RequestMatch::Returning => format!(
+            "This is {name}, who you removed. If you accept, your chat goes on where it ended, \
+             and you both have to verify each other again."
+        ),
     }
 }
 
@@ -427,6 +483,62 @@ pub fn namesake(name: &str) -> Notice {
         headline: "Two friends have the same name",
         detail: format!("Verify {name} in the profile, so you know who this is."),
         action: "",
+    }
+}
+
+/// The question before a friendship ends: a headline, what it means, and the button.
+pub fn parting(change: &Management, chat: &Chat) -> Option<(String, &'static str, &'static str)> {
+    let name = &chat.name;
+    match (change, chat.bond) {
+        (Management::Remove, _) => Some((
+            format!("Remove {name}?"),
+            "They aren't told. You need a new code to become friends again. The messages stay on \
+             this computer.",
+            "Remove",
+        )),
+        (Management::Block, Bond::Friend) => Some((
+            format!("Block {name}?"),
+            "Until you unblock it in the settings under Privacy, this profile can't write to you \
+             or ask to be friends again. They aren't told, but they could ask you with another \
+             profile. The messages stay on this computer.",
+            "Block",
+        )),
+        (Management::Block, _) => Some((
+            format!("Block {name}?"),
+            "Until you unblock it in the settings under Privacy, you won't get requests from this \
+             profile. They aren't told, but they could ask you with another profile.",
+            "Block",
+        )),
+        (Management::Rename(_) | Management::Unblock, _) => None,
+    }
+}
+
+/// Why a change to a friend didn't work.
+pub fn manage_problem(problem: ManageProblem) -> &'static str {
+    match problem {
+        ManageProblem::NameNotValid => profile_problem(ProfileProblem::NameNotValid),
+        ManageProblem::NotAllowed => "This isn't possible anymore.",
+        ManageProblem::DurabilityUnknown => {
+            "The change works now, but it isn't certain that it was saved. Check it again after \
+             you restart Damson."
+        }
+        ManageProblem::Storage(problem) => why(problem),
+    }
+}
+
+/// The same with a headline, for a message of its own.
+pub fn unmanaged(change: &Management, problem: ManageProblem, chat: &Chat) -> (String, String) {
+    let why = manage_problem(problem);
+    if problem == ManageProblem::DurabilityUnknown {
+        return ("This change may not be saved".into(), why.into());
+    }
+    let name = &chat.name;
+    let stays = format!("{why} Nothing has changed, so they can still reach you.");
+    match change {
+        Management::Rename(_) => ("The nickname isn't saved".into(), why.into()),
+        Management::Remove => (format!("{name} isn't removed"), stays),
+        Management::Block => (format!("{name} isn't blocked"), stays),
+        Management::Unblock => (format!("{name} is still blocked"), why.into()),
     }
 }
 
@@ -454,6 +566,10 @@ pub fn joining(joining: Joining) -> &'static str {
         }
         Joining::Failed(CodeProblem::Stopped) => "The request was canceled.",
         Joining::Failed(CodeProblem::Declined) => "Your request was declined.",
+        Joining::Failed(CodeProblem::Blocked) => {
+            "This code is from somebody you blocked. Unblock them in the settings under Privacy \
+             first, then ask for a new code."
+        }
         Joining::Failed(CodeProblem::Uncertain) => {
             "It isn't certain that both sides saved the friendship. If your friend doesn't \
              appear in your list, ask for a new code."
@@ -661,6 +777,8 @@ mod tests {
         Chat {
             id: ChatId(id),
             name: name.into(),
+            given: name.into(),
+            bond: Bond::Friend,
             presence,
             playing: game.map(|game| Playing {
                 game: game.into(),
@@ -727,7 +845,10 @@ mod tests {
         let rival = |known| advice(known, "Alpha", true);
         assert_eq!(rival(RequestMatch::New), rival(RequestMatch::SameName));
         assert_ne!(rival(RequestMatch::New), say(RequestMatch::New));
-        assert_eq!(rival(RequestMatch::SameKey), say(RequestMatch::SameKey));
+        for proven in [RequestMatch::SameKey, RequestMatch::Returning] {
+            assert_eq!(rival(proven), say(proven));
+        }
+        assert!(say(RequestMatch::Returning).contains("Alpha, who you removed"));
     }
 
     #[test]
@@ -761,6 +882,83 @@ mod tests {
         talks.chats.push(second.clone());
         assert!(talks.has_namesake(&first) && talks.has_namesake(&second));
         assert!(namesake(&second.name).detail.contains(&second.name));
+        talks.chats[2].bond = Bond::Removed;
+        assert!(!talks.has_namesake(&first), "they aren't a friend anymore");
+    }
+
+    #[test]
+    fn whoever_is_not_a_friend_can_only_be_read() {
+        let mut talks = Talks::default();
+        // Whatever core still says about the connection.
+        let friend = chat(1, "Bravo", Presence::Online, Some("Game One"));
+        let ended = |id, name: &str, bond| Chat {
+            id: ChatId(id),
+            name: name.into(),
+            bond,
+            ..friend.clone()
+        };
+        let removed = ended(2, "Charlie", Bond::Removed);
+        let blocked_ones = [
+            ended(3, "Delta", Bond::Blocked),
+            ended(4, "alpha", Bond::Blocked),
+        ];
+        talks.chats = vec![friend.clone(), removed.clone()];
+        talks.chats.extend(blocked_ones.clone());
+        let shown = list(&talks, "", "");
+        let says =
+            |i: usize| [&shown[i].state, &shown[i].doing, &shown[i].brief].map(|s| s.as_str());
+        assert_eq!(says(1), ["offline", "removed", "removed"]);
+        assert_eq!(says(2), ["offline", "blocked", "blocked"]);
+        let names = blocked(&talks).into_iter().map(|c| c.name.to_string());
+        assert_eq!(names.collect::<Vec<_>>(), ["alpha", "Delta"]);
+        for (chat, action) in [(&removed, ADD_FRIEND), (&blocked_ones[0], UNBLOCK)] {
+            for connection in [Connection::Online, Connection::Offline] {
+                let talk = talks.talk(chat.id);
+                assert_eq!(notice(false, connection, chat, talk).action, action);
+                assert!(!ready(false, connection, chat, talk));
+            }
+            // An answer that comes late doesn't hide that.
+            let why = Some(Problem::DiskFull);
+            talks.hear(Tell::NotReceived { chat: chat.id, why });
+            let said = notice(false, Connection::Online, chat, talks.talk(chat.id));
+            assert_eq!(said.action, action);
+            // Without the messages there is nothing to read.
+            let why = Problem::NewerHistory;
+            talks.hear(Tell::NoHistory { chat: chat.id, why });
+            let said = notice(false, Connection::Online, chat, talks.talk(chat.id));
+            assert_eq!(said.headline, "Messages can't be shown");
+        }
+    }
+
+    #[test]
+    fn a_friendship_never_ends_without_a_question() {
+        let friend = chat(1, "Alpha", Presence::Online, None);
+        for change in [Management::Remove, Management::Block] {
+            let (headline, _, action) = parting(&change, &friend).unwrap();
+            assert_eq!(headline, format!("{action} Alpha?"));
+            let why = ManageProblem::Storage(Problem::DiskFull);
+            let (_, said) = unmanaged(&change, why, &friend);
+            assert!(said.contains("disk is full") && said.contains("still reach you"));
+        }
+        assert!(parting(&Management::Unblock, &friend).is_none());
+        // A code that still works can tell a blocked person that I'm online.
+        for bond in [Bond::Friend, Bond::Removed] {
+            let mut chat = friend.clone();
+            chat.bond = bond;
+            let (_, text, _) = parting(&Management::Block, &chat).unwrap();
+            assert!(text.contains("this profile") && !text.contains("online"));
+        }
+        // It was made, only nobody knows whether it lasts.
+        for change in [
+            Management::Rename("Bravo".into()),
+            Management::Remove,
+            Management::Block,
+            Management::Unblock,
+        ] {
+            let (headline, said) = unmanaged(&change, ManageProblem::DurabilityUnknown, &friend);
+            assert_eq!(headline, "This change may not be saved");
+            assert!(said.contains("works now") && said.contains("restart"));
+        }
     }
 
     #[test]
@@ -773,6 +971,7 @@ mod tests {
             CodeProblem::NotConnected,
             CodeProblem::Stopped,
             CodeProblem::Declined,
+            CodeProblem::Blocked,
             CodeProblem::Uncertain,
         ]
         .map(Joining::Failed);

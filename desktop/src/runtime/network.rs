@@ -4,7 +4,7 @@ use super::{
     profile::Friend,
     vault::{self, hex},
 };
-use crate::link::{Answered, CodeProblem, Request, RequestId, RequestMatch};
+use crate::link::{Answered, Bond, CodeProblem, Request, RequestId, RequestMatch};
 use aws_lc_rs::digest::{self, SHA256};
 use damson_transport::{
     Identity,
@@ -71,6 +71,9 @@ impl Offer {
         self.invitation.is_active()
     }
     pub fn publish(root: &Path, identity: &Identity, f: &Friend) -> io::Result<Self> {
+        if !f.can_connect() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let mut offer = Self::new(identity)?;
         let code = Zeroizing::new(offer.code()?.into_bytes());
         let path = route(root, f);
@@ -78,8 +81,8 @@ impl Offer {
         offer.path = Some(path);
         Ok(offer)
     }
-    fn receive(&mut self) -> io::Result<pairing::RequestId> {
-        if let Some(result) = self.invitation.poll_receive() {
+    fn receive(&mut self, allow: impl FnOnce(&[u8]) -> bool) -> io::Result<pairing::RequestId> {
+        if let Some(result) = self.invitation.poll_receive_if(allow) {
             return result;
         }
         if self.accept_after > Instant::now() {
@@ -93,15 +96,7 @@ impl Offer {
         Err(io::ErrorKind::WouldBlock.into())
     }
     pub fn resume(&mut self, expected: &[u8]) -> io::Result<Contact> {
-        let id = self.receive()?;
-        if !self
-            .invitation
-            .requester(id)
-            .is_some_and(|(_, key)| key == expected)
-        {
-            self.invitation.decline(id, deadline())?;
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
+        let id = self.receive(|key| key == expected)?;
         self.invitation.approve(id, deadline())
     }
     pub fn requests(&self) -> Vec<Request> {
@@ -111,10 +106,13 @@ impl Offer {
         let count = self.requests.len();
         let pending = self.invitation.pending();
         self.requests.retain(|(_, id)| pending.contains(id));
-        if let Ok(id) = self.receive()
+        if let Ok(id) = self.receive(|key| !blocked(friends, key))
             && let Some((name, key)) = self.invitation.requester(id)
         {
-            let (known, name) = classify(name, key, friends);
+            let Some((known, name)) = classify(name, key, friends) else {
+                self.invitation.dismiss(id);
+                return self.requests.len() != count;
+            };
             *next += 1;
             self.requests.push((
                 Request {
@@ -133,18 +131,25 @@ impl Offer {
     // warning has changed since the window was drawn.
     pub fn refresh(&mut self, next: &mut u64, friends: &[Friend]) -> bool {
         let mut changed = false;
-        for (request, id) in &mut self.requests {
-            if let Some((name, key)) = self.invitation.requester(*id) {
-                let (known, name) = classify(name, key, friends);
-                if request.known != known || request.name != name {
-                    *next += 1;
-                    request.id = RequestId(*next);
-                    request.name = name.to_owned();
-                    request.known = known;
-                    changed = true;
-                }
+        self.requests.retain_mut(|(request, id)| {
+            let Some((name, key)) = self.invitation.requester(*id) else {
+                changed = true;
+                return false;
+            };
+            let Some((known, name)) = classify(name, key, friends) else {
+                self.invitation.dismiss(*id);
+                changed = true;
+                return false;
+            };
+            if request.known != known || request.name != name {
+                *next += 1;
+                request.id = RequestId(*next);
+                request.name = name.to_owned();
+                request.known = known;
+                changed = true;
             }
-        }
+            true
+        });
         changed
     }
 
@@ -166,18 +171,37 @@ impl Offer {
     }
 }
 
-fn classify<'a>(name: &'a str, key: &[u8], friends: &'a [Friend]) -> (RequestMatch, &'a str) {
-    if let Some(friend) = friends.iter().find(|f| f.active && f.public == key) {
-        return (RequestMatch::SameKey, &friend.name);
-    }
-    if friends
+pub(super) fn blocked(friends: &[Friend], key: &[u8]) -> bool {
+    friends
         .iter()
-        .any(|f| f.active && crate::link::same_name(&f.name, name))
-    {
-        (RequestMatch::SameName, name)
-    } else {
-        (RequestMatch::New, name)
+        .any(|f| f.bond == Some(Bond::Blocked) && f.public == key)
+}
+
+fn classify<'a>(
+    name: &'a str,
+    key: &[u8],
+    friends: &'a [Friend],
+) -> Option<(RequestMatch, &'a str)> {
+    if let Some(friend) = friends.iter().find(|f| f.public == key) {
+        match friend.bond {
+            Some(Bond::Blocked) => return None,
+            Some(Bond::Removed) => return Some((RequestMatch::Returning, friend.display())),
+            Some(Bond::Friend) => return Some((RequestMatch::SameKey, friend.display())),
+            None => {}
+        }
     }
+    let namesake = friends.iter().any(|f| {
+        f.bond == Some(Bond::Friend)
+            && (crate::link::same_name(&f.name, name) || crate::link::same_name(f.display(), name))
+    });
+    Some((
+        if namesake {
+            RequestMatch::SameName
+        } else {
+            RequestMatch::New
+        },
+        name,
+    ))
 }
 
 // Connecting must not stop this profile from accepting the other side's request.
@@ -212,6 +236,9 @@ impl Dial {
         self.pending.is_some()
     }
     pub fn reconnect(root: &Path, identity: &Identity, f: &Friend) -> Option<Self> {
+        if !f.can_connect() {
+            return None;
+        }
         let data = vault::read(&route(root, f), &f.route, ROUTE_CONTEXT, 256).ok()?;
         Self::new(std::str::from_utf8(&data).ok()?, identity).ok()
     }

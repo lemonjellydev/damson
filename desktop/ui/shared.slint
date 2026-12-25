@@ -6,6 +6,8 @@ export struct ChatItem {
     name: string,
     // Stands in for a picture.
     initial: string,
+    // "friend", "removed" or "blocked"
+    bond: string,
     // "play", "online", "offline", or "asks" for a request
     state: string,
     doing: string,
@@ -99,6 +101,8 @@ export global Talk {
     in property <string> name;
     in property <string> initial;
     in property <string> state;
+    // Without a friend, a conversation can only be read.
+    in property <string> bond: "friend";
     in property <string> doing;
     in property <bool> verified;
     in property <bool> joined;
@@ -205,7 +209,9 @@ export global Options {
     // Why the look isn't saved.
     in property <string> problem;
     callback choose(string, int);
-    out property <[string]> names: ["Appearance", "About"];
+    in property <[ChatItem]> blocked;
+    callback unblock(string);
+    out property <[string]> names: ["Appearance", "Privacy", "About"];
 }
 
 // The profile that is open.
@@ -231,9 +237,12 @@ export global Menu {
     in-out property <string> about;
     in-out property <string> picked;
     in-out property <int> times;
-    // What one can do with a friend, the same wherever the menu opens.
-    public pure function friend(state: string) -> [string] {
-        return state == "offline" && Mine.standing == "Online" ? ["Profile", "Connect Again"] : ["Profile"];
+    // What one can do with somebody in the list, the same wherever the menu opens.
+    public pure function friend(bond: string, state: string) -> [string] {
+        return bond == "blocked" ? ["Profile", "-", "Unblock"]
+            : bond == "removed" ? ["Profile", "-", "Block…"]
+            : state == "offline" && Mine.standing == "Online" ? ["Profile", "Connect Again", "-", "Block…", "Remove…"]
+            : ["Profile", "-", "Block…", "Remove…"];
     }
     public function show(from: string, x: length, y: length, entries: [string], on: string) {
         self.from = from; self.x = x; self.y = y; self.entries = entries; self.on = on; self.open = true;
@@ -270,10 +279,19 @@ export global Person {
     in property <string> shown;
     in property <string> outcome;
     in property <bool> waiting;
+    // "friend", "removed" or "blocked"
+    in property <string> bond;
+    // What they call themselves.
+    in property <string> given;
+    // Entering a nickname: whether it is being saved, and why it isn't.
+    in-out property <bool> naming;
+    in property <bool> saving;
+    in property <string> problem;
     callback look(string);
     callback compare();
     callback verify(string);
-    // "Write" or "Connect Again"
+    callback rename(string);
+    // "Write", or an entry of the friend's menu
     callback do(string);
     public function show(who: string, x: length, y: length) { self.x = x; self.y = y; self.look(who); }
 }

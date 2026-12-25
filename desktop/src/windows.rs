@@ -1,10 +1,10 @@
 //! The window on the screen: the chat splits off into its own window, follows the pointer, snaps
 //! back beside the list and joins again.
 
-use crate::Art;
 use crate::app::{App, later, soon, with_app};
 use crate::dock::{self, Rect, Side};
 use crate::link::Layout;
+use crate::{Art, Question};
 use slint::winit_030::{CustomApplicationHandler, EventResult, WinitWindowAccessor, winit};
 use slint::{ComponentHandle, Global, PhysicalPosition, PhysicalSize};
 use std::time::Duration;
@@ -172,6 +172,7 @@ impl App {
         };
         self.place = Place::Inside;
         self.snapped = false;
+        Question::get(&self.chat).set_open(false);
         self.show_talk();
         place(self.main.window(), whole);
         later(HANDOVER, |app| {
@@ -188,6 +189,7 @@ impl App {
         self.drag = None;
         self.keep_draft();
         self.place = Place::Closed;
+        Question::get(&self.chat).set_open(false);
         self.show_talk();
         let _ = self.chat.hide();
     }

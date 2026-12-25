@@ -480,7 +480,7 @@ impl Invitation {
     /// five seconds, or less if given an earlier deadline.
     pub fn receive(&mut self, stream: TcpStream, deadline: Instant) -> io::Result<RequestId> {
         self.begin_receive(stream, deadline)?;
-        self.finish_receive()
+        self.finish_receive(|_| true)
     }
 
     /// Start at most one bounded handshake without blocking the invitation owner.
@@ -524,14 +524,23 @@ impl Invitation {
 
     /// None means there is no completed handshake. Service local commands first.
     pub fn poll_receive(&mut self) -> Option<io::Result<RequestId>> {
+        self.poll_receive_if(|_| true)
+    }
+
+    /// Check the authenticated credential before acknowledging a request.
+    /// Rejected requests spend an attempt without taking a pending slot.
+    pub fn poll_receive_if(
+        &mut self,
+        allow: impl FnOnce(&[u8]) -> bool,
+    ) -> Option<io::Result<RequestId>> {
         let incoming = self.0.as_ref()?.incoming.as_ref()?;
         if !incoming.job.as_ref()?.is_finished() {
             return None;
         }
-        Some(self.finish_receive())
+        Some(self.finish_receive(allow))
     }
 
-    fn finish_receive(&mut self) -> io::Result<RequestId> {
+    fn finish_receive(&mut self, allow: impl FnOnce(&[u8]) -> bool) -> io::Result<RequestId> {
         let active = self.0.as_mut().ok_or_else(refused)?;
         let incoming = active.incoming.as_mut().ok_or_else(refused)?;
         let result = incoming.job.take().ok_or_else(refused)?.join();
@@ -547,6 +556,7 @@ impl Invitation {
         // proven requester presenting the correct code spends an attempt.
         active.remaining = active.remaining.checked_sub(1).ok_or_else(refused)?;
         if pending.proven == active.profile.certificate
+            || !allow(&pending.proven)
             || active.pending.contains_key(&id)
             || active.pending.len() >= MAX_PENDING
         {
@@ -567,6 +577,13 @@ impl Invitation {
     pub fn requester(&self, id: RequestId) -> Option<(&str, &[u8])> {
         let request = self.0.as_ref()?.pending.get(&id)?;
         Some((&request.name, request.proven.as_ref()))
+    }
+
+    /// Close an already acknowledged request without sending a decision.
+    pub fn dismiss(&mut self, id: RequestId) {
+        if let Some(active) = &mut self.0 {
+            active.pending.remove(&id);
+        }
     }
 
     /// Decline this request. A code can handle up to 32 authenticated attempts

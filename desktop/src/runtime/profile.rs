@@ -4,7 +4,7 @@ use super::{
     vault::{self, Result, Secret, disk, hex, private_directory, random},
 };
 use crate::link::{
-    Appearance, ChatId, Layout, Profile, ProfileId,
+    Appearance, Bond, ChatId, Layout, ManageProblem, Management, Problem, Profile, ProfileId,
     ProfileProblem::{self, *},
 };
 use aws_lc_rs::signature::{ML_DSA_65_SIGNING, PqdsaKeyPair};
@@ -30,6 +30,7 @@ const MAX_DER: usize = 16 * 1024;
 type Id = [u8; 32];
 pub(super) type Store = SqliteHistory<EncryptedRecords>;
 
+#[derive(Clone)]
 pub(super) struct Friend {
     pub peer: PeerId,
     pub name: String,
@@ -38,7 +39,31 @@ pub(super) struct Friend {
     pub remote: Secret,
     pub route: Secret,
     pub verified: bool,
-    pub active: bool,
+    /// None while a first pairing is waiting for mutual persistence.
+    pub bond: Option<Bond>,
+    nickname: Option<String>,
+}
+
+impl Friend {
+    pub fn display(&self) -> &str {
+        self.nickname.as_deref().unwrap_or(&self.name)
+    }
+
+    pub fn can_connect(&self) -> bool {
+        matches!(self.bond, None | Some(Bond::Friend))
+    }
+
+    fn flags(&self, preserve_verification: bool) -> u8 {
+        let state = match self.bond {
+            None => 0,
+            Some(Bond::Friend) => 2,
+            Some(Bond::Removed) => 4,
+            Some(Bond::Blocked) => 8,
+        };
+        state
+            | u8::from(preserve_verification && self.verified)
+            | (u8::from(self.nickname.is_some()) << 4)
+    }
 }
 
 struct Book {
@@ -92,16 +117,20 @@ impl Book {
         let mut buf = Zeroizing::new(Vec::with_capacity(
             MAX_DER + 256 + self.friends.len() * (MAX_DER + 300),
         ));
-        // Keep the original format readable by older clients until a profile
-        // needs to store non-default preferences.
-        if self.appearance == Appearance::default() {
+        // Older clients must not interpret a retired contact as a pending
+        // pairing. Upgrade only when the new fields are actually needed.
+        let extended = self
+            .friends
+            .iter()
+            .any(|f| f.nickname.is_some() || !f.can_connect());
+        if !extended && self.appearance == Appearance::default() {
             buf.push(1);
         } else {
             let a = self.appearance;
             let flags = u8::from(a.dark)
                 | (u8::from(a.compact) << 1)
                 | (u8::from(a.layout == Layout::Shelf) << 2);
-            buf.extend_from_slice(&[2, flags]);
+            buf.extend_from_slice(&[if extended { 3 } else { 2 }, flags]);
             buf.extend_from_slice(&a.zoom.to_be_bytes());
         }
         field(&mut buf, self.name.as_bytes())?;
@@ -112,19 +141,33 @@ impl Book {
             buf.extend_from_slice(&f.peer.0.to_be_bytes());
             field(&mut buf, f.name.as_bytes())?;
             field(&mut buf, &f.public)?;
-            for secret in [&f.local, &f.remote, &f.route] {
-                buf.extend_from_slice(&secret[..]);
+            let flags = f.flags(preserve_verification);
+            if extended {
+                buf.push(flags);
+                if let Some(label) = &f.nickname {
+                    field(&mut buf, label.as_bytes())?;
+                }
             }
-            buf.push(u8::from(preserve_verification && f.verified) | (u8::from(f.active) << 1));
+            // Removed and blocked contacts retain only public identity,
+            // display labels and the stable key for their local history.
+            if f.can_connect() {
+                for secret in [&f.local, &f.remote, &f.route] {
+                    buf.extend_from_slice(&secret[..]);
+                }
+            }
+            if !extended {
+                buf.push(flags);
+            }
         }
         Ok(buf)
     }
 
     fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader(bytes);
-        let appearance = match r.array()? {
-            [1] => Appearance::default(),
-            [2] => {
+        let [version] = r.array()?;
+        let appearance = match version {
+            1 => Appearance::default(),
+            2 | 3 => {
                 let [flags] = r.array()?;
                 if flags & !7 != 0 {
                     return Err(IncompleteHistory);
@@ -155,14 +198,38 @@ impl Book {
             let peer = PeerId(u128::from_be_bytes(r.array()?));
             let name = r.name()?;
             let public = r.field()?.to_vec();
-            let local = Zeroizing::new(r.array()?);
-            let remote = Zeroizing::new(r.array()?);
-            let route = Zeroizing::new(r.array()?);
-            let [flags] = r.array()?;
-            if !matches!(flags, 0 | 2 | 3)
-                || friends
-                    .iter()
-                    .any(|f: &Friend| f.peer == peer || f.public == public)
+            let mut flags = if version == 3 { r.array::<1>()?[0] } else { 0 };
+            let nickname = if flags & 16 != 0 {
+                Some(r.name()?)
+            } else {
+                None
+            };
+            let mut secret = || {
+                if flags & (4 | 8) == 0 {
+                    r.array().map(Zeroizing::new)
+                } else {
+                    Ok(Zeroizing::new([0; 32]))
+                }
+            };
+            let local = secret()?;
+            let remote = secret()?;
+            let route = secret()?;
+            if version < 3 {
+                flags = r.array::<1>()?[0];
+                if !matches!(flags, 0 | 2 | 3) {
+                    return Err(IncompleteHistory);
+                }
+            }
+            let bond = match flags & !16 {
+                0 if nickname.is_none() => None,
+                2 | 3 => Some(Bond::Friend),
+                4 => Some(Bond::Removed),
+                8 => Some(Bond::Blocked),
+                _ => return Err(IncompleteHistory),
+            };
+            if friends
+                .iter()
+                .any(|f: &Friend| f.peer == peer || f.public == public)
             {
                 return Err(IncompleteHistory);
             }
@@ -174,7 +241,8 @@ impl Book {
                 remote,
                 route,
                 verified: flags & 1 != 0,
-                active: flags & 2 != 0,
+                bond,
+                nickname,
             });
         }
         if !r.0.is_empty() {
@@ -447,6 +515,16 @@ impl Opened {
     fn save(&self) -> Result<()> {
         self.persist(false)
     }
+
+    fn save_change(&self, replaced: &mut bool) -> Result<()> {
+        vault::replace(
+            &self.dir.join("profile"),
+            &self.key,
+            &self.account,
+            self.book.encode(false)?,
+            replaced,
+        )
+    }
     pub fn retry_trust_reset(&mut self) -> bool {
         if self.trust_retry.is_some_and(|time| time <= Instant::now()) {
             self.trust_retry = self
@@ -501,12 +579,63 @@ impl Opened {
     pub fn friend(&self, id: ChatId) -> &Friend {
         &self.book.friends[id.0 as usize]
     }
+    pub fn manage(
+        &mut self,
+        chat: ChatId,
+        change: Management,
+    ) -> std::result::Result<(), ManageProblem> {
+        let index = usize::try_from(chat.0).map_err(|_| ManageProblem::NotAllowed)?;
+        let original = self.friends().get(index).ok_or(ManageProblem::NotAllowed)?;
+        let mut next = original.clone();
+        let state = original.bond.ok_or(ManageProblem::NotAllowed)?;
+        match change {
+            Management::Rename(label) if state == Bond::Friend => {
+                let name = label.trim();
+                if !name.is_empty() && !valid_name(name) {
+                    return Err(ManageProblem::NameNotValid);
+                }
+                next.nickname = (!name.is_empty() && name != next.name).then(|| name.to_owned());
+            }
+            Management::Remove if state == Bond::Friend => next.bond = Some(Bond::Removed),
+            Management::Block if state != Bond::Blocked => next.bond = Some(Bond::Blocked),
+            Management::Unblock if state == Bond::Blocked => next.bond = Some(Bond::Removed),
+            _ => return Err(ManageProblem::NotAllowed),
+        }
+        if !next.can_connect() {
+            next.verified = false;
+            next.local.fill(0);
+            next.remote.fill(0);
+            next.route.fill(0);
+        }
+        let previous = std::mem::replace(&mut self.book.friends[index], next);
+        let mut replaced = false;
+        if let Err(e) = self.save_change(&mut replaced) {
+            // A directory sync can fail after installation. Keep the new
+            // state in that case, especially a block, but report the error.
+            if replaced {
+                return Err(ManageProblem::DurabilityUnknown);
+            }
+            self.book.friends[index] = previous;
+            return Err(ManageProblem::Storage(match e {
+                DiskFull => Problem::DiskFull,
+                KeysUnavailable => Problem::KeysUnavailable,
+                _ => Problem::StorageUnavailable,
+            }));
+        }
+        Ok(())
+    }
+
     pub fn stage(&mut self, contact: &Contact) -> Result<(ChatId, Option<Friend>)> {
         let public = contact.public_key();
         if self.identity.public_key() == public || !valid_name(contact.name()) {
             return Err(IncompleteHistory);
         }
         let existing = self.friends().iter().position(|f| f.public == public);
+        let previous = existing.map(|i| &self.friends()[i]);
+        if previous.is_some_and(|f| f.bond == Some(Bond::Blocked)) {
+            return Err(IncompleteHistory);
+        }
+        let visible = previous.filter(|f| f.bond.is_some());
         let index = existing.unwrap_or(self.friends().len());
         if index >= MAX_FRIENDS {
             return Err(StorageUnavailable);
@@ -516,16 +645,16 @@ impl Opened {
             peer: existing
                 .map(|i| self.friends()[i].peer)
                 .unwrap_or_else(|| contact.peer()),
-            name: existing
-                .filter(|i| self.friends()[*i].active)
-                .map(|i| self.friends()[i].name.clone())
+            name: visible
+                .map(|f| f.name.clone())
                 .unwrap_or_else(|| contact.name().to_owned()),
             public: public.to_vec(),
             local: Zeroizing::new(*local),
             remote: Zeroizing::new(*remote),
             route: Zeroizing::new(*route),
             verified: false,
-            active: false,
+            bond: None,
+            nickname: visible.and_then(|f| f.nickname.clone()),
         };
         if self
             .friends()
@@ -537,7 +666,7 @@ impl Opened {
         }
         // Explicit re-pairing with a known key keeps its local history.
         // Leave the original route active throughout the readiness exchange.
-        if existing.is_some_and(|i| self.friends()[i].active) {
+        if visible.is_some() {
             self.book.friends[index].verified = false;
             self.save()?;
             return Ok((ChatId(index as u64), Some(friend)));
@@ -548,7 +677,11 @@ impl Opened {
             self.book.friends.push(friend);
             None
         };
-        if let Err(e) = self.save() {
+        let mut replaced = false;
+        if let Err(e) = self.save_change(&mut replaced) {
+            if replaced {
+                return Err(e);
+            }
             if let Some(old) = previous {
                 self.book.friends[index] = old;
             } else {
@@ -559,30 +692,44 @@ impl Opened {
         Ok((ChatId(index as u64), None))
     }
     pub fn activate(&mut self, id: ChatId, replacement: Option<Friend>) -> Result<()> {
+        if self.friend(id).bond == Some(Bond::Blocked)
+            || (self.friend(id).bond == Some(Bond::Removed) && replacement.is_none())
+        {
+            return Err(IncompleteHistory);
+        }
         if let Some(mut friend) = replacement {
             let original = self.friend(id);
             if friend.public != original.public || friend.peer != original.peer {
                 return Err(IncompleteHistory);
             }
-            friend.active = true;
+            friend.bond = Some(Bond::Friend);
             let old = std::mem::replace(&mut self.book.friends[id.0 as usize], friend);
-            if let Err(e) = self.save() {
-                self.book.friends[id.0 as usize] = old;
+            let mut replaced = false;
+            if let Err(e) = self.save_change(&mut replaced) {
+                if !replaced {
+                    self.book.friends[id.0 as usize] = old;
+                }
                 return Err(e);
             }
             return Ok(());
         }
-        if self.friend(id).active {
+        if self.friend(id).bond == Some(Bond::Friend) {
             return Ok(());
         }
-        self.book.friends[id.0 as usize].active = true;
-        if let Err(e) = self.save() {
-            self.book.friends[id.0 as usize].active = false;
+        self.book.friends[id.0 as usize].bond = Some(Bond::Friend);
+        let mut replaced = false;
+        if let Err(e) = self.save_change(&mut replaced) {
+            if !replaced {
+                self.book.friends[id.0 as usize].bond = None;
+            }
             return Err(e);
         }
         Ok(())
     }
     pub fn verify(&mut self, id: ChatId, value: &str) -> Result<bool> {
+        if self.friend(id).bond != Some(Bond::Friend) {
+            return Err(IncompleteHistory);
+        }
         if self.trust_retry.is_some() {
             self.save()?;
             self.trust_retry = None;
@@ -641,7 +788,8 @@ mod tests {
             remote: Zeroizing::new(random().unwrap()),
             route: Zeroizing::new(random().unwrap()),
             verified: false,
-            active: false,
+            bond: None,
+            nickname: None,
         }
     }
 
@@ -663,7 +811,7 @@ mod tests {
             .to_pkcs8v1()
             .unwrap();
         let mut f = friend(7);
-        f.active = true;
+        f.bond = Some(Bond::Friend);
         f.verified = true;
         let correct = hex(&f.remote[..]);
         let key = Zeroizing::new(random().unwrap());
@@ -857,7 +1005,7 @@ mod tests {
             .to_pkcs8v1()
             .unwrap();
         let mut contact = friend(8);
-        contact.active = true;
+        contact.bond = Some(Bond::Friend);
         contact.verified = true;
         let key = Zeroizing::new(random().unwrap());
         let book = Book {
@@ -868,6 +1016,382 @@ mod tests {
             friends: vec![contact],
         };
         (root, account, dir, key, book)
+    }
+
+    #[test]
+    fn retiring_a_contact_preserves_the_local_history_and_discards_connection_keys() {
+        use crate::runtime::{Dial, Offer};
+        use damson_core::{
+            MessageKey,
+            history::{History, Key},
+        };
+
+        let (root, account, dir, key, mut book) = profile_with_friend();
+        let chat = ChatId(0);
+        let peer = book.friends[0].peer;
+        let old_route = book.friends[0].route.clone();
+        let old_local = book.friends[0].local.clone();
+        let old_remote = book.friends[0].remote.clone();
+        let mut other = friend(9);
+        other.bond = Some(Bond::Friend);
+        book.friends.push(other);
+        let start = |book, create| {
+            Opened::start(
+                account,
+                dir.clone(),
+                lock(&dir).unwrap(),
+                key.clone(),
+                book,
+                create,
+            )
+            .unwrap()
+        };
+        let mut profile = start(book, true);
+        let message = MessageKey {
+            recipient: peer,
+            message: 9,
+        };
+        assert!(profile.history.insert_outgoing(message, "earlier").unwrap());
+        profile.history.save_draft(peer, "unfinished").unwrap();
+        assert_eq!(
+            profile.manage(chat, Management::Unblock),
+            Err(ManageProblem::NotAllowed)
+        );
+        assert_eq!(
+            profile.manage(ChatId(90), Management::Block),
+            Err(ManageProblem::NotAllowed)
+        );
+        for label in ["x\ny".into(), "x".repeat(33)] {
+            assert_eq!(
+                profile.manage(chat, Management::Rename(label)),
+                Err(ManageProblem::NameNotValid)
+            );
+        }
+        profile
+            .manage(chat, Management::Rename("  Custom  ".into()))
+            .unwrap();
+        let renamed = read_book(&dir, &account, &key).unwrap();
+        assert_eq!(renamed.friends[0].display(), "Custom");
+        assert_eq!(renamed.friends[0].name, "Peer");
+        assert!(profile.friend(chat).verified);
+        profile
+            .manage(chat, Management::Rename(String::new()))
+            .unwrap();
+        assert_eq!(profile.friend(chat).display(), "Peer");
+        assert_eq!(profile.book.encode(true).unwrap()[0], 1);
+
+        profile
+            .manage(chat, Management::Rename("Custom".into()))
+            .unwrap();
+        profile.dir = dir.join("absent");
+        assert_eq!(
+            profile.manage(chat, Management::Block),
+            Err(ManageProblem::Storage(Problem::StorageUnavailable))
+        );
+        assert!(profile.friend(chat).verified && profile.friend(chat).can_connect());
+        assert!(profile.friend(chat).route == old_route);
+        profile.dir = dir.clone();
+        profile.manage(chat, Management::Remove).unwrap();
+        assert_eq!(profile.friend(chat).bond, Some(Bond::Removed));
+        assert!(!profile.friend(chat).can_connect());
+        profile.manage(chat, Management::Block).unwrap();
+        assert!(profile.activate(chat, None).is_err());
+        assert!(profile.verify(chat, &hex(&old_remote[..])).is_err());
+        assert_eq!(
+            profile.manage(chat, Management::Remove),
+            Err(ManageProblem::NotAllowed)
+        );
+        profile.close().unwrap();
+        drop(profile);
+
+        let raw = vault::read(&dir.join("profile"), &key, &account, MAX_BOOK).unwrap();
+        assert_eq!(raw[0], 3);
+        for secret in [&old_route, &old_local, &old_remote] {
+            assert!(!raw.windows(32).any(|s| s == &secret[..]));
+        }
+        for end in 0..raw.len() {
+            assert!(Book::decode(&raw[..end]).is_err());
+        }
+        let mut reopened = start(Book::decode(&raw).unwrap(), false);
+        let saved = reopened.friend(chat);
+        assert!(saved.bond == Some(Bond::Blocked) && !saved.verified && !saved.can_connect());
+        assert_eq!(saved.display(), "Custom");
+        assert_eq!(saved.peer, peer);
+        assert!(Offer::publish(&root, &reopened.identity, saved).is_err());
+        assert!(Dial::reconnect(&root, &reopened.identity, saved).is_none());
+        assert_eq!(reopened.friend(ChatId(1)).peer, PeerId(9));
+        assert!(reopened.friend(ChatId(1)).can_connect());
+        assert_eq!(
+            reopened.history.draft(peer).unwrap().as_deref(),
+            Some("unfinished")
+        );
+        let (_, row) = reopened
+            .history
+            .locate(Key::Outgoing(message))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.text, "earlier");
+        assert!(row.confirmation.is_none());
+        reopened.manage(chat, Management::Unblock).unwrap();
+        assert_eq!(reopened.friend(chat).bond, Some(Bond::Removed));
+        assert!(!reopened.friend(chat).can_connect());
+        assert!(reopened.activate(chat, None).is_err());
+        assert_eq!(
+            read_book(&dir, &account, &key).unwrap().friends[0].bond,
+            Some(Bond::Removed)
+        );
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn blocking_closes_the_offer_and_refuses_pending_and_future_requests() {
+        use crate::link::{Answered, Ask, CodeProblem, RequestMatch, Tell, Ticket};
+        use crate::runtime::{Dial, Offer, Output, Talk, Worker};
+        let (root, account, dir, key, mut book) = profile_with_friend();
+        let signing = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
+            .unwrap()
+            .to_pkcs8v1()
+            .unwrap();
+        let remote = Identity::from_pkcs8(signing.as_ref(), "Remote").unwrap();
+        book.friends[0].public = remote.public_key().to_vec();
+        let profile =
+            Opened::start(account, dir.clone(), lock(&dir).unwrap(), key, book, true).unwrap();
+        let chat = ChatId(0);
+        let mut talk = Talk::new();
+        talk.listener =
+            Some(Offer::publish(&root, &profile.identity, profile.friend(chat)).unwrap());
+        let mut offer = Offer::new(&profile.identity).unwrap();
+        let code = offer.code().unwrap();
+        let (events, rx) = std::sync::mpsc::sync_channel(64);
+        let out = Output {
+            events,
+            wake: Box::new(|| {}),
+        };
+        let mut worker = Worker {
+            root: &root,
+            profile,
+            out: &out,
+            talks: vec![talk],
+            search: None,
+            online: true,
+            offer: Some(offer),
+            joining: None,
+            request_id: 0,
+            turn: 0,
+        };
+        let until = Instant::now() + Duration::from_secs(8);
+        let step = |worker: &mut Worker<'_>| {
+            assert!(Instant::now() < until);
+            worker.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let first = Dial::new(&code, &remote).unwrap();
+        let pending = loop {
+            step(&mut worker);
+            if let Ok(Tell::Requests(list)) = rx.try_recv() {
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].known, RequestMatch::SameKey);
+                break list[0].id;
+            }
+        };
+        let manage = |change| Ask::Manage {
+            chat,
+            ticket: Ticket(1),
+            change,
+        };
+        worker.command(manage(Management::Block));
+        assert!(worker.talks[0].listener.is_none());
+        assert!(worker.offer.as_ref().unwrap().requests().is_empty());
+        assert!(matches!(rx.try_recv(), Ok(Tell::Requests(list)) if list.is_empty()));
+        assert!(matches!(rx.try_recv(), Ok(Tell::Chats(list)) if list[0].bond == Bond::Blocked));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Tell::Managed { result: Ok(()), .. })
+        ));
+        worker.command(Ask::Answer {
+            request: pending,
+            accept: true,
+        });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Tell::Answered {
+                how: Answered::Gone,
+                ..
+            })
+        ));
+        assert!(matches!(rx.try_recv(), Ok(Tell::Requests(list)) if list.is_empty()));
+        // A request already acknowledged is disconnected. A new one
+        // must never reach the acknowledged state.
+        for (i, mut caller) in [first, Dial::new(&code, &remote).unwrap()]
+            .into_iter()
+            .enumerate()
+        {
+            loop {
+                step(&mut worker);
+                assert!(rx.try_recv().is_err());
+                if let Some(result) = caller.poll() {
+                    assert!(matches!(result, Err(CodeProblem::NotFound)));
+                    break;
+                }
+                if i == 1 {
+                    assert!(!caller.asked());
+                }
+            }
+        }
+        worker.command(Ask::Reconnect(chat));
+        worker.command(Ask::Send {
+            chat,
+            ticket: Ticket(2),
+            text: "hello".into(),
+        });
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Tell::Refused {
+                why: Problem::NotConnected,
+                ..
+            })
+        ));
+        worker.command(manage(Management::Unblock));
+        assert!(matches!(rx.try_recv(), Ok(Tell::Chats(list)) if list[0].bond == Bond::Removed));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Tell::Managed { result: Ok(()), .. })
+        ));
+        let _again = Dial::new(&code, &remote).unwrap();
+        loop {
+            step(&mut worker);
+            assert!(worker.talks[0].listener.is_none() && worker.talks[0].dial.is_none());
+            if let Ok(Tell::Requests(list)) = rx.try_recv() {
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].known, RequestMatch::Returning);
+                break;
+            }
+        }
+        drop(worker);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn readding_a_friend_restores_history_but_blocking_stops_an_unread_send() {
+        use crate::link::{Ask, CodeProblem, Tell, Ticket};
+        use crate::runtime::{Output, Talk, Worker};
+        use damson_core::{
+            MessageKey,
+            history::{History, Key},
+        };
+        use damson_transport::pairing::{Code, Invitation};
+        use std::net::{Ipv4Addr, TcpListener};
+
+        let (root, account, dir, key, mut book) = profile_with_friend();
+        let signing = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
+            .unwrap()
+            .to_pkcs8v1()
+            .unwrap();
+        let remote = Identity::from_pkcs8(signing.as_ref(), "Remote").unwrap();
+        book.friends[0].public = remote.public_key().to_vec();
+        let profile = Opened::start(
+            account,
+            dir.clone(),
+            lock(&dir).unwrap(),
+            key.clone(),
+            book,
+            true,
+        )
+        .unwrap();
+        let (events, rx) = std::sync::mpsc::sync_channel(64);
+        let out = Output {
+            events,
+            wake: Box::new(|| {}),
+        };
+        let mut worker = Worker {
+            root: &root,
+            profile,
+            out: &out,
+            talks: vec![Talk::new()],
+            search: None,
+            online: true,
+            offer: None,
+            joining: None,
+            request_id: 0,
+            turn: 0,
+        };
+        let chat = ChatId(0);
+        let message = MessageKey {
+            recipient: worker.profile.friend(chat).peer,
+            message: 9,
+        };
+        worker
+            .profile
+            .history
+            .insert_outgoing(message, "earlier")
+            .unwrap();
+        let manage = |change| Ask::Manage {
+            chat,
+            ticket: Ticket(1),
+            change,
+        };
+        worker.command(manage(Management::Rename("Saved".into())));
+        worker.command(manage(Management::Remove));
+        assert_eq!(worker.profile.friend(chat).bond, Some(Bond::Removed));
+        let until = Instant::now() + Duration::from_secs(8);
+        let pair = |local: &Identity| {
+            let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let mut invitation = Invitation::create(&remote, &socket).unwrap();
+            let code = Code::parse(&invitation.code().unwrap()).unwrap();
+            let caller = local.clone();
+            let job = std::thread::spawn(move || {
+                let request = code.send_request(&caller, until).unwrap();
+                request.decision(until).unwrap().unwrap()
+            });
+            let id = invitation
+                .receive(socket.accept().unwrap().0, until)
+                .unwrap();
+            let remote = invitation.approve(id, until).unwrap();
+            (job.join().unwrap(), remote)
+        };
+        let (contact, other) = pair(&worker.profile.identity);
+        let job = std::thread::spawn(move || other.start_chat(PeerId(1), until).unwrap());
+        assert_eq!(worker.connect(contact, None), Ok(chat));
+        let mut remote_session = job.join().unwrap();
+        assert_eq!(worker.profile.friend(chat).display(), "Saved");
+        assert_eq!(worker.profile.friend(chat).peer, message.recipient);
+        assert!(
+            worker
+                .profile
+                .history
+                .locate(Key::Outgoing(message))
+                .unwrap()
+                .is_some()
+        );
+
+        let cipher = EncryptedRecords::new(&random().unwrap()).unwrap();
+        let mut history = Store::create(&root.join("other"), cipher).unwrap();
+        let sent = remote_session
+            .send("still in transit".into(), until, &mut history)
+            .unwrap();
+        // Another pairing could have been approved while the block was queued.
+        let (late, _other) = pair(&worker.profile.identity);
+        worker.command(manage(Management::Block));
+        assert!(worker.talks[0].session.is_none());
+        assert_eq!(worker.connect(late, None), Err(CodeProblem::Blocked));
+        assert!(remote_session.next_event(until, &mut history).is_err());
+        let (_, row) = history.locate(Key::Outgoing(sent)).unwrap().unwrap();
+        assert!(row.confirmation.is_none());
+        assert!(!rx.try_iter().any(|e| matches!(e, Tell::Row { .. })));
+        let page = worker
+            .profile
+            .history
+            .ordered_page(message.recipient, None)
+            .unwrap();
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(
+            read_book(&dir, &account, &key).unwrap().friends[0].bond,
+            Some(Bond::Blocked)
+        );
+        drop(history);
+        drop(worker);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -923,7 +1447,7 @@ mod tests {
         let friend = again.friend(chat);
         assert_eq!(friend.peer, peer);
         assert_eq!(friend.name, "Saved name");
-        assert!(friend.active && !friend.verified);
+        assert!(friend.bond == Some(Bond::Friend) && !friend.verified);
         again.close().unwrap();
         drop(again);
         fs::remove_dir_all(root).unwrap();
@@ -970,7 +1494,7 @@ mod tests {
         let mut offer = Offer::new(&remote).unwrap();
         let code = offer.code().unwrap();
         let mut saved = friend(7);
-        saved.active = true;
+        saved.bond = Some(Bond::Friend);
         saved.name = "lOCAL".into();
         let mut next = 0;
         let join = |ticket| Ask::Join {
@@ -1329,7 +1853,7 @@ mod tests {
         let restored = Book::decode(&raw).unwrap();
         assert!(
             restored.friends.len() == 1
-                && !restored.friends[0].active
+                && restored.friends[0].bond.is_none()
                 && !restored.friends[0].verified
         );
         assert!(restored.friends[0].route == book.friends[0].route);
@@ -1340,10 +1864,10 @@ mod tests {
         assert!(Book::decode(&raw).is_err());
         book.friends[0].verified = true;
         assert!(Book::decode(&book.encode(true).unwrap()).is_err());
-        book.friends[0].active = true;
+        book.friends[0].bond = Some(Bond::Friend);
         let restored = Book::decode(&book.encode(true).unwrap()).unwrap();
         let running = Book::decode(&book.encode(false).unwrap()).unwrap();
-        assert!(running.friends[0].active && !running.friends[0].verified);
+        assert!(running.friends[0].bond == Some(Bond::Friend) && !running.friends[0].verified);
         assert!(restored.friends[0].verified);
         book.friends.push(friend(1));
         assert!(Book::decode(&book.encode(true).unwrap()).is_err());

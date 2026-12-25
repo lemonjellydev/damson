@@ -1,8 +1,10 @@
 //! What the program knows and how it gets onto the screen: my profile, chats, conversations, adding
 //! friends and settings.
 
+use crate::link::ManageProblem::DurabilityUnknown;
 use crate::link::{
-    Answered, Ask, ChatId, Layout, Profile, ProfileId, RequestId, RequestMatch, Tell,
+    Answered, Ask, Bond, ChatId, Layout, Management, Profile, ProfileId, RequestId, RequestMatch,
+    Tell,
 };
 use crate::runtime::Handle;
 use crate::talks::{Change, Compared, Finding, Joining, Talks, too_long};
@@ -87,6 +89,8 @@ pub struct App {
     pub listed: Option<ChatId>,
     /// The friend on the card, and the window it is in.
     pub looking: Option<(ChatId, Which)>,
+    /// What a window asks about a friend before it is done.
+    asked: Option<(Which, ChatId, Management)>,
     find: String,
     /// How often the text to look for in the chat has changed.
     typed: u64,
@@ -130,6 +134,7 @@ impl App {
             page: Page::Talk,
             listed: None,
             looking: None,
+            asked: None,
             find: String::new(),
             typed: 0,
             focused: None,
@@ -252,13 +257,38 @@ impl App {
         );
     }
 
-    fn question(&self, headline: &str, text: &str, action: &str) {
-        let question = Question::get(&self.main);
+    /// About the program itself, so its button ends it.
+    fn question(&mut self, headline: &str, text: &str, action: &str) {
+        self.say(Which::Main, headline, text, action);
+        self.main.window().set_minimized(false);
+    }
+
+    /// Takes the place of a question about a friend that is still open.
+    fn say(&mut self, window: Which, headline: &str, text: &str, action: &str) {
+        if let Some((there, ..)) = self.asked.take() {
+            self.question_in(there).set_open(false);
+        }
+        let question = self.question_in(window);
         question.set_headline(headline.into());
         question.set_text(text.into());
         question.set_action(action.into());
         question.set_open(true);
-        self.main.window().set_minimized(false);
+    }
+
+    fn question_in(&self, window: Which) -> Question<'_> {
+        match window {
+            Which::Main => Question::get(&self.main),
+            Which::Chat => Question::get(&self.chat),
+        }
+    }
+
+    /// The button of the question in this window.
+    pub fn confirm(&mut self, window: Which) {
+        match self.asked.take_if(|(there, ..)| *there == window) {
+            Some((_, chat, change)) => self.manage(chat, change),
+            None if window == Which::Main => self.finish(),
+            None => {}
+        }
     }
 
     /// Core gets the drafts first.
@@ -369,6 +399,7 @@ impl App {
                 }
             }
             self.show_list();
+            self.show_blocked();
         }
         // Another chat must never open under the text that somebody is typing.
         let adding = matches!(self.page, Page::Add | Page::Request(_));
@@ -402,6 +433,9 @@ impl App {
         }
         if change.search {
             self.show_found();
+        }
+        if let Some(chat) = change.unmanaged {
+            self.show_unmanaged(chat);
         }
         self.look();
     }
@@ -462,7 +496,7 @@ impl App {
     }
 
     /// Each running Damson has one profile open, so another profile needs another one.
-    fn open_another(&self) {
+    fn open_another(&mut self) {
         let another = std::env::current_exe().and_then(|path| {
             std::process::Command::new(path)
                 .stdin(std::process::Stdio::null())
@@ -644,14 +678,19 @@ impl App {
         self.main.set_selected(at.map_or(-1, |at| at as i32));
     }
 
-    /// What one can do with a friend from a menu or the card.
-    pub fn friend(&mut self, chat: ChatId, what: &str) {
-        if what == "Write" {
-            self.keep_draft();
-            self.open(chat);
-            self.bring_chat();
-        } else {
-            self.ask(Ask::Reconnect(chat));
+    /// What one can do with a friend from a menu or the card in this window.
+    pub fn friend(&mut self, chat: ChatId, what: &str, window: Which) {
+        match what {
+            "Write" => {
+                self.keep_draft();
+                self.open(chat);
+                self.bring_chat();
+            }
+            "Remove…" => self.ask_about(window, chat, Management::Remove),
+            "Block…" => self.ask_about(window, chat, Management::Block),
+            view::UNBLOCK => self.manage(chat, Management::Unblock),
+            view::ADD_FRIEND => self.show_page(Page::Add),
+            _ => self.ask(Ask::Reconnect(chat)),
         }
     }
 
@@ -660,7 +699,60 @@ impl App {
         if what == view::GO_ONLINE {
             self.ask(Ask::GoOnline);
         } else if let Some(chat) = self.current {
-            self.ask(Ask::Reconnect(chat));
+            self.friend(chat, what, self.chat_window());
+        }
+    }
+
+    /// The window that shows the conversation.
+    pub fn chat_window(&self) -> Which {
+        match self.place {
+            Place::Outside => Which::Chat,
+            Place::Inside | Place::Closed => Which::Main,
+        }
+    }
+
+    /// Asks before a friendship ends.
+    fn ask_about(&mut self, window: Which, id: ChatId, change: Management) {
+        let question = self.talks.chat(id).and_then(|c| view::parting(&change, c));
+        if let Some((headline, text, action)) = question {
+            self.say(window, &headline, text, action);
+            self.asked = Some((window, id, change));
+        }
+    }
+
+    fn manage(&mut self, chat: ChatId, change: Management) {
+        // The draft is safe before anything ends.
+        self.keep_drafts();
+        let ask = self.talks.manage(chat, change);
+        self.ask(ask);
+        self.show_talk();
+        self.show_person();
+    }
+
+    /// The card says it if that is where I tried it.
+    fn show_unmanaged(&mut self, id: ChatId) {
+        let Some((change, why)) = self.talks.talk(id).unmanaged.clone() else {
+            return;
+        };
+        let naming = |(chat, window)| {
+            let person = self.person(window);
+            chat == id && person.get_open() && person.get_naming()
+        };
+        let unnamed = matches!(change, Management::Rename(_)) && why != DurabilityUnknown;
+        if unnamed && self.looking.is_some_and(naming) {
+            return;
+        }
+        let Some(chat) = self.talks.chat(id) else {
+            return;
+        };
+        let (headline, text) = view::unmanaged(&change, why, chat);
+        self.say(self.focused.unwrap_or(Which::Main), &headline, &text, "");
+    }
+
+    fn show_blocked(&self) {
+        let blocked = Rc::new(VecModel::from(view::blocked(&self.talks)));
+        for options in self.options() {
+            options.set_blocked(ModelRc::from(Rc::clone(&blocked)));
         }
     }
 
@@ -672,6 +764,7 @@ impl App {
         let (mut doing, mut verified, mut typing) = (String::new(), false, false);
         let (mut draft, mut more, mut loading) = (String::new(), false, false);
         let (mut notice, mut ready) = (view::Notice::default(), false);
+        let bond = chat.as_ref().map_or("friend", view::bond);
         if let Some(chat) = &chat {
             (page, name, state) = ("talk", chat.name.clone(), view::state(chat));
             (doing, verified, typing) = (view::doing(chat), chat.verified, chat.typing);
@@ -718,6 +811,7 @@ impl App {
             talk.set_initial(view::initial(&name).into());
             talk.set_name(name.as_str().into());
             talk.set_state(state.into());
+            talk.set_bond(bond.into());
             talk.set_doing(doing.as_str().into());
             talk.set_verified(verified);
             talk.set_typing(typing);
@@ -878,16 +972,30 @@ impl App {
         };
         self.looking = Some((chat, window));
         self.person(window).set_comparing(false);
+        self.person(window).set_naming(false);
+        self.talks.talk(chat).unmanaged = None;
         self.show_person();
         self.person(window).set_open(true);
     }
 
     pub fn compare(&mut self) {
-        if let Some((chat, window)) = self.looking {
-            self.talks.talk(chat).compared = Compared::Idle;
-            self.ask(Ask::Compare(chat));
+        if let Some((chat, window)) = self.looking
+            && let Some(ask) = self.talks.compare(chat)
+        {
+            self.ask(ask);
             self.person(window).set_comparing(true);
             self.show_person();
+        }
+    }
+
+    /// An empty name brings back the one they gave themselves.
+    pub fn rename(&mut self, name: &str) {
+        if let Some((chat, window)) = self.looking {
+            self.manage(chat, Management::Rename(name.into()));
+            // It is already like that.
+            if !self.talks.talk(chat).managing() {
+                self.person(window).set_naming(false);
+            }
         }
     }
 
@@ -908,7 +1016,25 @@ impl App {
         };
         let talk = self.talks.talk(id);
         let (value, compared) = (talk.value.clone(), talk.compared);
+        let saving = talk.managing();
+        let problem = match &talk.unmanaged {
+            Some((Management::Rename(_), why)) if *why != DurabilityUnknown => {
+                view::manage_problem(*why)
+            }
+            _ => "",
+        };
         let person = self.person(window);
+        let saved = person.get_saving() && !saving && problem.is_empty();
+        if saved || chat.bond != Bond::Friend {
+            person.set_naming(false);
+        }
+        if chat.bond != Bond::Friend {
+            person.set_comparing(false);
+        }
+        person.set_saving(saving);
+        person.set_problem(problem.into());
+        person.set_given(chat.given.as_str().into());
+        person.set_bond(view::bond(&chat).into());
         // It was right, so the card shows "verified" instead.
         if person.get_waiting() && compared == Compared::Idle {
             person.set_comparing(false);
@@ -952,7 +1078,7 @@ impl App {
         let doubtful = asked.is_some_and(|r| match r.known {
             RequestMatch::New => rival,
             RequestMatch::SameName => true,
-            RequestMatch::SameKey => false,
+            RequestMatch::SameKey | RequestMatch::Returning => false,
         });
         let advice = asked.map(|r| view::advice(r.known, &r.name, rival));
         let asked = asked.map(|r| view::asked(r.at, &chrono::Local));

@@ -102,10 +102,41 @@ pub struct Playing {
     pub minutes: u32,
 }
 
+/// Removed and blocked conversations keep local history but cannot reconnect.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Bond {
+    Friend,
+    Removed,
+    Blocked,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum Management {
+    /// Local nickname. An empty string restores the original name.
+    Rename(String),
+    Remove,
+    Block,
+    /// Keep the conversation removed until a new invitation is accepted.
+    Unblock,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManageProblem {
+    NameNotValid,
+    NotAllowed,
+    /// Installed, but persistence across a restart could not be confirmed.
+    DurabilityUnknown,
+    Storage(Problem),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Chat {
     pub id: ChatId,
+    /// Display name on this computer.
     pub name: String,
+    /// Original name, before any local nickname.
+    pub given: String,
+    pub bond: Bond,
     pub presence: Presence,
     pub playing: Option<Playing>,
     /// What the friend wrote about themselves. May be empty.
@@ -200,6 +231,7 @@ pub enum CodeProblem {
     /// Unreachable, expired, revoked or used. The cause is unknown.
     NotFound,
     NotConnected,
+    Blocked,
     Stopped,
     Declined,
     /// It isn't known whether both sides saved the friendship.
@@ -260,6 +292,8 @@ pub enum RequestMatch {
     New,
     SameName,
     SameKey,
+    /// A removed contact asked to be added again with the original key.
+    Returning,
 }
 
 /// Somebody used my invitation and waits for my answer.
@@ -293,6 +327,11 @@ pub enum Ask {
     },
     GoOnline,
     GoOffline,
+    Manage {
+        chat: ChatId,
+        ticket: Ticket,
+        change: Management,
+    },
     /// Try this friend again now.
     Reconnect(ChatId),
     /// One search at a time across all chats. Empty text cancels it.
@@ -379,6 +418,12 @@ pub enum Tell {
     /// In the order they are shown: the newest message on top, then chats without messages. Core
     /// orders them, because a computer's clock can jump.
     Chats(Vec<Chat>),
+    /// On success the updated list has already been sent.
+    Managed {
+        chat: ChatId,
+        ticket: Ticket,
+        result: Result<(), ManageProblem>,
+    },
     /// `older` says whether it belongs above the rows that are already there.
     Page {
         chat: ChatId,

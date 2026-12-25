@@ -135,7 +135,7 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
     for i in 0..worker.profile.friends().len() {
         let id = ChatId(i as u64);
         let mut talk = Talk::new();
-        if worker.profile.friend(id).active {
+        if worker.profile.friend(id).bond.is_some() {
             worker.load_draft(id);
             match worker
                 .profile
@@ -273,15 +273,12 @@ struct Worker<'a> {
 impl Worker<'_> {
     fn chats(&self) {
         let mut list = Vec::new();
-        for (i, f) in self
-            .profile
-            .friends()
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.active)
-        {
+        for (i, f) in self.profile.friends().iter().enumerate() {
+            let Some(bond) = f.bond else { continue };
             let t = &self.talks[i];
-            let presence = if t.session.is_some() {
+            let presence = if bond != Bond::Friend {
+                Presence::Offline
+            } else if t.session.is_some() {
                 Presence::Online
             } else if self.online && t.reconnecting {
                 Presence::Reconnecting
@@ -290,7 +287,9 @@ impl Worker<'_> {
             };
             list.push(Chat {
                 id: ChatId(i as u64),
-                name: f.name.clone(),
+                name: f.display().to_owned(),
+                given: f.name.clone(),
+                bond,
                 presence,
                 playing: None,
                 status: String::new(),
@@ -316,16 +315,60 @@ impl Worker<'_> {
             | Ask::Verify { chat: id, .. } => Some(*id),
             _ => None,
         };
-        if let Some(id) = chat
-            && !self
+        if let Some(id) = chat {
+            let Some(bond) = self
                 .profile
                 .friends()
                 .get(id.0 as usize)
-                .is_some_and(|f| f.active)
-        {
-            return;
+                .and_then(|f| f.bond)
+            else {
+                return;
+            };
+            if bond != Bond::Friend {
+                match ask {
+                    Ask::Compare(_) | Ask::Reconnect(_) => return,
+                    Ask::Verify { chat, .. } => {
+                        self.out.emit(Tell::Verification {
+                            chat,
+                            result: Err(Problem::NotConnected),
+                        });
+                        return;
+                    }
+                    Ask::Send { chat, ticket, .. } => {
+                        self.out.emit(Tell::Refused {
+                            chat,
+                            ticket,
+                            why: Problem::NotConnected,
+                        });
+                        return;
+                    }
+                    _ => {}
+                }
+            }
         }
         match ask {
+            Ask::Manage {
+                chat,
+                ticket,
+                change,
+            } => {
+                let result = self.profile.manage(chat, change);
+                if self
+                    .profile
+                    .friends()
+                    .get(chat.0 as usize)
+                    .is_some_and(|f| !f.can_connect())
+                {
+                    self.disconnect(chat.0 as usize);
+                }
+                self.refresh_requests();
+                self.chats();
+                self.out.emit(Tell::Managed {
+                    chat,
+                    ticket,
+                    result,
+                });
+            }
             Ask::Search { chat, ticket, text } => self.start_search(chat, ticket, text),
             Ask::SetAppearance { ticket, value } => {
                 let result = self.profile.set_appearance(value);
@@ -470,18 +513,24 @@ impl Worker<'_> {
 
     fn connect(&mut self, contact: Contact, known: Option<ChatId>) -> Result<ChatId, CodeProblem> {
         let (id, replacement) = if let Some(id) = known {
-            if self.profile.friend(id).public != contact.public_key() {
+            if !self.profile.friend(id).can_connect()
+                || self.profile.friend(id).public != contact.public_key()
+            {
                 return Err(CodeProblem::Uncertain);
             }
             (id, None)
         } else {
-            let (id, replacement) = self
-                .profile
-                .stage(&contact)
-                .map_err(|_| CodeProblem::Uncertain)?;
-            if self.talks.len() == id.0 as usize {
-                self.talks.push(Talk::new());
+            if network::blocked(self.profile.friends(), contact.public_key()) {
+                return Err(CodeProblem::Blocked);
             }
+            let staged = self.profile.stage(&contact);
+            // A new pending entry can be installed before a sync failure.
+            self.talks
+                .resize_with(self.profile.friends().len(), Talk::new);
+            let Ok((id, replacement)) = staged else {
+                self.chats();
+                return Err(CodeProblem::Uncertain);
+            };
             if replacement.is_some() {
                 self.disconnect(id.0 as usize);
                 self.chats();
@@ -493,10 +542,12 @@ impl Worker<'_> {
         let session = contact
             .start_chat(self.profile.friend(id).peer, deadline())
             .map_err(|_| CodeProblem::Uncertain)?;
-        self.profile
-            .activate(id, replacement)
-            .map_err(|_| CodeProblem::Uncertain)?;
+        let activation = self.profile.activate(id, replacement);
         self.refresh_requests();
+        if activation.is_err() {
+            self.chats();
+            return Err(CodeProblem::Uncertain);
+        }
         let talk = &mut self.talks[id.0 as usize];
         talk.session = Some(session);
         talk.listener = None;
@@ -518,6 +569,9 @@ impl Worker<'_> {
         let t = &mut self.talks[i];
         let id = ChatId(i as u64);
         let f = self.profile.friend(id);
+        if !f.can_connect() {
+            return;
+        }
         if let Some(offer) = &mut t.listener {
             if !offer.live() {
                 t.listener = None;

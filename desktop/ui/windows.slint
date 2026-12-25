@@ -22,7 +22,7 @@ component Pick inherits Rectangle {
         clicked => { root.pick(); }
         pointer-event(event) => {
             if event.button == PointerEventButton.right && event.kind == PointerEventKind.down && item.state != "asks" {
-                Menu.show("friend", self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, Menu.friend(item.state), "");
+                Menu.show("friend", self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, Menu.friend(item.bond, item.state), "");
                 Menu.about = item.id;
             }
         }

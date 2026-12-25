@@ -1,6 +1,6 @@
 // A card about a friend. It opens beside whatever was clicked, in every part of the window.
-import { Mine, Person, Skin } from "shared.slint";
-import { Label, Line1, Portrait, TextButton } from "parts.slint";
+import { Menu, Mine, Person, Question, Skin } from "shared.slint";
+import { GlyphButton, Label, Line1, Portrait, TextButton } from "parts.slint";
 import { Paragraph } from "head.slint";
 
 // Each of us has a value and enters the one of the other.
@@ -20,7 +20,34 @@ component Compare inherits VerticalLayout {
     }
 }
 
+// My own name for them.
+component Nickname inherits VerticalLayout {
+    spacing: 8px;
+    Rectangle { height: 1px; background: Skin.line; }
+    Paragraph { text: "Only you see this name. Leave it empty to use " + Person.given + " again."; }
+    name := Line1 {
+        text: Person.name == Person.given ? "" : Person.name;
+        hint: "Nickname"; label: "Nickname for " + Person.given;
+        init => { self.write(); }
+        accepted => { root.save(); }
+    }
+    if Person.problem != "": Paragraph { text: Person.problem; color: Skin.problem; }
+    HorizontalLayout {
+        spacing: 6px; alignment: start;
+        TextButton { label: "Save"; on: true; enabled: !Person.saving; clicked => { root.save(); } }
+        TextButton { label: "Cancel"; clicked => { Person.naming = false; } }
+    }
+    function save() { if !Person.saving { Person.rename(name.text); } }
+}
+
 component Card inherits Rectangle {
+    out property <bool> plain: !Person.comparing && !Person.naming;
+    private property <int> times: Menu.times;
+    changed times => {
+        if Menu.from == "person" {
+            if Menu.picked == "Nickname…" { Person.naming = true; } else { Person.open = false; Person.do(Menu.picked); }
+        }
+    }
     width: 288px;
     height: all.preferred-height;
     background: Skin.field;
@@ -37,13 +64,28 @@ component Card inherits Rectangle {
         Rectangle {
             height: 64px;
             Portrait { x: 0px; y: 0px; width: 64px; height: 64px; rim: 3px; border-radius: 6px; initial: Person.initial; state: Person.state; }
-            Label { x: 78px; y: 6px; height: 24px; width: parent.width - 78px; text: Person.name; font-size: 18px; font-weight: 700; overflow: elide; }
+            Label { x: 78px; y: 6px; height: 24px; width: parent.width - 78px - (Person.bond == "friend" ? 28px : 0px); text: Person.name; font-size: 18px; font-weight: 700; overflow: elide; }
             Label { x: 78px; y: 34px; height: 17px; width: parent.width - 78px; text: Person.standing + (Person.verified ? ", verified" : ""); color: Skin.dim; overflow: elide; }
+            if Person.bond == "friend" && root.plain: more := GlyphButton {
+                x: parent.width - 24px; y: -4px; glyph: "more"; label: "More";
+                clicked => { Menu.show("person", more.absolute-position.x - 80px, more.absolute-position.y + 32px, ["Nickname…", "-", "Block…", "Remove…"], ""); }
+            }
         }
+        if !Person.naming && Person.name != Person.given: Label { height: 15px; text: "Calls themselves " + Person.given; color: Skin.dim; overflow: elide; }
         if Person.message != "": Text { text: Person.message; color: Skin.text; font-size: 13px; wrap: word-wrap; }
         if Person.doing != "": Label { height: 17px; text: Person.doing; color: Skin.play; overflow: elide; }
         if Person.comparing: Compare { }
-        if !Person.comparing: HorizontalLayout {
+        if Person.naming: Nickname { }
+        if root.plain && Person.bond == "removed": HorizontalLayout {
+            spacing: 6px; alignment: start;
+            TextButton { label: "Add Friend"; on: true; clicked => { Person.open = false; Person.do("Add Friend"); } }
+            TextButton { label: "Block…"; clicked => { Person.open = false; Person.do("Block…"); } }
+        }
+        if root.plain && Person.bond == "blocked": HorizontalLayout {
+            alignment: start;
+            TextButton { label: "Unblock"; enabled: !Person.saving; clicked => { Person.do("Unblock"); } }
+        }
+        if root.plain && Person.bond == "friend": HorizontalLayout {
             spacing: 6px; alignment: start;
             TextButton { label: "Message"; on: true; clicked => { Person.open = false; Person.do("Write"); } }
             TextButton { label: Person.verified ? "Verify Again…" : "Verify…"; clicked => { Person.compare(); } }
@@ -63,6 +105,11 @@ export component PersonLayer inherits Rectangle {
             if event.text == Key.Escape { Person.open = false; return accept; }
             reject
         }
+        // Escape still closes the card after a field or a question had the keyboard.
+        private property <bool> plain: card.plain;
+        changed plain => { if self.plain { self.focus(); } }
+        private property <bool> asking: Question.open;
+        changed asking => { if !self.asking { self.focus(); } }
         card := Card {
             x: max(6px, min(Person.x, parent.width - self.width - 6px));
             y: max(34px, min(Person.y, parent.height - self.height - 6px));

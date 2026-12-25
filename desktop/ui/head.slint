@@ -52,7 +52,7 @@ export component Head inherits Rectangle {
         if root.person: GlyphButton { glyph: "search"; label: "Search"; clicked => { Lookup.begin(); } }
         if root.person: more := GlyphButton {
             glyph: "more"; label: "More";
-            clicked => { Menu.show("chat", more.absolute-position.x - 80px, more.absolute-position.y + 32px, Menu.friend(Talk.state), ""); }
+            clicked => { Menu.show("chat", more.absolute-position.x - 80px, more.absolute-position.y + 32px, Menu.friend(Talk.bond, Talk.state), ""); }
         }
         VerticalLayout { alignment: center; SplitButton { joined: Talk.joined; clicked => { Talk.split-or-join(); } } }
     }

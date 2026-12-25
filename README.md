@@ -20,10 +20,17 @@ A display name alone cannot identify someone. Compare verification values
 over a trusted channel. If Damson closes unexpectedly, you may need
 to compare again.
 
+Nicknames stay on this computer. Removing or blocking a friend ends
+the connection and keeps the conversation and draft. Blocking also
+declines new requests from that profile. Unblocking leaves the chat
+disconnected. Use a new invitation to become friends again.
+
+Older builds cannot open a profile while it stores a nickname, a removed
+or blocked contact, or non-default appearance settings.
+
 Each profile remembers its theme, chat layout, message spacing and zoom.
 If a change can't be saved, it stays visible for the session. Use **Try Again**
-in Appearance to save it. Older builds cannot open a profile while it stores
-non-default appearance settings.
+in Appearance to save it.
 
 The app keeps friendships and encrypted history on this computer.
 macOS stores each profile key in Keychain. Windows uses the current

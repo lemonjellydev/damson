@@ -79,7 +79,7 @@ fn connect_talk(talk: Talk, lines: &Rc<VecModel<Line>>) {
     talk.on_do(|what| {
         soon(move |app| {
             if let Some(chat) = app.current {
-                app.friend(chat, &what);
+                app.friend(chat, &what, app.chat_window());
             }
         });
     });
@@ -89,10 +89,11 @@ fn connect_person(person: Person, window: Which) {
     person.on_look(move |id| soon(move |app| app.look_at(&id, window)));
     person.on_compare(|| soon(App::compare));
     person.on_verify(|value| soon(move |app| app.verify(&value)));
+    person.on_rename(|name| soon(move |app| app.rename(&name)));
     person.on_do(|what| {
         soon(move |app| {
-            if let Some((chat, _)) = app.looking {
-                app.friend(chat, &what);
+            if let Some((chat, window)) = app.looking {
+                app.friend(chat, &what, window);
             }
         });
     });
@@ -132,7 +133,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     for mine in [Mine::get(&main), Mine::get(&chat)] {
         mine.on_do(|what| soon(move |app| app.my_menu(&what)));
     }
-    Question::get(&main).on_yes(|| soon(App::finish));
+    Question::get(&main).on_yes(|| soon(|app| app.confirm(Which::Main)));
+    Question::get(&chat).on_yes(|| soon(|app| app.confirm(Which::Chat)));
     fill_about(About::get(&main));
     fill_about(About::get(&chat));
     connect_band!(main, Which::Main);
@@ -149,12 +151,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     main.on_friend(|id, what| {
         soon(move |app| {
             if let Some(Item::Chat(chat)) = item(&id) {
-                app.friend(chat, &what);
+                app.friend(chat, &what, Which::Main);
             }
         });
     });
-    for options in [Options::get(&main), Options::get(&chat)] {
+    for (options, window) in [
+        (Options::get(&main), Which::Main),
+        (Options::get(&chat), Which::Chat),
+    ] {
         options.on_choose(|what, value| soon(move |app| app.choose(&what, value)));
+        options.on_unblock(move |id| {
+            soon(move |app| {
+                if let Some(Item::Chat(chat)) = item(&id) {
+                    app.friend(chat, view::UNBLOCK, window);
+                }
+            });
+        });
     }
     main.on_search(|find| {
         with_app(|app| app.search(&find));

@@ -2,9 +2,9 @@
 //! the rules about drafts and late answers can be tested on their own.
 
 use crate::link::{
-    Answered, Appearance, Ask, Chat, ChatId, CodeProblem, Connection, Invitation, Problem, Profile,
-    ProfileId, ProfileProblem, Request, RequestId, Row, RowId, Sending, Tell, Ticket, put,
-    same_name,
+    Answered, Appearance, Ask, Bond, Chat, ChatId, CodeProblem, Connection, Invitation,
+    ManageProblem, Management, Problem, Profile, ProfileId, ProfileProblem, Request, RequestId,
+    Row, RowId, Sending, Tell, Ticket, put, same_name,
 };
 use std::collections::HashMap;
 use std::ops::Range;
@@ -80,6 +80,10 @@ pub struct Talk {
     /// My value, which the friend enters on their side. Empty until core sends it.
     pub value: String,
     pub compared: Compared,
+    /// What core is changing about this friend right now.
+    managing: Option<(Ticket, Management)>,
+    /// The last change that didn't work.
+    pub unmanaged: Option<(Management, ManageProblem)>,
     /// The newest row that was reported as seen.
     seen: Option<RowId>,
     open: bool,
@@ -98,12 +102,35 @@ impl Talk {
         self.not_received.is_some()
     }
 
+    pub fn managing(&self) -> bool {
+        self.managing.is_some()
+    }
+
+    /// Core is about to end the friendship, so nothing may be sent behind that.
+    pub fn parting(&self) -> bool {
+        let change = self.managing.as_ref().map(|(_, change)| change);
+        matches!(change, Some(Management::Remove | Management::Block))
+    }
+
+    /// The friendship is over. What belonged to its connection doesn't matter anymore.
+    fn part(&mut self) {
+        (self.refused, self.not_received) = (None, None);
+        self.compared = Compared::Idle;
+        self.value.clear();
+    }
+
     /// A refused text comes first, because it needs an answer.
     pub fn trouble(&self) -> Option<Trouble> {
         let refused = self.refused.map(Trouble::Sending);
         refused
             .or(self.not_received.map(Trouble::Receiving))
-            .or(self.kept.failed.map(Trouble::Keeping))
+            .or(self.stored_trouble())
+    }
+
+    /// The trouble that has nothing to do with a connection.
+    pub fn stored_trouble(&self) -> Option<Trouble> {
+        let keeping = self.kept.failed.map(Trouble::Keeping);
+        keeping
             .or(self.no_history.map(Trouble::History))
             .or(self.kept.lost.map(Trouble::Lost))
     }
@@ -363,6 +390,8 @@ pub struct Change {
     pub sent: bool,
     /// Core has answered an order to keep the draft of this chat.
     pub kept: Option<ChatId>,
+    /// A change to this friend didn't work.
+    pub unmanaged: Option<ChatId>,
     pub search: bool,
     pub invite: bool,
     pub joined: Option<ChatId>,
@@ -464,6 +493,10 @@ impl Talks {
 
     /// One text at a time. The draft stays until core says it is saved.
     pub fn submit(&mut self, id: ChatId) -> Option<Ask> {
+        let over = |chat: &Chat| chat.bond != Bond::Friend;
+        if self.chat(id).is_some_and(over) || self.talk(id).parting() {
+            return None;
+        }
         self.tickets += 1;
         let ticket = Ticket(self.tickets);
         let talk = self.talk(id);
@@ -523,8 +556,54 @@ impl Talks {
 
     /// Whether another friend has the same name. A name never proves who somebody is.
     pub fn has_namesake(&self, chat: &Chat) -> bool {
-        let mut others = self.chats.iter().filter(|c| c.id != chat.id);
+        let friends = self.chats.iter().filter(|c| c.bond == Bond::Friend);
+        let mut others = friends.filter(|c| c.id != chat.id);
         others.any(|c| same_name(&c.name, &chat.name))
+    }
+
+    /// Changes something about a friend, one thing at a time. `None` if there is nothing to do.
+    pub fn manage(&mut self, id: ChatId, change: Management) -> Option<Ask> {
+        let chat = self.chat(id)?;
+        let change = match (change, chat.bond) {
+            (Management::Rename(name), Bond::Friend) => {
+                // Their own name isn't a nickname, so it can still change later.
+                let name = Some(name.trim()).filter(|name| *name != chat.given);
+                let name = name.unwrap_or_default();
+                let now = Some(chat.name.as_str()).filter(|now| *now != chat.given);
+                if name == now.unwrap_or_default() {
+                    self.talk(id).unmanaged = None;
+                    return None;
+                }
+                Management::Rename(name.into())
+            }
+            (Management::Remove, Bond::Friend) => Management::Remove,
+            (Management::Block, Bond::Friend | Bond::Removed) => Management::Block,
+            (Management::Unblock, Bond::Blocked) => Management::Unblock,
+            _ => return None,
+        };
+        let ticket = Ticket(self.tickets + 1);
+        let talk = self.talk(id);
+        if talk.managing() {
+            return None;
+        }
+        (talk.managing, talk.unmanaged) = (Some((ticket, change.clone())), None);
+        self.tickets += 1;
+        Some(Ask::Manage {
+            chat: id,
+            ticket,
+            change,
+        })
+    }
+
+    /// Core sends my value for this friend. One from an earlier friendship is over.
+    pub fn compare(&mut self, chat: ChatId) -> Option<Ask> {
+        if self.chat(chat)?.bond != Bond::Friend {
+            return None;
+        }
+        let talk = self.talk(chat);
+        talk.compared = Compared::Idle;
+        talk.value.clear();
+        Some(Ask::Compare(chat))
     }
 
     /// Whether somebody else is asking with the same name right now.
@@ -631,7 +710,9 @@ impl Talks {
     /// The orders to keep them stay unanswered, so they don't count as kept.
     pub fn lose_core(&mut self) {
         (self.me.connection, self.me.busy) = (Connection::Offline, false);
-        self.talks.values_mut().for_each(|talk| talk.saving = None);
+        for talk in self.talks.values_mut() {
+            (talk.saving, talk.managing) = (None, None);
+        }
         self.search = Search::default();
         (self.inviting, self.joining) = (false, Joining::Idle);
     }
@@ -674,7 +755,28 @@ impl Talks {
             }
             Tell::Chats(chats) => {
                 self.chats = chats;
+                for chat in self.chats.iter().filter(|c| c.bond != Bond::Friend) {
+                    if let Some(talk) = self.talks.get_mut(&chat.id) {
+                        talk.part();
+                    }
+                }
                 change.chats = true;
+            }
+            Tell::Managed {
+                chat,
+                ticket,
+                result,
+            } => {
+                let talk = self.talk(chat);
+                if let Some((_, asked)) = talk.managing.take_if(|(t, _)| *t == ticket) {
+                    change.talk = Some(chat);
+                    if let Err(why) = result {
+                        talk.unmanaged = Some((asked, why));
+                        change.unmanaged = Some(chat);
+                    }
+                    // The names beside the messages that were found.
+                    change.search = self.search.chat == Some(chat);
+                }
             }
             Tell::Page {
                 chat,
@@ -855,6 +957,7 @@ impl Talks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::link::Management::{Block, Remove, Rename, Unblock};
     use crate::link::{Body, Delivery, Layout, Presence, RequestMatch};
 
     const FRIEND: ChatId = ChatId(1);
@@ -1390,12 +1493,126 @@ mod tests {
         Chat {
             id: FRIEND,
             name: "Alpha".into(),
+            given: "Alpha".into(),
+            bond: Bond::Friend,
             presence: Presence::Online,
             playing: None,
             status: String::new(),
             verified: false,
             typing: false,
             unread: 0,
+        }
+    }
+
+    fn with(bond: Bond) -> Talks {
+        let mut talks = opened(0..1);
+        talks.hear(Tell::Chats(vec![Chat { bond, ..friend() }]));
+        talks
+    }
+
+    fn manages(ask: Option<Ask>, wanted: Management) -> Ticket {
+        match ask {
+            Some(Ask::Manage {
+                chat: FRIEND,
+                ticket,
+                change,
+            }) if change == wanted => ticket,
+            _ => panic!("not asked, or for something else"),
+        }
+    }
+
+    #[test]
+    fn only_what_fits_the_friendship_can_be_changed() {
+        let all = || [Rename("Bravo".into()), Remove, Block, Unblock];
+        for (bond, fits) in [
+            (Bond::Friend, [true, true, true, false]),
+            (Bond::Removed, [false, false, true, false]),
+            (Bond::Blocked, [false, false, false, true]),
+        ] {
+            for (change, fits) in all().into_iter().zip(fits) {
+                assert_eq!(with(bond).manage(FRIEND, change).is_some(), fits);
+            }
+        }
+        assert!(with(Bond::Friend).manage(ChatId(9), Remove).is_none());
+    }
+
+    #[test]
+    fn a_nickname_is_trimmed_and_an_empty_one_brings_the_name_back() {
+        let mut talks = with(Bond::Friend);
+        for same in ["", "  ", "Alpha", " Alpha "] {
+            assert!(talks.manage(FRIEND, Rename(same.into())).is_none());
+        }
+        manages(
+            talks.manage(FRIEND, Rename(" Bravo\n".into())),
+            Rename("Bravo".into()),
+        );
+        for back in ["", " Alpha "] {
+            let mut talks = with(Bond::Friend);
+            talks.chats[0].name = "Bravo".into();
+            assert!(talks.manage(FRIEND, Rename("Bravo".into())).is_none());
+            manages(
+                talks.manage(FRIEND, Rename(back.into())),
+                Rename(String::new()),
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_is_sent_behind_a_removal() {
+        for change in [Remove, Block] {
+            let mut talks = with(Bond::Friend);
+            talks.talk(FRIEND).write("text".into());
+            let ticket = manages(talks.manage(FRIEND, change.clone()), change.clone());
+            assert!(talks.talk(FRIEND).parting());
+            assert!(talks.submit(FRIEND).is_none());
+            assert!(talks.manage(FRIEND, Remove).is_none(), "one at a time");
+            let (chat, why) = (FRIEND, ManageProblem::Storage(Problem::DiskFull));
+            let answer = |ticket, result| Tell::Managed {
+                chat,
+                ticket,
+                result,
+            };
+            let old = talks.hear(answer(Ticket(0), Ok(())));
+            assert_eq!(old, Change::default(), "an answer to something else");
+            let failed = talks.hear(answer(ticket, Err(why)));
+            assert_eq!(failed.unmanaged, Some(FRIEND));
+            assert!(talks.talk(FRIEND).unmanaged == Some((change.clone(), why)));
+            // Still friends, so it can be sent or tried again.
+            manages(talks.manage(FRIEND, change.clone()), change);
+            assert!(talks.talk(FRIEND).unmanaged.is_none());
+            talks.lose_core();
+            assert!(talks.submit(FRIEND).is_some());
+        }
+        // A new name keeps nobody from writing.
+        let mut talks = with(Bond::Friend);
+        assert!(talks.manage(FRIEND, Rename("Bravo".into())).is_some());
+        submit(&mut talks, "text");
+    }
+
+    #[test]
+    fn a_removed_friend_keeps_the_messages_and_the_unsent_text() {
+        for bond in [Bond::Removed, Bond::Blocked] {
+            let mut talks = with(Bond::Friend);
+            let chat = FRIEND;
+            let ticket = submit(&mut talks, "text");
+            let why = Problem::NotConnected;
+            talks.hear(Tell::Refused { chat, ticket, why });
+            talks.hear(Tell::Comparison {
+                chat,
+                value: "ab".repeat(32),
+            });
+            assert!(talks.verify(chat, &"cd".repeat(32)).is_some());
+            talks.hear(Tell::Chats(vec![Chat { bond, ..friend() }]));
+            assert_eq!(talks.talk(chat).draft(), "text");
+            assert_eq!(ids(&mut talks), [0]);
+            // Nothing of the connection is left.
+            assert_eq!(talks.talk(chat).trouble(), None);
+            assert_eq!(talks.talk(chat).compared, Compared::Idle);
+            assert!(talks.talk(chat).value.is_empty());
+            assert!(talks.submit(chat).is_none() && talks.compare(chat).is_none());
+            assert!(talks.search(chat, "text").is_some());
+            talks.hear(Tell::Chats(vec![friend()]));
+            assert!(talks.submit(chat).is_some() && talks.compare(chat).is_some());
         }
     }
 

@@ -104,8 +104,20 @@ pub(super) fn write(
     path: &Path,
     key: &Secret,
     context: &[u8],
-    mut data: Zeroizing<Vec<u8>>,
+    data: Zeroizing<Vec<u8>>,
 ) -> Result<()> {
+    replace(path, key, context, data, &mut false)
+}
+
+/// A successful replacement can precede a failure to sync the directory.
+pub(super) fn replace(
+    path: &Path,
+    key: &Secret,
+    context: &[u8],
+    mut data: Zeroizing<Vec<u8>>,
+    replaced: &mut bool,
+) -> Result<()> {
+    *replaced = false;
     let cipher =
         RandomizedNonceKey::new(&AES_256_GCM_SIV, &key[..]).map_err(|_| KeysUnavailable)?;
     let (nonce, tag) = cipher
@@ -137,6 +149,7 @@ pub(super) fn write(
         let _ = fs::remove_file(tmp);
         return Err(disk(e));
     }
+    *replaced = true;
     #[cfg(not(windows))]
     File::open(parent)
         .and_then(|dir| dir.sync_all())

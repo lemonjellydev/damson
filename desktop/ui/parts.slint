@@ -211,6 +211,7 @@ export component Glyph inherits Rectangle {
         : root.kind == "back" ? "M10 2.8L4.8 8L10 13.2"
         : root.kind == "check" ? "M2.5 8.5L6.3 12.2L13.5 3.8"
         : root.kind == "brush" ? "M14 2L7.9 8.3M6.2 8.4C4.4 8.4 3.6 9.6 3.5 11C3.4 12.2 2.8 13 1.8 13.5C4.4 14.4 8.4 13.8 8.4 10.6C8.4 9.3 7.4 8.4 6.2 8.4Z"
+        : root.kind == "lock" ? "M3 7.2H13V14H3ZM5 7.2V4.8C5 3 6.3 1.8 8 1.8C9.7 1.8 11 3 11 4.8V7.2M8 9.8V11.4"
         : root.kind == "about" ? "M14.5 8A6.5 6.5 0 1 1 1.5 8A6.5 6.5 0 1 1 14.5 8M8 7.4V11.4M8 4.7V5"
         : "";
     }
@@ -338,6 +339,7 @@ export component Line1 inherits Rectangle {
     in property <string> label;
     in property <bool> tall;
     callback accepted();
+    public function write() { input.focus(); input.select-all(); }
     height: root.tall ? 58px : 28px;
     border-radius: 4px;
     background: Skin.field;
@@ -406,7 +408,15 @@ export component MenuLayer inherits Rectangle {
         }
         ThinBar { x: parent.width - 9px; y: 3px; height: parent.height - 6px; content: list.preferred-height; view: parent.height; offset: -flick.content-y; scroll-to(to) => { flick.content-y = -to; } }
     }
-    if Question.open: TouchArea {
+    // Nothing that is typed gets behind a question.
+    if Question.open: FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape { Question.open = false; }
+            if event.text == Key.Tab || event.text == Key.Backtab { return reject; }
+            accept
+        }
+        TouchArea { }
         Rectangle { background: #0a050c80; }
         box := Rectangle {
             width: min(340px, root.width - 24px); height: asks.preferred-height + 100px;

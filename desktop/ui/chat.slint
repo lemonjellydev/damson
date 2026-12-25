@@ -1,6 +1,6 @@
 // The chat side of the window: a conversation, or one of the pages.
 import { ListView } from "std-widgets.slint";
-import { Line, Lookup, Menu, Mine, Person, Skin, Talk, Tip } from "shared.slint";
+import { Line, Lookup, Menu, Mine, Person, Question, Skin, Talk, Tip } from "shared.slint";
 import { Glyph, GlyphButton, Label, Portrait, TextButton, ThinBar } from "parts.slint";
 import { Head, Well } from "head.slint";
 import { AddPage, RequestPage, SearchPage, SettingsPage } from "pages.slint";
@@ -106,9 +106,18 @@ component ChatPane inherits Rectangle {
     changed joined => { root.to-end(); }
     // Writing goes on once the card is closed.
     private property <bool> looking: Person.open;
-    changed looking => { if !root.looking { input.focus(); } }
+    changed looking => { if !root.looking && !root.asking { input.focus(); } }
+    private property <bool> asking: Question.open;
+    changed asking => { if !root.asking && !root.looking { input.focus(); } }
     private property <length> writer: max(22px, min(110px, input.preferred-height + 4px));
     private property <length> foot: root.writer + 20px;
+    // Without a friend there is nothing to write, but a text that was never sent stays readable.
+    private property <bool> closed: Talk.bond != "friend";
+    // An input method only hears whether it can write when the field gets the keyboard.
+    changed closed => { if input.has-focus { input.clear-focus(); input.focus(); } }
+    private property <bool> empty: root.closed && Talk.draft == "";
+    // What is below the notice.
+    private property <length> rest: root.empty ? 12px : root.foot + 36px;
     // The message that a menu is about.
     private property <string> aim;
     private property <int> times: Menu.times;
@@ -135,7 +144,7 @@ component ChatPane inherits Rectangle {
         Rectangle {
             x: 1px; y: 1px;
             width: parent.width - 2px;
-            height: parent.height - root.foot - 34px - (root.notice ? 50px : 0px);
+            height: parent.height - root.rest + 2px - (root.notice ? 50px : 0px);
             log := ListView {
                 width: parent.width;
                 height: parent.height;
@@ -210,7 +219,7 @@ component ChatPane inherits Rectangle {
 
         if root.notice: Rectangle {
             private property <length> room: self.width - 24px - (Talk.problem-action != "" ? help.width + 10px : 0px);
-            x: 12px; y: parent.height - root.foot - 78px;
+            x: 12px; y: parent.height - root.rest - 42px;
             width: parent.width - 24px; height: 42px;
             border-radius: 5px;
             background: #fff6d9;
@@ -223,14 +232,15 @@ component ChatPane inherits Rectangle {
             help := TextButton { visible: Talk.problem-action != ""; x: parent.width - self.width - 8px; y: 8px; label: Talk.problem-action; clicked => { Talk.help(Talk.problem-action); } }
         }
 
-        // Where I write.
+        // Where I write. With nothing to show it is below the window, because a field that is
+        // not visible loses the keyboard, and the next chat needs it.
         Rectangle {
-            x: 12px; y: parent.height - root.foot - 12px;
+            x: 12px; y: root.empty ? parent.height + 2px : parent.height - root.foot - 12px;
             width: parent.width - 24px; height: root.foot;
             border-radius: 6px;
-            background: Skin.field;
+            background: root.closed ? transparent : Skin.field;
             border-width: 1px;
-            border-color: input.has-focus ? Skin.accent : Skin.dim.mix(Skin.line, 0.4);
+            border-color: root.closed ? Skin.line : input.has-focus ? Skin.accent : Skin.dim.mix(Skin.line, 0.4);
             if Talk.draft == "": Label {
                 x: writing.x; y: writing.y; height: 20px;
                 width: writing.width;
@@ -245,7 +255,7 @@ component ChatPane inherits Rectangle {
                 pointer-event(event) => {
                     if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
                         input.focus();
-                        Menu.show("write", self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y - 110px, ["Cut", "Copy", "Paste", "-", "Select All"], "");
+                        Menu.show("write", self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y - (root.closed ? 62px : 110px), root.closed ? ["Copy", "-", "Select All"] : ["Cut", "Copy", "Paste", "-", "Select All"], "");
                     }
                 }
             }
@@ -261,10 +271,12 @@ component ChatPane inherits Rectangle {
                     height: max(writing.height, self.preferred-height);
                     text <=> Talk.draft;
                     font-size: 13px;
-                    color: Skin.text;
+                    color: root.closed ? Skin.dim : Skin.text;
+                    text-cursor-width: root.closed ? 0px : 1px;
                     selection-background-color: Skin.accent;
                     selection-foreground-color: white;
                     single-line: false;
+                    read-only: root.closed;
                     wrap: word-wrap;
                     accessible-role: text-input;
                     accessible-label: "Message";
@@ -298,7 +310,7 @@ component ChatPane inherits Rectangle {
                     }
                 }
             }
-            GlyphButton {
+            if !root.closed: GlyphButton {
                 x: parent.width - 34px; y: parent.height - 35px;
                 glyph: "send"; above: true; label: "Send"; ink: Skin.accent-text;
                 faded: !Talk.ready || Talk.draft == "";

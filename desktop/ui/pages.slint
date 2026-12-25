@@ -306,6 +306,25 @@ component Appearance inherits VerticalLayout {
     }
 }
 
+component Privacy inherits VerticalLayout {
+    spacing: 7px;
+    Title { text: Options.blocked.length > 0 ? "Blocked (" + Options.blocked.length + ")" : "Blocked"; }
+    Paragraph { text: Options.blocked.length == 0 ? "Nobody" : "After you unblock somebody, you need a new code to become friends again."; }
+    if Options.blocked.length > 0: Rectangle {
+        height: people.preferred-height + 2px;
+        border-width: 1px; border-color: Skin.line; border-radius: 5px; background: Skin.field;
+        people := VerticalLayout {
+            y: 1px; height: self.preferred-height;
+            for person in Options.blocked: Rectangle {
+                height: 38px;
+                Portrait { x: 7px; y: 5px; width: 28px; height: 28px; plain: true; initial: person.initial; }
+                Label { x: 44px; height: parent.height - 1px; width: free.x - 52px; text: person.name; font-size: 13px; overflow: elide; }
+                free := TextButton { x: parent.width - self.width - 6px; y: 6px; label: "Unblock"; clicked => { Options.unblock(person.id); } }
+            }
+        }
+    }
+}
+
 component AboutPart inherits Rectangle {
     private property <bool> others;
     clip: true;
@@ -352,7 +371,7 @@ component AboutPart inherits Rectangle {
 export component Parts inherits Rectangle {
     in property <bool> bare;
     // In the order of the names.
-    private property <[string]> symbols: ["brush", "about"];
+    private property <[string]> symbols: ["brush", "lock", "about"];
     clip: true;
     for name[part] in Options.names: Rectangle {
         y: 6px + part * 34px; height: 34px;
@@ -376,11 +395,16 @@ export component SettingsPage inherits Rectangle {
     Well { y: 48px; height: parent.height - 48px;
         if !root.beside: Parts { x: 1px; y: 1px; width: root.side; height: parent.height - 2px; bare: root.side < 100px; }
         if !root.beside: Rectangle { x: root.side; y: 1px; width: 1px; height: parent.height - 2px; background: Skin.line; }
-        if Options.part == 1: AboutPart { x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px; }
+        if Options.part == 2: AboutPart { x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px; }
         if Options.part == 0: Sheet {
             x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px;
             tall: all.preferred-height + 36px;
             all := Appearance { y: 18px; height: self.preferred-height; }
+        }
+        if Options.part == 1: Sheet {
+            x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px;
+            tall: privacy.preferred-height + 36px;
+            privacy := Privacy { y: 18px; height: self.preferred-height; }
         }
     }
 }
