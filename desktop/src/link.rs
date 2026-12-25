@@ -150,6 +150,30 @@ pub fn put(rows: &mut Vec<Row>, row: Row) {
     }
 }
 
+pub const MAX_QUERY_CHARS: usize = 256;
+
+/// First matching character in the original message. A lowercase mapping
+/// can expand one character into several, so its offsets are not reusable.
+pub fn match_start(text: &str, lowercase_query: &str) -> Option<usize> {
+    if lowercase_query.is_empty() {
+        return None;
+    }
+    let lower = zeroize::Zeroizing::new(text.to_lowercase());
+    let offset = lower.find(lowercase_query)?;
+    if text.is_ascii() {
+        return Some(offset);
+    }
+    let mut remaining = lower[..offset].chars().count();
+    text.chars().position(|ch| {
+        let n = ch.to_lowercase().count();
+        if remaining < n {
+            return true;
+        }
+        remaining -= n;
+        false
+    })
+}
+
 /// Why a text wasn't sent or messages can't be shown.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Problem {
@@ -219,6 +243,12 @@ pub enum Ask {
     GoOffline,
     /// Try this friend again now.
     Reconnect(ChatId),
+    /// One search at a time across all chats. Empty text cancels it.
+    Search {
+        chat: ChatId,
+        ticket: Ticket,
+        text: String,
+    },
     /// The newest page.
     Open(ChatId),
     /// The page before the oldest one that was handed out.
@@ -276,6 +306,18 @@ pub enum Tell {
         rows: Vec<Row>,
         older: bool,
         more: bool,
+    },
+    /// Up to 50 matches, newest first. Does not advance chat history or mark it read.
+    Found {
+        chat: ChatId,
+        ticket: Ticket,
+        rows: Vec<Row>,
+        more: bool,
+    },
+    NotSearched {
+        chat: ChatId,
+        ticket: Ticket,
+        why: Problem,
     },
     /// Insert or update a row in local display order.
     Row {

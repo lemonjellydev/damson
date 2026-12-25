@@ -30,6 +30,9 @@ Anyone who can open a profile in the same operating system account can
 read its conversations. There is no account recovery or backup service.
 Use disposable profiles and avoid sensitive information.
 
+Open **Search** in a chat to find text in that conversation on this device,
+including while offline. Search shows up to 50 matches, newest first.
+
 Messages can be sent while both friends are online. A check mark means
 the other app saved the message and this app saved its receipt.
 If confirmation is missing, the message may have arrived. Reconnecting

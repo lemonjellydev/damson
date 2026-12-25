@@ -45,6 +45,11 @@ fn connect_invite(invite: Invite) {
     invite.on_answer(|accept| with_app(|app| app.answer(accept)));
 }
 
+fn connect_lookup(lookup: Lookup) {
+    lookup.on_begin(|| soon(|app| app.show_page(Page::Search)));
+    lookup.on_typed(|text| with_app(|app| app.look_for(&text)));
+}
+
 fn fill_about(about: About) {
     const OTHERS: &str = "Slint draws the window. GNU General Public License, version 3.\n\
         Swash and Parley Engine shape and draw the text. Apache License 2.0 or MIT License.\n\
@@ -117,6 +122,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     connect_talk(Talk::get(&chat), &lines);
     connect_invite(Invite::get(&main));
     connect_invite(Invite::get(&chat));
+    connect_lookup(Lookup::get(&main));
+    connect_lookup(Lookup::get(&chat));
     connect_person(Person::get(&main), Which::Main);
     connect_person(Person::get(&chat), Which::Chat);
     Start::get(&main).on_create(|name| with_app(|app| app.create_profile(&name)));

@@ -1,6 +1,7 @@
 // The pages that open in place of the conversation, and the start page.
-import { About, Art, Invite, Mine, Options, Skin, Start, Talk } from "shared.slint";
-import { Glyph, Label, Line1, Portrait, TextButton, ThinBar } from "parts.slint";
+import { ListView } from "std-widgets.slint";
+import { About, Art, Hit, Invite, Lookup, Menu, Mine, Options, Skin, Start, Talk } from "shared.slint";
+import { Field, Glyph, Label, Line1, Portrait, TextButton, ThinBar } from "parts.slint";
 import { Head, Paragraph, Well } from "head.slint";
 
 component Title inherits Label {
@@ -112,6 +113,81 @@ export component RequestPage inherits Rectangle {
             TextButton { height: 28px; label: "Decline"; enabled: !Invite.answering; clicked => { Invite.answer(false); } }
         }
     } }
+}
+
+// ---- search
+
+// A found message. A click shows all of it.
+component Found inherits Rectangle {
+    in property <Hit> hit;
+    in property <bool> open;
+    callback clicked();
+    height: root.open ? whole.preferred-height + 32px : 56px;
+    border-radius: 5px;
+    background: over.has-hover || root.open ? Skin.touch : transparent;
+    accessible-role: list-item;
+    accessible-label: hit.name + ", " + hit.time + ": " + (root.open ? hit.whole : hit.part);
+    accessible-action-default => { root.clicked(); }
+    over := TouchArea {
+        clicked => { root.clicked(); }
+        pointer-event(event) => {
+            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                Menu.show("found", self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, ["Copy"], "");
+                Menu.about = hit.whole;
+            }
+        }
+    }
+    Portrait { x: 8px; y: 8px; width: 28px; height: 28px; plain: true; initial: hit.initial; }
+    who := Label { x: 46px; y: 6px; height: 16px; width: min(self.preferred-width, parent.width - 160px); text: hit.name; font-weight: 700; overflow: elide; }
+    Label { x: who.x + who.width + 8px; y: 7px; height: 15px; width: parent.width - self.x - 12px; text: hit.time; color: Skin.dim; overflow: elide; }
+    if !root.open: Text { x: 46px; y: 23px; width: parent.width - 62px; height: 32px; text: hit.part; color: Skin.text; font-size: 12px; wrap: word-wrap; overflow: elide; }
+    whole := Text { visible: root.open; x: 46px; y: 23px; width: parent.width - 62px; height: self.preferred-height; text: root.open ? hit.whole : ""; color: Skin.text; font-size: 12px; wrap: word-wrap; }
+}
+
+export component SearchPage inherits Rectangle {
+    // The message that is shown completely, or -1.
+    private property <int> open: -1;
+    private property <int> results: Lookup.times;
+    changed results => { root.open = -1; list.content-y = 0px; }
+    private property <int> picked: Menu.times;
+    changed picked => {
+        if Menu.from == "found" { copied.text = Menu.about; copied.select-all(); copied.copy(); copied.text = ""; }
+    }
+    // Text goes to the clipboard through a field that nobody sees.
+    copied := TextInput { visible: false; width: 1px; height: 1px; }
+    Head { title: "Search"; under: Talk.name; can-go-back: true; }
+    Well { y: 48px; height: parent.height - 48px;
+        FocusScope {
+            focus-on-click: false;
+            key-pressed(event) => {
+                if event.text == Key.Escape { Talk.back(); return accept; }
+                reject
+            }
+            what := Field {
+                x: 16px; y: 14px; width: parent.width - 32px;
+                hint: "Find messages";
+                search(text) => { Lookup.typed(text); }
+                init => { self.focus(); }
+            }
+        }
+        Label { x: 18px; y: 51px; height: 16px; width: parent.width - 36px; text: Lookup.note; color: Lookup.failed ? Skin.problem : Skin.dim; overflow: elide; }
+        list := ListView {
+            x: 9px; y: 74px; width: parent.width - 18px; height: max(0px, parent.height - 80px);
+            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+            for hit[i] in Lookup.hits: Found {
+                width: list.visible-width;
+                hit: hit;
+                open: root.open == i;
+                clicked => { root.open = root.open == i ? -1 : i; }
+            }
+        }
+        ThinBar {
+            x: parent.width - 11px; y: list.y; height: list.height;
+            content: list.content-height; view: list.visible-height; offset: -list.content-y;
+            scroll-to(to) => { list.content-y = -to; }
+        }
+    }
 }
 
 // ---- settings

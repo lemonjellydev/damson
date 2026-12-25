@@ -1,9 +1,9 @@
 // The chat side of the window: a conversation, or one of the pages.
 import { ListView } from "std-widgets.slint";
-import { Line, Menu, Mine, Person, Skin, Talk, Tip } from "shared.slint";
+import { Line, Lookup, Menu, Mine, Person, Skin, Talk, Tip } from "shared.slint";
 import { Glyph, GlyphButton, Label, Portrait, TextButton, ThinBar } from "parts.slint";
 import { Head, Well } from "head.slint";
-import { AddPage, RequestPage, SettingsPage } from "pages.slint";
+import { AddPage, RequestPage, SearchPage, SettingsPage } from "pages.slint";
 
 // A small sign beside a message. Its name shows while the mouse is on it.
 component Mark inherits Rectangle {
@@ -286,6 +286,8 @@ component ChatPane inherits Rectangle {
                             if Talk.ready { Talk.submit(); }
                             return accept;
                         }
+                        // Command on a Mac.
+                        if event.modifiers.control && event.text == "f" { Lookup.begin(); return accept; }
                         reject
                     }
                 }
@@ -300,9 +302,10 @@ component ChatPane inherits Rectangle {
     }
 }
 
-// The chat side of the window: a conversation, Add Friend, a request or the settings.
+// The chat side of the window: a conversation or one of the pages.
 export component Pane inherits Rectangle {
     if Talk.page == "talk": ChatPane { init => { self.write(); } }
+    if Talk.page == "search": SearchPage { }
     if Talk.page == "add": AddPage { }
     if Talk.page == "request": RequestPage { }
     if Talk.page == "settings": SettingsPage { }

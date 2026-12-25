@@ -31,6 +31,16 @@ export struct Line {
     clock: string,
 }
 
+// A message that was found.
+export struct Hit {
+    name: string,
+    initial: string,
+    time: string,
+    // The part around what I was looking for.
+    part: string,
+    whole: string,
+}
+
 // A profile on this computer.
 export struct ProfileItem {
     id: string,
@@ -83,7 +93,7 @@ export global Skin {
 
 // What the chat shows. Both windows carry a copy, so the chat can move between them.
 export global Talk {
-    // "talk", "add", "request" or "settings"
+    // "talk", "search", "add", "request" or "settings"
     in property <string> page: "add";
     in property <string> id;
     in property <string> name;
@@ -130,7 +140,19 @@ export global Talk {
     callback grab();
     // An entry of the friend's menu.
     callback do(string);
-    out property <string> title: page == "add" ? "Add Friend" : page == "settings" ? "Settings" : name;
+    out property <string> title: page == "add" ? "Add Friend" : page == "settings" ? "Settings" : page == "search" ? "Search" : name;
+}
+
+// Looking for messages in the open chat.
+export global Lookup {
+    // The newest first.
+    in property <[Hit]> hits;
+    // Counts up with every new result.
+    in property <int> times;
+    in property <string> note;
+    in property <bool> failed;
+    callback begin();
+    callback typed(string);
 }
 
 // Adding friends.

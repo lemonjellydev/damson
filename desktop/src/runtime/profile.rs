@@ -726,6 +726,7 @@ mod tests {
             wake: Box::new(|| {}),
         };
         let mut worker = Worker {
+            search: None,
             profile: opened,
             root: &root,
             out: &out,
@@ -883,6 +884,7 @@ mod tests {
             wake: Box::new(|| {}),
         };
         let mut worker = Worker {
+            search: None,
             profile: start(book, true),
             root: &root,
             out: &output,

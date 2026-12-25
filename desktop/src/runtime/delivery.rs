@@ -43,7 +43,7 @@ pub(super) struct Check {
     next: Instant,
 }
 
-fn body(entry: Entry, sending: bool) -> Body {
+pub(super) fn body(entry: Entry, sending: bool) -> Body {
     match entry.key {
         Key::Incoming(_) => Body::Theirs(entry.text),
         Key::Outgoing(key) => {

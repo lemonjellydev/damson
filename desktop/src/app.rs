@@ -3,11 +3,11 @@
 
 use crate::link::{Ask, ChatId, Layout, Profile, ProfileId, RequestId, Tell};
 use crate::runtime::Handle;
-use crate::talks::{Change, Compared, Joining, Talks};
+use crate::talks::{Change, Compared, Finding, Joining, Talks, too_long};
 use crate::windows::{Drag, Place, Which, center, show_scale};
 use crate::{
-    ChatItem, ChatWindow, Invite, Line, MainWindow, Mine, Options, Person, ProfileItem, Question,
-    Skin, Start, Talk, clock, view,
+    ChatItem, ChatWindow, Invite, Line, Lookup, MainWindow, Mine, Options, Person, ProfileItem,
+    Question, Skin, Start, Talk, clock, view,
 };
 use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::window::WindowLevel;
@@ -24,11 +24,15 @@ const ENDING: Duration = Duration::from_secs(10);
 /// Between two tries to reach core while it is busy.
 const BUSY: Duration = Duration::from_millis(50);
 
+/// A pause in typing after which core looks for the text.
+const PAUSE: Duration = Duration::from_millis(250);
+
 /// What the chat side shows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Page {
     /// Without any chat, this is the page for adding a friend.
     Talk,
+    Search,
     Add,
     Request(RequestId),
     Settings,
@@ -72,6 +76,8 @@ pub struct App {
     /// The friend on the card, and the window it is in.
     pub looking: Option<(ChatId, Which)>,
     find: String,
+    /// How often the text to look for in the chat has changed.
+    typed: u64,
     /// The window that has the keyboard.
     pub focused: Option<Which>,
     /// The expiry of my code is counted down on the screen.
@@ -111,6 +117,7 @@ impl App {
             listed: None,
             looking: None,
             find: String::new(),
+            typed: 0,
             focused: None,
             counting: false,
             place: Place::Inside,
@@ -222,6 +229,7 @@ impl App {
         self.talks.lose_core();
         self.show_me();
         self.show_talk();
+        self.show_found();
         self.question(
             "Damson has to be restarted",
             "It stopped working. Saved messages are safe. Copy the text you haven't sent before \
@@ -310,6 +318,10 @@ impl App {
             if self.current.filter(known).is_none() {
                 self.current = self.talks.chats.first().map(|c| c.id);
                 self.ask(self.current.map(Ask::Open));
+                if self.page == Page::Search {
+                    self.end_search();
+                    self.page = Page::Talk;
+                }
             }
             self.show_list();
         }
@@ -338,6 +350,9 @@ impl App {
         }
         if change.invite {
             self.show_invite();
+        }
+        if change.search {
+            self.show_found();
         }
         self.look();
     }
@@ -474,6 +489,7 @@ impl App {
     }
 
     pub fn open(&mut self, chat: ChatId) {
+        self.end_search();
         self.current = Some(chat);
         self.page = Page::Talk;
         self.ask(Ask::Open(chat));
@@ -498,6 +514,7 @@ impl App {
 
     pub fn show_page(&mut self, page: Page) {
         self.keep_draft();
+        self.end_search();
         self.page = page;
         self.show_list();
         self.show_talk();
@@ -553,7 +570,7 @@ impl App {
 
     pub fn show_selected(&self) {
         let selected = match (self.page, self.current) {
-            (Page::Talk, Some(chat)) => Some(Item::Chat(chat)),
+            (Page::Talk | Page::Search, Some(chat)) => Some(Item::Chat(chat)),
             (Page::Request(request), _) => Some(Item::Request(request)),
             _ => None,
         };
@@ -606,6 +623,8 @@ impl App {
         };
         match self.page {
             Page::Talk => {}
+            // Only a chat leads there.
+            Page::Search => page = "search",
             Page::Add => page = "add",
             Page::Settings => page = "settings",
             Page::Request(id) => {
@@ -713,6 +732,54 @@ impl App {
             let ask = self.talks.submit(chat);
             self.ask(ask);
             self.show_talk();
+        }
+    }
+
+    // ---- looking for messages
+
+    /// Takes what I type. Core looks for it once I pause.
+    pub fn look_for(&mut self, text: &str) {
+        self.typed += 1;
+        let text = text.trim();
+        if text.is_empty() || too_long(text) {
+            return self.search_now(text);
+        }
+        let (typed, text) = (self.typed, text.to_owned());
+        later(PAUSE, move |app| {
+            if app.typed == typed {
+                app.search_now(&text);
+            }
+        });
+    }
+
+    fn search_now(&mut self, text: &str) {
+        if let Some(chat) = self.current.filter(|_| !self.broken) {
+            let ask = self.talks.search(chat, text);
+            self.ask(ask);
+            self.show_found();
+        }
+    }
+
+    /// The results are gone with the page, and core stops looking.
+    fn end_search(&mut self) {
+        self.typed += 1;
+        let ask = self.talks.end_search();
+        self.ask(ask);
+        self.show_found();
+    }
+
+    fn show_found(&self) {
+        let search = &self.talks.search;
+        let friend = search.chat.and_then(|id| self.talks.chat(id));
+        let friend = friend.map_or("", |c| &c.name);
+        let (me, now) = (self.my_name(), clock::now());
+        let hits = view::hits(search, me, friend, now, &chrono::Local);
+        let hits = ModelRc::from(Rc::new(VecModel::from(hits)));
+        for lookup in [Lookup::get(&self.main), Lookup::get(&self.chat)] {
+            lookup.set_hits(hits.clone());
+            lookup.set_times(lookup.get_times() + 1);
+            lookup.set_note(view::search_note(search).into());
+            lookup.set_failed(matches!(search.state, Finding::Failed(_)));
         }
     }
 

@@ -11,6 +11,7 @@ use win32::keys as keychain;
 pub(crate) use win32::window_error;
 mod network;
 mod profile;
+mod search;
 mod vault;
 
 use crate::link::*;
@@ -120,6 +121,7 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
     out.emit(Tell::Opened(opened.profile(id)));
     let mut worker = Worker {
         profile: opened,
+        search: None,
         root: &catalog.root,
         out,
         talks: Vec::new(),
@@ -174,6 +176,9 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
             Err(RecvTimeoutError::Timeout) => {}
         }
         delay = worker.poll();
+        if worker.advance_search() {
+            delay = Duration::ZERO;
+        }
     }
 }
 
@@ -246,6 +251,7 @@ impl Talk {
 struct Worker<'a> {
     root: &'a Path,
     profile: Opened,
+    search: Option<search::Search>,
     out: &'a Output,
     talks: Vec<Talk>,
     online: bool,
@@ -294,6 +300,7 @@ impl Worker<'_> {
             | Ask::Older(id)
             | Ask::Compare(id)
             | Ask::Reconnect(id)
+            | Ask::Search { chat: id, .. }
             | Ask::Send { chat: id, .. }
             | Ask::Seen { chat: id, .. }
             | Ask::Verify { chat: id, .. } => Some(*id),
@@ -309,6 +316,7 @@ impl Worker<'_> {
             return;
         }
         match ask {
+            Ask::Search { chat, ticket, text } => self.start_search(chat, ticket, text),
             Ask::SetAppearance { ticket, value } => {
                 let result = self.profile.set_appearance(value);
                 self.out.emit(Tell::AppearanceSaved { ticket, result });

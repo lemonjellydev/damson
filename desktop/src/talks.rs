@@ -218,6 +218,45 @@ pub struct Look {
     pub problem: Option<ProfileProblem>,
 }
 
+/// Where looking for messages stands.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Finding {
+    #[default]
+    Idle,
+    /// Core doesn't look for a text this long.
+    TooLong,
+    Waiting,
+    Done,
+    Failed(Problem),
+}
+
+/// Looking for messages in one chat.
+#[derive(Default)]
+pub struct Search {
+    pub chat: Option<ChatId>,
+    pub text: String,
+    ticket: Option<Ticket>,
+    pub state: Finding,
+    /// The newest first.
+    pub rows: Vec<Row>,
+    /// There are more than these.
+    pub more: bool,
+}
+
+pub fn too_long(text: &str) -> bool {
+    text.trim()
+        .chars()
+        .nth(crate::link::MAX_QUERY_CHARS)
+        .is_some()
+}
+
+impl Search {
+    /// Whether this answers what core was asked last. No other answer counts after that.
+    fn settle(&mut self, chat: ChatId, ticket: Ticket) -> bool {
+        self.chat == Some(chat) && self.ticket.take_if(|t| *t == ticket).is_some()
+    }
+}
+
 /// How long a value for comparing is, in characters.
 const VALUE: usize = 64;
 
@@ -231,6 +270,7 @@ fn bare(text: &str) -> String {
 pub struct Talks {
     pub me: Me,
     pub look: Look,
+    pub search: Search,
     pub chats: Vec<Chat>,
     talks: HashMap<ChatId, Talk>,
     pub invitation: Option<Invitation>,
@@ -258,6 +298,7 @@ pub struct Change {
     pub older: bool,
     /// My text was saved, so the conversation goes to its end.
     pub sent: bool,
+    pub search: bool,
     pub invite: bool,
     pub joined: Option<ChatId>,
     /// Core has closed everything.
@@ -315,6 +356,45 @@ impl Talks {
         }
         talk.loading = true;
         Some(Ask::Older(id))
+    }
+
+    /// Looks for messages that contain this text. The newest search ends the ones before it.
+    pub fn search(&mut self, chat: ChatId, text: &str) -> Option<Ask> {
+        let text = text.trim();
+        let search = &self.search;
+        let failed = matches!(search.state, Finding::Failed(_));
+        if search.chat == Some(chat) && search.text == text && !failed {
+            return None;
+        }
+        let end = self.end_search();
+        if text.is_empty() {
+            return end;
+        }
+        if too_long(text) {
+            self.search.state = Finding::TooLong;
+            return end;
+        }
+        // Core drops the one before by itself.
+        self.tickets += 1;
+        let ticket = Ticket(self.tickets);
+        self.search = Search {
+            chat: Some(chat),
+            text: text.into(),
+            ticket: Some(ticket),
+            state: Finding::Waiting,
+            ..Search::default()
+        };
+        let text = text.into();
+        Some(Ask::Search { chat, ticket, text })
+    }
+
+    /// Forgets the search. Core only has to know about it while it is still looking.
+    pub fn end_search(&mut self) -> Option<Ask> {
+        let search = std::mem::take(&mut self.search);
+        let chat = search.chat.filter(|_| search.ticket.is_some())?;
+        self.tickets += 1;
+        let (ticket, text) = (Ticket(self.tickets), String::new());
+        Some(Ask::Search { chat, ticket, text })
     }
 
     /// One text at a time. The draft stays until core says it is saved.
@@ -406,6 +486,7 @@ impl Talks {
     pub fn lose_core(&mut self) {
         (self.me.connection, self.me.busy) = (Connection::Offline, false);
         self.talks.values_mut().for_each(|talk| talk.saving = None);
+        self.search = Search::default();
     }
 
     pub fn hear(&mut self, tell: Tell) -> Change {
@@ -509,6 +590,24 @@ impl Talks {
             Tell::NotReceived { chat, why } => {
                 change.talk = Some(chat);
                 self.talk(chat).not_received = why;
+            }
+            Tell::Found {
+                chat,
+                ticket,
+                rows,
+                more,
+            } => {
+                if self.search.settle(chat, ticket) {
+                    (self.search.rows, self.search.more) = (rows, more);
+                    self.search.state = Finding::Done;
+                    change.search = true;
+                }
+            }
+            Tell::NotSearched { chat, ticket, why } => {
+                if self.search.settle(chat, ticket) {
+                    self.search.state = Finding::Failed(why);
+                    change.search = true;
+                }
             }
             Tell::Invitation(invitation) => {
                 self.no_invitation = None;
@@ -1119,5 +1218,105 @@ mod tests {
         let mut talks = Talks::default();
         assert!(talks.choose_look(DARK).is_none() && talks.last_look().is_none());
         assert!(talks.look.now == DARK);
+    }
+
+    /// The ticket of an order to look for exactly this text.
+    fn looks_for(ask: Option<Ask>, wanted: &str) -> Ticket {
+        match ask {
+            Some(Ask::Search { chat, ticket, text }) if text == wanted => {
+                assert_eq!(chat, FRIEND);
+                ticket
+            }
+            _ => panic!("core isn't asked for this text"),
+        }
+    }
+
+    fn finds(talks: &mut Talks, ticket: Ticket, ids: &[u64]) -> bool {
+        let rows = ids.iter().map(|id| row(*id, Delivery::Delivered));
+        let tell = Tell::Found {
+            chat: FRIEND,
+            ticket,
+            rows: rows.collect(),
+            more: false,
+        };
+        talks.hear(tell).search
+    }
+
+    #[test]
+    fn only_the_newest_search_counts() {
+        let mut talks = Talks::default();
+        let first = looks_for(talks.search(FRIEND, " go "), "go");
+        assert!(talks.search(FRIEND, "go").is_none(), "the same text");
+        let second = looks_for(talks.search(FRIEND, "good"), "good");
+        assert!(!finds(&mut talks, first, &[1]));
+        assert_eq!(talks.search.state, Finding::Waiting);
+        assert!(finds(&mut talks, second, &[3, 2]));
+        assert_eq!(talks.search.state, Finding::Done);
+        assert_eq!(talks.search.rows.len(), 2);
+        assert!(!finds(&mut talks, second, &[]), "answered already");
+        // What fits one text never stands under another.
+        let third = looks_for(talks.search(FRIEND, "good g"), "good g");
+        assert!(talks.search.rows.is_empty());
+        assert!(finds(&mut talks, third, &[]) && talks.search.rows.is_empty());
+    }
+
+    #[test]
+    fn a_search_that_is_over_is_ended_once() {
+        let mut talks = Talks::default();
+        assert!(talks.search(FRIEND, "  ").is_none() && talks.end_search().is_none());
+        let running = looks_for(talks.search(FRIEND, "go"), "go");
+        assert_ne!(looks_for(talks.search(FRIEND, " "), ""), running);
+        assert!(!finds(&mut talks, running, &[1]) && talks.search.rows.is_empty());
+        assert_eq!(talks.search.state, Finding::Idle);
+        let done = looks_for(talks.search(FRIEND, "go"), "go");
+        finds(&mut talks, done, &[1]);
+        assert!(talks.end_search().is_none(), "core isn't looking anymore");
+        assert!(talks.search.rows.is_empty());
+    }
+
+    #[test]
+    fn results_of_one_chat_never_show_in_another() {
+        let mut talks = Talks::default();
+        let first = looks_for(talks.search(FRIEND, "go"), "go");
+        finds(&mut talks, first, &[1]);
+        let other = ChatId(2);
+        let ask = talks.search(other, "go");
+        assert!(matches!(ask, Some(Ask::Search { chat, .. }) if chat == other));
+        assert!(talks.search.rows.is_empty() && talks.search.chat == Some(other));
+        // An answer with the right ticket but the wrong chat settles nothing.
+        let ticket = talks.search.ticket.unwrap();
+        assert!(!finds(&mut talks, ticket, &[1]) && talks.search.rows.is_empty());
+        let (chat, why) = (FRIEND, Problem::StorageBusy);
+        assert!(!talks.hear(Tell::NotSearched { chat, ticket, why }).search);
+        assert_eq!(talks.search.state, Finding::Waiting);
+        let (chat, rows, more) = (other, vec![row(4, Delivery::Delivered)], false);
+        let tell = Tell::Found {
+            chat,
+            ticket,
+            rows,
+            more,
+        };
+        assert!(talks.hear(tell).search && talks.search.rows.len() == 1);
+    }
+
+    #[test]
+    fn a_search_can_be_too_long_or_fail() {
+        let mut talks = Talks::default();
+        let longest = "é".repeat(crate::link::MAX_QUERY_CHARS);
+        let running = looks_for(talks.search(FRIEND, &longest), &longest);
+        // One more ends what core is doing, and is never sent.
+        looks_for(talks.search(FRIEND, &format!("{longest}é")), "");
+        assert_eq!(talks.search.state, Finding::TooLong);
+        assert!(!finds(&mut talks, running, &[1]));
+        let failed = looks_for(talks.search(FRIEND, "go"), "go");
+        let fail = |ticket| Tell::NotSearched {
+            chat: FRIEND,
+            ticket,
+            why: Problem::StorageBusy,
+        };
+        assert!(!talks.hear(fail(running)).search);
+        assert!(talks.hear(fail(failed)).search);
+        assert_eq!(talks.search.state, Finding::Failed(Problem::StorageBusy));
+        assert_ne!(looks_for(talks.search(FRIEND, "go"), "go"), failed);
     }
 }

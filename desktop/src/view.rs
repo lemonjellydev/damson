@@ -3,9 +3,10 @@
 use crate::clock::Moment;
 use crate::link::{
     Body, Chat, CodeProblem, Connection, Delivery, Presence, Problem, ProfileProblem, Row,
+    match_start,
 };
-use crate::talks::{Compared, Joining, Talk, Talks, Trouble};
-use crate::{ChatItem, Line};
+use crate::talks::{Compared, Finding, Joining, Search, Talk, Talks, Trouble};
+use crate::{ChatItem, Hit, Line};
 use chrono::TimeZone;
 use slint::StyledText;
 
@@ -173,6 +174,64 @@ pub fn roll(lines: &mut [Line], me: &str, friend: &str, compact: bool) {
             (false, true) => 0.0,
         };
         last = Some(line.mine);
+    }
+}
+
+/// How much of a found message is shown before and after the place where the text begins, in
+/// characters.
+const BEFORE: usize = 24;
+const AFTER: usize = 300;
+
+/// The part of a message around the first match, in one line. `wanted` is in small letters.
+fn part(text: &str, wanted: &str) -> String {
+    let place = match_start(text, wanted).unwrap_or(0);
+    let near = place <= 2 * BEFORE;
+    let start = if near { 0 } else { place - BEFORE };
+    let shown = text.chars().skip(start).take(place - start + AFTER);
+    let mut part: String = shown
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    if start > 0 {
+        part.insert(0, '…');
+    }
+    if text.chars().nth(place + AFTER).is_some() {
+        part.push('…');
+    }
+    part
+}
+
+/// The messages that were found.
+pub fn hits(search: &Search, me: &str, friend: &str, now: i64, zone: &impl TimeZone) -> Vec<Hit> {
+    let now = Moment::new(zone, now);
+    let wanted = search.text.to_lowercase();
+    let hit = |row: &Row| {
+        let (name, text) = match &row.body {
+            Body::Mine(text, _) => (me, text),
+            Body::Theirs(text) => (friend, text),
+            Body::Unreadable => return None,
+        };
+        let at = row.at.and_then(|at| Moment::new(zone, at));
+        let time = at.map(|at| format!("{}, {}", at.day(now), at.time()));
+        Some(Hit {
+            name: name.into(),
+            initial: initial(name).into(),
+            time: time.unwrap_or_default().into(),
+            part: part(text, &wanted).into(),
+            whole: text.as_str().into(),
+        })
+    };
+    search.rows.iter().filter_map(hit).collect()
+}
+
+/// What stands above the messages that were found.
+pub fn search_note(search: &Search) -> String {
+    match search.state {
+        Finding::TooLong => "This text is too long to look for.".into(),
+        Finding::Failed(problem) => why(problem).into(),
+        Finding::Waiting if search.rows.is_empty() => "Searching".into(),
+        Finding::Done if search.rows.is_empty() => "Nothing found".into(),
+        _ if search.more => format!("The newest {} messages with this text", search.rows.len()),
+        _ => String::new(),
     }
 }
 
@@ -653,5 +712,61 @@ mod tests {
         assert_eq!(initial("alpha"), "A");
         assert_eq!(initial(" \u{436}\u{443}\u{43a}"), "\u{416}");
         assert_eq!(initial(""), "");
+    }
+
+    #[test]
+    fn a_found_message_is_shown_around_the_wanted_text() {
+        assert_eq!(part("Good\nGAME", "game"), "Good GAME");
+        // Far in, with letters of more than one byte in front of it.
+        let far = "\u{e9}".repeat(100) + " Go \u{c9}t\u{c9} " + &"x".repeat(400);
+        let shown = part(&far, "go \u{e9}t\u{e9}");
+        let start = "\u{2026}".to_owned() + &"\u{e9}".repeat(BEFORE - 1) + " Go \u{c9}t\u{c9} xxx";
+        assert!(shown.starts_with(&start) && shown.ends_with("xx\u{2026}"));
+        assert_eq!(shown.chars().count(), BEFORE + AFTER + 2);
+        // Almost the wanted text, over and over, before it is really there.
+        let almost = "a".repeat(60_000) + "\u{c9}";
+        let shown = part(&almost, &("a".repeat(255) + "\u{e9}"));
+        assert_eq!(shown.chars().count(), 1 + BEFORE + 256);
+        assert!(shown.ends_with("a\u{c9}"));
+        // Whatever core found it by, there is always something to read.
+        assert_eq!(part("Something else", "missing"), "Something else");
+        assert_eq!(part("", "missing"), "");
+    }
+
+    #[test]
+    fn found_messages_say_who_wrote_them_and_when() {
+        let mut talks = Talks::default();
+        let Some(Ask::Search { chat, ticket, .. }) = talks.search(ChatId(1), "go") else {
+            panic!("core isn't asked");
+        };
+        assert_eq!(search_note(&talks.search), "Searching");
+        let mut rows = rows(&[
+            (0, Body::Mine("Go on".into(), Delivery::Delivered)),
+            (-86_400, Body::Theirs("Let's go".into())),
+            (0, Body::Unreadable),
+        ]);
+        rows[1].at = None;
+        talks.hear(Tell::Found {
+            chat,
+            ticket,
+            rows,
+            more: false,
+        });
+        let found = hits(&talks.search, "Me", "Alpha", NOW, &chrono::Utc);
+        assert_eq!(found.len(), 2, "a damaged message has no text to show");
+        assert_eq!(
+            (found[0].name.as_str(), found[1].name.as_str()),
+            ("Me", "Alpha")
+        );
+        assert!(found[0].time.starts_with("Today, ") && found[1].time.is_empty());
+        assert_eq!(
+            (found[1].part.as_str(), found[1].initial.as_str()),
+            ("Let's go", "A")
+        );
+        assert_eq!(search_note(&talks.search), "");
+        talks.search.more = true;
+        assert!(search_note(&talks.search).starts_with("The newest 3 "));
+        talks.search.rows.clear();
+        assert_eq!(search_note(&talks.search), "Nothing found");
     }
 }
