@@ -12,6 +12,10 @@ See [build requirements](CONTRIBUTING.md#build-and-test).
 Each running instance opens one local profile. Choose **Open Another Profile**
 from the profile menu to start another instance. Friends connect through
 **Add Friend**. Invitation codes expire after 15 minutes or one acceptance.
+**Request sent** means the other app received the request. You can cancel
+a pending request. If approval finished first, the chat opens.
+
+Damson warns when a different profile uses an existing friend's name.
 A display name alone cannot identify someone. Compare verification values
 over a trusted channel. If Damson closes unexpectedly, you may need
 to compare again.

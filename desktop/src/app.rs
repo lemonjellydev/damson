@@ -1,7 +1,9 @@
 //! What the program knows and how it gets onto the screen: my profile, chats, conversations, adding
 //! friends and settings.
 
-use crate::link::{Ask, ChatId, Layout, Profile, ProfileId, RequestId, Tell};
+use crate::link::{
+    Answered, Ask, ChatId, Layout, Profile, ProfileId, RequestId, RequestMatch, Tell,
+};
 use crate::runtime::Handle;
 use crate::talks::{Change, Compared, Finding, Joining, Talks, too_long};
 use crate::windows::{Drag, Place, Which, center, show_scale};
@@ -374,13 +376,17 @@ impl App {
             && !self.talks.answering(id)
             && !self.talks.requests.iter().any(|r| r.id == id)
         {
-            self.page = Page::Talk;
+            let unmade = self.talks.unmade.as_ref();
+            let told = unmade.is_some_and(|(request, _)| request.id == id);
+            // The page with the code says what became of it and who is still asking.
+            self.page = if told || !self.talks.requests.is_empty() {
+                Page::Add
+            } else {
+                Page::Talk
+            };
         }
-        match change.joined.filter(|_| adding) {
-            Some(chat) => self.open(chat),
-            // This page says what to do about it.
-            None if adding && self.talks.uncertain.is_some() => self.page = Page::Add,
-            None => {}
+        if let Some(chat) = change.joined.filter(|_| adding) {
+            self.open(chat);
         }
         self.show_talk();
         self.show_person();
@@ -674,6 +680,10 @@ impl App {
             (more, loading) = (talk.more, talk.loading);
             notice = view::notice(self.broken, connection, chat, talk);
             ready = view::ready(self.broken, connection, chat, talk);
+            // Everything else is more urgent.
+            if notice.headline.is_empty() && !chat.verified && self.talks.has_namesake(chat) {
+                notice = view::namesake(&chat.name);
+            }
         }
         let hint = if state == "offline" && notice.action.is_empty() {
             format!("{name} is offline. You can send when they are back.")
@@ -938,10 +948,20 @@ impl App {
             Page::Request(id) => self.talks.requests.iter().find(|r| r.id == id),
             _ => None,
         };
+        let rival = asked.is_some_and(|r| self.talks.has_rival(r));
+        let doubtful = asked.is_some_and(|r| match r.known {
+            RequestMatch::New => rival,
+            RequestMatch::SameName => true,
+            RequestMatch::SameKey => false,
+        });
+        let advice = asked.map(|r| view::advice(r.known, &r.name, rival));
         let asked = asked.map(|r| view::asked(r.at, &chrono::Local));
         let answering = matches!(self.page, Page::Request(id) if self.talks.answering(id));
-        let (news, alarming) = match (&self.talks.uncertain, self.talks.no_invitation) {
-            (Some(name), _) => (view::uncertain(name), true),
+        let (news, alarming) = match (&self.talks.unmade, self.talks.no_invitation) {
+            (Some((request, how)), _) => {
+                let alarming = *how == Answered::Uncertain;
+                (view::unmade(&request.name, *how), alarming)
+            }
             (None, Some(problem)) => (view::no_code(problem), true),
             _ => {
                 let newest = self.talks.requests.last();
@@ -950,16 +970,22 @@ impl App {
                 (news, false)
             }
         };
+        let joining = self.talks.joining;
         for invite in self.invites() {
             invite.set_code(code.into());
             invite.set_shown(view::grouped(code).into());
             invite.set_expires(expires.as_deref().unwrap_or_default().into());
             invite.set_news(news.as_str().into());
             invite.set_alarming(alarming);
+            invite.set_creating(self.talks.inviting);
             invite.set_asked(asked.as_deref().unwrap_or_default().into());
+            invite.set_advice(advice.as_deref().unwrap_or_default().into());
+            invite.set_doubtful(doubtful);
             invite.set_answering(answering);
-            invite.set_waiting(self.talks.joining == Joining::Waiting);
-            invite.set_problem(view::joining(self.talks.joining).into());
+            invite.set_waiting(joining.ticket().is_some());
+            invite.set_stopping(matches!(joining, Joining::Stopping(_)));
+            invite.set_failed(matches!(joining, Joining::Failed(_)));
+            invite.set_progress(view::joining(joining).into());
         }
         if expires.is_some() && !self.counting {
             self.counting = true;
@@ -978,6 +1004,12 @@ impl App {
 
     pub fn join_with(&mut self, code: &str) {
         let ask = self.talks.join(code);
+        self.ask(ask);
+        self.show_invite();
+    }
+
+    pub fn stop_joining(&mut self) {
+        let ask = self.talks.stop_joining();
         self.ask(ask);
         self.show_invite();
     }

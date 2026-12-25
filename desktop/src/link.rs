@@ -195,8 +195,12 @@ pub enum Problem {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CodeProblem {
-    /// Mistyped, expired, revoked or used. Core doesn't say which.
+    /// Rejected before contacting anyone.
     NotValid,
+    /// Unreachable, expired, revoked or used. The cause is unknown.
+    NotFound,
+    NotConnected,
+    Stopped,
     Declined,
     /// It isn't known whether both sides saved the friendship.
     Uncertain,
@@ -208,6 +212,8 @@ pub enum Answered {
     /// Both sides saved the friendship.
     Accepted(ChatId),
     Declined,
+    /// The request ended or changed before approval could start.
+    Gone,
     /// It isn't known whether both sides saved the friendship.
     Uncertain,
 }
@@ -219,10 +225,48 @@ pub struct Invitation {
     pub expires: i64,
 }
 
+/// Warn about common display-name collisions. This comparison is advisory
+/// only. Identity and verification always use the authenticated public key.
+pub fn same_name(left: &str, right: &str) -> bool {
+    fn label(text: &str) -> String {
+        let mut result = String::new();
+        let mut space = false;
+        for c in text.chars() {
+            // Some fonts render these formatting characters with zero width.
+            if matches!(c, '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' |
+                '\u{180b}'..='\u{180f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' |
+                '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
+            {
+                continue;
+            }
+            if c.is_whitespace() {
+                space = !result.is_empty();
+                continue;
+            }
+            if space {
+                result.push(' ');
+                space = false;
+            }
+            result.push(c);
+        }
+        result.to_lowercase()
+    }
+    label(left) == label(right)
+}
+
+/// A matching display name never proves who is asking.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RequestMatch {
+    New,
+    SameName,
+    SameKey,
+}
+
 /// Somebody used my invitation and waits for my answer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Request {
     pub id: RequestId,
+    pub known: RequestMatch,
     pub name: String,
     pub at: i64,
 }
@@ -281,7 +325,13 @@ pub enum Ask {
     },
     Invite,
     Revoke,
-    Join(String),
+    Join {
+        ticket: Ticket,
+        code: String,
+    },
+    StopJoining {
+        ticket: Ticket,
+    },
     Answer {
         request: RequestId,
         accept: bool,
@@ -388,8 +438,15 @@ pub enum Tell {
         request: RequestId,
         how: Answered,
     },
+    /// The invitation listener acknowledged the request.
+    Asked {
+        ticket: Ticket,
+    },
     /// The chat appears only after both sides saved the friendship.
-    Joined(Result<ChatId, CodeProblem>),
+    Joined {
+        ticket: Ticket,
+        result: Result<ChatId, CodeProblem>,
+    },
     /// My value for this friend.
     Comparison {
         chat: ChatId,
@@ -403,4 +460,21 @@ pub enum Tell {
     },
     /// Everything is closed. The program can end.
     Stopped,
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn display_name_warnings_tolerate_spacing_and_invisible_characters() {
+        for text in [
+            "ALi\u{ad}ce  A",
+            "alice\u{a0}a",
+            "\u{115f}Alice\u{fe0f} A",
+            "Al\u{34f}ice \u{180b} A\u{e0041}",
+        ] {
+            assert!(super::same_name(text, "Alice A"));
+        }
+        assert!(!super::same_name("Alice A", "Alice B"));
+        assert!(!super::same_name("Alice A", "AliceA"));
+    }
 }

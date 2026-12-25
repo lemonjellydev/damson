@@ -4,6 +4,7 @@
 use crate::link::{
     Answered, Appearance, Ask, Chat, ChatId, CodeProblem, Connection, Invitation, Problem, Profile,
     ProfileId, ProfileProblem, Request, RequestId, Row, RowId, Sending, Tell, Ticket, put,
+    same_name,
 };
 use std::collections::HashMap;
 use std::ops::Range;
@@ -195,13 +196,28 @@ fn replaced(
     (new.starts_with(before) && new.ends_with(after)).then_some((gone, came))
 }
 
-/// The state of a request I sent with somebody's code.
+/// The state of a request I send with somebody's code.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Joining {
     #[default]
     Idle,
-    Waiting,
+    /// Core is looking for whoever made the code.
+    Looking(Ticket),
+    /// The request has arrived and waits for an answer.
+    Asked(Ticket),
+    /// I called it off. It can have been accepted already, so only core's answer ends it.
+    Stopping(Ticket),
     Failed(CodeProblem),
+}
+
+impl Joining {
+    /// The request that core hasn't finished.
+    pub fn ticket(self) -> Option<Ticket> {
+        match self {
+            Self::Looking(ticket) | Self::Asked(ticket) | Self::Stopping(ticket) => Some(ticket),
+            Self::Idle | Self::Failed(_) => None,
+        }
+    }
 }
 
 /// The profile that is open, or the choice of one.
@@ -304,7 +320,8 @@ impl Search {
 /// How long a value for comparing is, in characters.
 const VALUE: usize = 64;
 
-/// A code or a value without the spaces that make it easier to read.
+/// A code or a value without the spaces that make it easier to read. Anything else that doesn't
+/// belong there stays, so that it is refused.
 fn bare(text: &str) -> String {
     let letters = text.chars().filter(|c| !c.is_whitespace());
     letters.map(|c| c.to_ascii_lowercase()).collect()
@@ -318,13 +335,15 @@ pub struct Talks {
     pub chats: Vec<Chat>,
     talks: HashMap<ChatId, Talk>,
     pub invitation: Option<Invitation>,
+    /// Core is making a code.
+    pub inviting: bool,
     /// Why there is no code.
     pub no_invitation: Option<Problem>,
     pub requests: Vec<Request>,
     /// Requests that I answered, until core says what became of it.
     answering: Vec<Request>,
-    /// Whose request I accepted without knowing whether both sides saved it.
-    pub uncertain: Option<String>,
+    /// The request that I accepted last, if that made no friend for sure.
+    pub unmade: Option<(Request, Answered)>,
     pub joining: Joining,
     tickets: u64,
 }
@@ -476,16 +495,42 @@ impl Talks {
 
     pub fn join(&mut self, code: &str) -> Option<Ask> {
         let code = bare(code);
-        if code.is_empty() || self.joining == Joining::Waiting {
+        if code.is_empty() || self.joining.ticket().is_some() {
             return None;
         }
-        self.joining = Joining::Waiting;
-        Some(Ask::Join(code))
+        self.tickets += 1;
+        let ticket = Ticket(self.tickets);
+        self.joining = Joining::Looking(ticket);
+        Some(Ask::Join { ticket, code })
     }
 
-    pub fn invite(&mut self) -> Ask {
-        (self.no_invitation, self.uncertain) = (None, None);
-        Ask::Invite
+    pub fn stop_joining(&mut self) -> Option<Ask> {
+        let (Joining::Looking(ticket) | Joining::Asked(ticket)) = self.joining else {
+            return None;
+        };
+        self.joining = Joining::Stopping(ticket);
+        Some(Ask::StopJoining { ticket })
+    }
+
+    pub fn invite(&mut self) -> Option<Ask> {
+        if self.inviting {
+            return None;
+        }
+        (self.no_invitation, self.unmade) = (None, None);
+        self.inviting = true;
+        Some(Ask::Invite)
+    }
+
+    /// Whether another friend has the same name. A name never proves who somebody is.
+    pub fn has_namesake(&self, chat: &Chat) -> bool {
+        let mut others = self.chats.iter().filter(|c| c.id != chat.id);
+        others.any(|c| same_name(&c.name, &chat.name))
+    }
+
+    /// Whether somebody else is asking with the same name right now.
+    pub fn has_rival(&self, request: &Request) -> bool {
+        let mut others = self.requests.iter().filter(|r| r.id != request.id);
+        others.any(|r| same_name(&r.name, &request.name))
     }
 
     /// Core is acting on my answer to this request.
@@ -499,7 +544,7 @@ impl Talks {
         }
         let request = self.requests.iter().find(|r| r.id == id)?;
         self.answering.push(request.clone());
-        self.uncertain = None;
+        self.unmade = None;
         Some(Ask::Answer {
             request: id,
             accept,
@@ -588,6 +633,7 @@ impl Talks {
         (self.me.connection, self.me.busy) = (Connection::Offline, false);
         self.talks.values_mut().for_each(|talk| talk.saving = None);
         self.search = Search::default();
+        (self.inviting, self.joining) = (false, Joining::Idle);
     }
 
     pub fn hear(&mut self, tell: Tell) -> Change {
@@ -738,26 +784,43 @@ impl Talks {
                 }
             }
             Tell::Invitation(invitation) => {
+                // Without a code, it is only the last one that has ended.
+                self.inviting &= invitation.is_none();
                 self.no_invitation = None;
                 self.invitation = invitation;
                 change.invite = true;
             }
             Tell::NoInvitation(why) => {
-                self.no_invitation = Some(why);
+                (self.inviting, self.no_invitation) = (false, Some(why));
                 change.invite = true;
             }
             Tell::Requests(requests) => {
+                let known = |r: &Request| self.requests.iter().any(|old| old.id == r.id);
+                // Whoever was too late has probably just asked again.
+                if matches!(self.unmade, Some((_, Answered::Gone))) && !requests.iter().all(known) {
+                    self.unmade = None;
+                }
                 self.requests = requests;
                 change.chats = true;
                 change.invite = true;
             }
-            Tell::Joined(result) => {
-                self.joining = match result {
-                    Ok(_) => Joining::Idle,
-                    Err(why) => Joining::Failed(why),
-                };
-                change.joined = result.ok();
-                change.invite = true;
+            Tell::Asked { ticket } => {
+                if self.joining == Joining::Looking(ticket) {
+                    self.joining = Joining::Asked(ticket);
+                    change.invite = true;
+                }
+            }
+            Tell::Joined { ticket, result } => {
+                if self.joining.ticket() == Some(ticket) {
+                    let mine = self.joining == Joining::Stopping(ticket);
+                    self.joining = match result {
+                        Ok(_) => Joining::Idle,
+                        Err(CodeProblem::Stopped) if mine => Joining::Idle,
+                        Err(why) => Joining::Failed(why),
+                    };
+                    change.joined = result.ok();
+                    change.invite = true;
+                }
             }
             Tell::Answered { request, how } => {
                 let at = self.answering.iter().position(|r| r.id == request);
@@ -765,7 +828,9 @@ impl Talks {
                 match how {
                     Answered::Accepted(chat) => change.joined = Some(chat),
                     Answered::Declined => {}
-                    Answered::Uncertain => self.uncertain = answered.map(|r| r.name),
+                    Answered::Gone | Answered::Uncertain => {
+                        self.unmade = answered.map(|r| (r, how));
+                    }
                 }
                 change.invite = true;
             }
@@ -790,7 +855,7 @@ impl Talks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::link::{Body, Delivery, Layout, Presence};
+    use crate::link::{Body, Delivery, Layout, Presence, RequestMatch};
 
     const FRIEND: ChatId = ChatId(1);
 
@@ -1104,6 +1169,7 @@ mod tests {
     fn asking(id: u64, name: &str) -> Request {
         Request {
             id: RequestId(id),
+            known: RequestMatch::New,
             name: name.into(),
             at: 0,
         }
@@ -1126,23 +1192,149 @@ mod tests {
         let answered = |request, how| Tell::Answered { request, how };
         let change = talks.hear(answered(first.id, Answered::Uncertain));
         assert_eq!(change.joined, None);
-        assert_eq!(talks.uncertain.as_deref(), Some("Bravo"));
+        assert_eq!(talks.unmade, Some((first.clone(), Answered::Uncertain)));
         let change = talks.hear(answered(second.id, Answered::Accepted(FRIEND)));
         assert_eq!(change.joined, Some(FRIEND));
         assert!(!talks.answering(second.id));
         assert!(talks.answer(RequestId(9), true).is_none(), "unknown");
-        assert!(talks.invite() == Ask::Invite);
-        assert_eq!(talks.uncertain, None);
+        assert!(talks.invite() == Some(Ask::Invite));
+        assert_eq!(talks.unmade, None);
+    }
+
+    #[test]
+    fn a_request_that_was_too_late_is_forgotten_when_somebody_asks_again() {
+        let ask = |id| Request {
+            id: RequestId(id),
+            known: RequestMatch::New,
+            name: "Bravo".into(),
+            at: 0,
+        };
+        for (how, stays) in [(Answered::Gone, false), (Answered::Uncertain, true)] {
+            let mut talks = Talks::default();
+            talks.hear(Tell::Requests(vec![ask(1), ask(2)]));
+            assert!(talks.answer(RequestId(1), true).is_some());
+            talks.hear(Tell::Answered {
+                request: RequestId(1),
+                how,
+            });
+            // One that was there before isn't a new try.
+            talks.hear(Tell::Requests(vec![ask(2)]));
+            assert_eq!(talks.unmade, Some((ask(1), how)));
+            talks.hear(Tell::Requests(vec![ask(2), ask(3)]));
+            assert_eq!(talks.unmade.is_some(), stays);
+        }
+    }
+
+    #[test]
+    fn one_code_is_made_at_a_time() {
+        let mut talks = Talks::default();
+        assert!(talks.invite().is_some());
+        assert!(talks.invite().is_none());
+        talks.hear(Tell::Invitation(None));
+        assert!(talks.invite().is_none(), "only the last one has ended");
+        let (code, expires) = ("0a1b".into(), 0);
+        talks.hear(Tell::Invitation(Some(Invitation { code, expires })));
+        assert!(talks.invite().is_some());
+        talks.hear(Tell::NoInvitation(Problem::NotConnected));
+        assert!(talks.invite().is_some(), "it can be tried again");
+        talks.lose_core();
+        assert!(!talks.inviting);
     }
 
     #[test]
     fn a_code_is_sent_without_the_spaces_that_group_it() {
         let mut talks = Talks::default();
         assert!(talks.join(" \n").is_none());
-        assert!(talks.join(" 0a1B 2c3d\n4e") == Some(Ask::Join("0a1b2c3d4e".into())));
+        let (ticket, code) = join(&mut talks, " 0a1B\u{a0}2c3d\n4e");
+        assert_eq!(code, "0a1b2c3d4e");
         assert!(talks.join("5f").is_none(), "one at a time");
-        talks.hear(Tell::Joined(Err(CodeProblem::Uncertain)));
+        let result = Err(CodeProblem::Uncertain);
+        assert!(talks.hear(Tell::Joined { ticket, result }).invite);
         assert_eq!(talks.joining, Joining::Failed(CodeProblem::Uncertain));
+        // What nobody can see isn't hidden from core, which refuses it.
+        assert_eq!(join(&mut talks, "5f\u{200b}").1, "5f\u{200b}");
+    }
+
+    fn join(talks: &mut Talks, code: &str) -> (Ticket, String) {
+        match talks.join(code) {
+            Some(Ask::Join { ticket, code }) => (ticket, code),
+            _ => panic!("not sent"),
+        }
+    }
+
+    #[test]
+    fn a_request_is_sent_only_once_it_has_arrived() {
+        let mut talks = Talks::default();
+        let (ticket, _) = join(&mut talks, "5f");
+        assert_eq!(talks.joining, Joining::Looking(ticket));
+        let other = Ticket(ticket.0 + 1);
+        assert!(!talks.hear(Tell::Asked { ticket: other }).invite);
+        assert_eq!(talks.joining, Joining::Looking(ticket));
+        assert!(talks.hear(Tell::Asked { ticket }).invite);
+        assert_eq!(talks.joining, Joining::Asked(ticket));
+        let result = Ok(FRIEND);
+        assert_eq!(
+            talks.hear(Tell::Joined { ticket, result }).joined,
+            result.ok()
+        );
+        assert_eq!(talks.joining, Joining::Idle);
+        // It has its answer, so nothing changes that anymore.
+        let result = Err(CodeProblem::Declined);
+        for late in [Tell::Asked { ticket }, Tell::Joined { ticket, result }] {
+            assert_eq!(talks.hear(late), Change::default());
+            assert_eq!(talks.joining, Joining::Idle);
+        }
+        assert!(talks.stop_joining().is_none());
+    }
+
+    #[test]
+    fn stopping_a_request_waits_for_how_it_really_ended() {
+        for arrived in [false, true] {
+            for (result, after) in [
+                (Err(CodeProblem::Stopped), Joining::Idle),
+                (Ok(FRIEND), Joining::Idle),
+                (
+                    Err(CodeProblem::Uncertain),
+                    Joining::Failed(CodeProblem::Uncertain),
+                ),
+            ] {
+                let mut talks = Talks::default();
+                let (old, _) = join(&mut talks, "5f");
+                let gone = Err(CodeProblem::NotFound);
+                talks.hear(Tell::Joined {
+                    ticket: old,
+                    result: gone,
+                });
+                assert!(talks.stop_joining().is_none(), "nothing to stop");
+                let (ticket, _) = join(&mut talks, "5f");
+                assert_ne!(ticket, old);
+                if arrived {
+                    talks.hear(Tell::Asked { ticket });
+                }
+                assert!(talks.stop_joining() == Some(Ask::StopJoining { ticket }));
+                assert!(talks.stop_joining().is_none(), "once is enough");
+                assert!(talks.join("6a").is_none(), "not before the end");
+                // On its way before core heard of stopping.
+                talks.hear(Tell::Asked { ticket });
+                talks.hear(Tell::Joined {
+                    ticket: old,
+                    result: Ok(ChatId(9)),
+                });
+                assert_eq!(talks.joining, Joining::Stopping(ticket));
+                let change = talks.hear(Tell::Joined { ticket, result });
+                assert_eq!((change.joined, talks.joining), (result.ok(), after));
+                assert!(talks.join("6a").is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_that_core_stopped_by_itself_is_not_silent() {
+        let mut talks = Talks::default();
+        let (ticket, _) = join(&mut talks, "5f");
+        let result = Err(CodeProblem::Stopped);
+        talks.hear(Tell::Joined { ticket, result });
+        assert_eq!(talks.joining, Joining::Failed(CodeProblem::Stopped));
     }
 
     #[test]

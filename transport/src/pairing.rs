@@ -13,6 +13,7 @@ use damson_core::PeerId;
 use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 pub const LIFETIME: Duration = Duration::from_secs(15 * 60);
@@ -87,6 +88,61 @@ fn hex(bytes: &[u8]) -> String {
     result
 }
 
+/// One outgoing handshake. Dropping it interrupts socket I/O and joins the
+/// worker. Call cancel and poll to stop it without waiting on the caller.
+pub struct Opening {
+    state: Arc<Mutex<OpeningState>>,
+    job: Option<std::thread::JoinHandle<io::Result<Waiting>>>,
+}
+
+enum OpeningState {
+    Connecting,
+    Connected(TcpStream),
+    Stopped,
+}
+
+impl Opening {
+    /// Stop before the approval exchange. Bytes already sent cannot be recalled.
+    pub fn cancel(&mut self) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if let OpeningState::Connected(socket) =
+            std::mem::replace(&mut *state, OpeningState::Stopped)
+        {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// A successful result means the listener acknowledged the request.
+    pub fn poll(&mut self) -> Option<io::Result<Waiting>> {
+        if !self.job.as_ref()?.is_finished() {
+            return None;
+        }
+        let result = self.job.take()?.join().unwrap_or_else(|_| Err(refused()));
+        Some(match self.state.lock() {
+            Ok(mut state) => {
+                // Hand the only live socket to Waiting. A later cancel must
+                // neither interrupt that owner nor keep its connection open.
+                match std::mem::replace(&mut *state, OpeningState::Stopped) {
+                    OpeningState::Stopped => Err(io::ErrorKind::Interrupted.into()),
+                    _ => result,
+                }
+            }
+            Err(_) => Err(refused()),
+        })
+    }
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        if let Some(job) = self.job.take() {
+            self.cancel();
+            let _ = job.join();
+        }
+    }
+}
+
 impl Code {
     fn new(port: u16, pin: [u8; 32]) -> io::Result<Self> {
         let mut bytes = [0; SIZE];
@@ -124,6 +180,33 @@ impl Code {
     /// Contact only the pinned invitation listener. Sending discloses this
     /// profile's public certificate to the inviter, even if they later decline.
     pub fn send_request(self, profile: &Identity, deadline: Instant) -> io::Result<Waiting> {
+        self.request(profile, deadline, None)
+    }
+
+    /// Start the same explicit request on a worker with a cancellation handle.
+    pub fn begin_request(self, profile: &Identity, deadline: Instant) -> io::Result<Opening> {
+        let profile = profile.clone();
+        let state = Arc::new(Mutex::new(OpeningState::Connecting));
+        let cancel = state.clone();
+        let job = std::thread::Builder::new()
+            .spawn(move || self.request(&profile, deadline, Some(&cancel)))?;
+        Ok(Opening {
+            state,
+            job: Some(job),
+        })
+    }
+
+    fn request(
+        self,
+        profile: &Identity,
+        deadline: Instant,
+        cancel: Option<&Mutex<OpeningState>>,
+    ) -> io::Result<Waiting> {
+        if let Some(state) = cancel
+            && matches!(*state.lock().map_err(|_| refused())?, OpeningState::Stopped)
+        {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         if !(1..=MAX_CERT).contains(&profile.certificate.len()) {
             return Err(invalid());
         }
@@ -138,6 +221,13 @@ impl Code {
                 .checked_duration_since(Instant::now())
                 .ok_or_else(timeout)?,
         )?;
+        if let Some(cancel) = cancel {
+            let mut state = cancel.lock().map_err(|_| refused())?;
+            if matches!(*state, OpeningState::Stopped) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            *state = OpeningState::Connected(stream.try_clone()?);
+        }
         let pin = self.0[3..35].try_into().map_err(|_| invalid())?;
         let mut link = tls::connect(stream, pin, profile, until)?;
         link.write(&self.0, until)?;
@@ -216,8 +306,8 @@ impl Waiting {
 
     /// Start waiting immediately. Approval allows five seconds for mutual
     /// confirmation, capped by the remaining invitation lifetime.
-    /// None means an explicit decline. ConnectionAborted before approval
-    /// means no confirmation took place. Never infer a friendship from a lost reply.
+    /// None means an explicit decline. ConnectionAborted means the link was
+    /// lost before approval. Never infer a friendship from a lost reply.
     pub fn decision(mut self, deadline: Instant) -> io::Result<Option<Contact>> {
         let deadline = deadline.min(self.deadline);
         // Until the approval byte arrives this side has not confirmed the
@@ -227,6 +317,18 @@ impl Waiting {
             APPROVED => {}
             _ => return Err(invalid()),
         }
+        self.confirm_approval(deadline).map(Some).map_err(|e| {
+            // The OS can also report ConnectionAborted later in the exchange.
+            // Reserve that signal for requests known to have gone unanswered.
+            if e.kind() == io::ErrorKind::ConnectionAborted {
+                io::Error::other(e)
+            } else {
+                e
+            }
+        })
+    }
+
+    fn confirm_approval(mut self, deadline: Instant) -> io::Result<Contact> {
         let until = deadline.min(Instant::now() + REQUEST_TIMEOUT);
         let expected = self.link.read(until, parse_cert)?;
         let name = if self.profile.is_raw() {
@@ -243,7 +345,6 @@ impl Waiting {
             &self.code,
             until,
         )
-        .map(Some)
     }
 }
 
@@ -482,11 +583,25 @@ impl Invitation {
     /// Consume the selected request and retire the code before any disclosure.
     /// An interrupted approval requires a fresh invitation.
     pub fn approve(&mut self, id: RequestId, deadline: Instant) -> io::Result<Contact> {
-        let (active, expires) = self.active()?;
+        self.approve_pending(id, deadline)?.ok_or_else(refused)
+    }
+
+    /// As with approve, but return None if the request disappeared before
+    /// approval could start. No approval bytes were sent in that case.
+    pub fn approve_pending(
+        &mut self,
+        id: RequestId,
+        deadline: Instant,
+    ) -> io::Result<Option<Contact>> {
+        let Ok((active, expires)) = self.active() else {
+            return Ok(None);
+        };
         if deadline <= Instant::now() {
             return Err(timeout());
         }
-        let mut pending = active.pending.remove(&id).ok_or_else(refused)?;
+        let Some(mut pending) = active.pending.remove(&id) else {
+            return Ok(None);
+        };
         let active = self.0.take().ok_or_else(refused)?;
         drop(active.pending);
         drop(active.key);
@@ -505,6 +620,7 @@ impl Invitation {
             &active.code,
             until,
         )
+        .map(Some)
     }
 }
 
@@ -638,6 +754,104 @@ impl Session {
 mod tests {
     use super::*;
     use crate::tests::{profile, streams};
+
+    #[test]
+    fn cancel_interrupts_a_silent_handshake_before_any_request_is_acknowledged() -> io::Result<()> {
+        use std::io::Read;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut invite = Invitation::create(&profile("One"), &listener)?;
+        let code = Code::parse(&invite.code()?)?;
+        let mut attempt = code.begin_request(&profile("Two"), Instant::now() + REQUEST_TIMEOUT)?;
+        let (mut socket, _) = listener.accept()?;
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+        // Wait until the client sent its TLS greeting, then withhold a reply.
+        socket.read_exact(&mut [0u8; 1])?;
+        assert!(attempt.poll().is_none());
+        attempt.cancel();
+        attempt.cancel();
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(result) = attempt.poll() {
+                assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::Interrupted));
+                break;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(attempt.poll().is_none());
+        assert!(invite.pending().is_empty());
+        assert!(invite.is_active());
+        Ok(())
+    }
+
+    fn acknowledged() -> io::Result<(Invitation, Opening, Waiting, Instant)> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut invite = Invitation::create(&profile("One"), &listener)?;
+        let code = Code::parse(&invite.code()?)?;
+        let until = Instant::now() + REQUEST_TIMEOUT;
+        let mut opening = code.begin_request(&profile("Two"), until)?;
+        let id = invite.receive(listener.accept()?.0, until)?;
+        let waiting = loop {
+            if let Some(waiting) = opening.poll() {
+                break waiting?;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert!(waiting.id() == id);
+        Ok((invite, opening, waiting, until))
+    }
+
+    #[test]
+    fn stopping_a_pending_request_leaves_the_code_available() -> io::Result<()> {
+        let (mut invite, _opening, waiting, until) = acknowledged()?;
+        let id = waiting.id();
+        assert!(invite.pending().contains(&id));
+        drop(waiting);
+        while !invite.pending().is_empty() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(invite.approve_pending(id, until)?.is_none());
+        assert!(invite.code().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_cannot_interrupt_a_handed_off_request() -> io::Result<()> {
+        let (mut invite, mut opening, waiting, until) = acknowledged()?;
+        let id = waiting.id();
+        opening.cancel();
+        assert!(opening.poll().is_none());
+        invite.decline(id, until)?;
+        assert!(waiting.decision(until)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_an_unread_approval_cannot_complete_the_handshake() -> io::Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut invite = Invitation::create(&profile("One"), &listener)?;
+        let code = Code::parse(&invite.code()?)?;
+        let until = Instant::now() + REQUEST_TIMEOUT;
+        let caller = std::thread::spawn(move || code.send_request(&profile("Two"), until));
+        let id = invite.receive(listener.accept()?.0, until)?;
+        let mut waiting = caller.join().unwrap()?;
+        let approval = std::thread::spawn(move || {
+            let result = invite.approve(id, until);
+            assert!(!invite.is_active());
+            result
+        });
+        while !waiting.ready() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // The listener has sent its decision. The caller cancels without
+        // taking it, so the listener must not return a confirmed contact.
+        drop(waiting);
+        assert!(approval.join().unwrap().is_err());
+        Ok(())
+    }
 
     #[test]
     fn named_profiles_require_mutual_approval_and_persistence() -> io::Result<()> {

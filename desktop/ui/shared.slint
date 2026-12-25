@@ -163,18 +163,27 @@ export global Invite {
     in property <string> shown;
     in property <string> code;
     in property <string> expires;
+    // A code is being made.
+    in property <bool> creating;
     // Why there is no code, or who used my last one.
     in property <string> news;
     in property <bool> alarming;
-    // My request is on its way, or why it failed.
+    // How my request with a friend's code is doing. It has no answer yet, I called it off, or it
+    // failed.
+    in property <string> progress;
     in property <bool> waiting;
-    in property <string> problem;
+    in property <bool> stopping;
+    in property <bool> failed;
     // When the person who asks used my code, and whether my answer is on its way.
     in property <string> asked;
     in property <bool> answering;
+    // What to know before the answer, and whether somebody else has the same name.
+    in property <string> advice;
+    in property <bool> doubtful;
     callback create();
     callback revoke();
     callback join(string);
+    callback stop();
     callback answer(bool);
 }
 

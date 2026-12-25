@@ -516,7 +516,10 @@ impl Opened {
             peer: existing
                 .map(|i| self.friends()[i].peer)
                 .unwrap_or_else(|| contact.peer()),
-            name: contact.name().to_owned(),
+            name: existing
+                .filter(|i| self.friends()[*i].active)
+                .map(|i| self.friends()[i].name.clone())
+                .unwrap_or_else(|| contact.name().to_owned()),
             public: public.to_vec(),
             local: Zeroizing::new(*local),
             remote: Zeroizing::new(*remote),
@@ -865,6 +868,219 @@ mod tests {
             friends: vec![contact],
         };
         (root, account, dir, key, book)
+    }
+
+    #[test]
+    fn pairing_again_preserves_the_saved_name_and_history_owner_after_restart() {
+        use damson_transport::pairing::{Code, Invitation};
+        use std::net::{Ipv4Addr, TcpListener};
+        use std::time::Duration;
+
+        let (root, account, dir, key, mut book) = profile_with_friend();
+        let signing = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
+            .unwrap()
+            .to_pkcs8v1()
+            .unwrap();
+        let remote = Identity::from_pkcs8(signing.as_ref(), "New label").unwrap();
+        let old = &mut book.friends[0];
+        old.public = remote.public_key().to_vec();
+        old.name = "Saved name".into();
+        let peer = old.peer;
+        let start = |book, create| {
+            Opened::start(
+                account,
+                dir.clone(),
+                lock(&dir).unwrap(),
+                key.clone(),
+                book,
+                create,
+            )
+            .unwrap()
+        };
+        let mut profile = start(book, true);
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut invitation = Invitation::create(&profile.identity, &socket).unwrap();
+        let code = Code::parse(&invitation.code().unwrap()).unwrap();
+        let until = Instant::now() + Duration::from_secs(8);
+        let caller = std::thread::spawn(move || {
+            let remote = code.send_request(&remote, until).unwrap();
+            remote.decision(until).unwrap().unwrap()
+        });
+        let request = invitation
+            .receive(socket.accept().unwrap().0, until)
+            .unwrap();
+        let contact = invitation.approve(request, until).unwrap();
+        let _remote = caller.join().unwrap();
+        assert_eq!(contact.name(), "New label");
+        let (chat, replacement) = profile.stage(&contact).unwrap();
+        assert_eq!(chat, ChatId(0));
+        assert!(replacement.is_some());
+        profile.activate(chat, replacement).unwrap();
+        profile.close().unwrap();
+        drop(profile);
+        let again = start(read_book(&dir, &account, &key).unwrap(), false);
+        assert_eq!(again.friends().len(), 1);
+        let friend = again.friend(chat);
+        assert_eq!(friend.peer, peer);
+        assert_eq!(friend.name, "Saved name");
+        assert!(friend.active && !friend.verified);
+        again.close().unwrap();
+        drop(again);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invitation_progress_requires_a_reply_and_cancellation_is_scoped_to_one_attempt() {
+        use crate::link::{Answered, Ask, CodeProblem, RequestMatch, Tell, Ticket};
+        use crate::runtime::{Offer, Output, Worker};
+        use std::time::Duration;
+        let (root, account, dir, secret, mut book) = profile_with_friend();
+        book.friends.clear();
+        let profile = Opened::start(
+            account,
+            dir.clone(),
+            lock(&dir).unwrap(),
+            secret,
+            book,
+            true,
+        )
+        .unwrap();
+        let (events, rx) = std::sync::mpsc::sync_channel(32);
+        let out = Output {
+            events,
+            wake: Box::new(|| {}),
+        };
+        let mut worker = Worker {
+            profile,
+            root: &root,
+            out: &out,
+            talks: Vec::new(),
+            search: None,
+            online: true,
+            offer: None,
+            joining: None,
+            request_id: 0,
+            turn: 0,
+        };
+        let signing = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
+            .unwrap()
+            .to_pkcs8v1()
+            .unwrap();
+        let remote = Identity::from_pkcs8(signing.as_ref(), "Remote").unwrap();
+        let mut offer = Offer::new(&remote).unwrap();
+        let code = offer.code().unwrap();
+        let mut saved = friend(7);
+        saved.active = true;
+        saved.name = "lOCAL".into();
+        let mut next = 0;
+        let join = |ticket| Ask::Join {
+            ticket,
+            code: code.clone(),
+        };
+        let until = Instant::now() + Duration::from_secs(8);
+        let step = |worker: &mut Worker<'_>| {
+            assert!(Instant::now() < until);
+            worker.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        worker.command(Ask::Join {
+            ticket: Ticket(0),
+            code: "not a code".into(),
+        });
+        assert!(
+            rx.try_recv().unwrap()
+                == Tell::Joined {
+                    ticket: Ticket(0),
+                    result: Err(CodeProblem::NotValid)
+                }
+        );
+        for n in 1..=3 {
+            let ticket = Ticket(n);
+            if n == 3 {
+                saved.public = worker.profile.identity.public_key().to_vec();
+                saved.name = "Saved".into();
+            }
+            worker.command(join(ticket));
+            // The listener has not accepted anything yet.
+            step(&mut worker);
+            assert!(rx.try_recv().is_err());
+            worker.command(Ask::StopJoining {
+                ticket: Ticket(n - 1),
+            });
+            if n == 1 {
+                worker.command(Ask::StopJoining { ticket });
+            } else {
+                loop {
+                    offer.poll(&mut next, &[]);
+                    step(&mut worker);
+                    if let Ok(tell) = rx.try_recv() {
+                        assert!(tell == Tell::Asked { ticket });
+                        break;
+                    }
+                }
+                let original = offer.requests();
+                assert_eq!(original.len(), 1);
+                assert_eq!(original[0].known, RequestMatch::New);
+                let friends = std::slice::from_ref(&saved);
+                assert!(offer.refresh(&mut next, friends));
+                assert!(!offer.refresh(&mut next, friends));
+                assert!(matches!(
+                    offer.answer(original[0].id, true),
+                    Err(Answered::Gone)
+                ));
+                let pending = offer.requests();
+                assert_eq!(pending.len(), 1);
+                let request = &pending[0];
+                let expected = if n == 2 {
+                    (RequestMatch::SameName, "Local")
+                } else {
+                    (RequestMatch::SameKey, "Saved")
+                };
+                assert_eq!((request.known, request.name.as_str()), expected);
+                if n == 2 {
+                    worker.command(Ask::StopJoining { ticket });
+                } else {
+                    assert!(matches!(
+                        offer.answer(request.id, false),
+                        Err(Answered::Declined)
+                    ));
+                }
+            }
+            while worker.joining.is_some() {
+                step(&mut worker);
+            }
+            let problem = if n == 3 {
+                CodeProblem::Declined
+            } else {
+                CodeProblem::Stopped
+            };
+            assert!(
+                rx.try_recv().unwrap()
+                    == Tell::Joined {
+                        ticket,
+                        result: Err(problem)
+                    }
+            );
+            worker.command(Ask::StopJoining { ticket });
+            while !offer.requests().is_empty() {
+                offer.poll(&mut next, &[]);
+                step(&mut worker);
+            }
+            assert!(rx.try_recv().is_err());
+            assert!(worker.profile.friends().is_empty());
+        }
+        worker.command(join(Ticket(4)));
+        worker.command(Ask::GoOffline);
+        assert!(
+            rx.try_recv().unwrap()
+                == Tell::Joined {
+                    ticket: Ticket(4),
+                    result: Err(CodeProblem::Stopped)
+                }
+        );
+        assert!(worker.joining.is_none());
+        drop(worker);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -49,7 +49,7 @@ export component AddPage inherits Rectangle {
             if !root.online: Rectangle { height: 13px; Rectangle { y: 6px; height: 1px; background: Skin.line; } }
             Title { text: "Invite a friend"; }
             Paragraph { text: "Send a code any way you like. It works once."; }
-            if Invite.code == "": HorizontalLayout { alignment: start; TextButton { height: 28px; label: "Create Code"; enabled: root.online; clicked => { Invite.create(); } } }
+            if Invite.code == "": HorizontalLayout { alignment: start; TextButton { height: 28px; label: Invite.creating ? "Creating a code…" : "Create Code"; enabled: root.online && !Invite.creating; clicked => { Invite.create(); } } }
             if Invite.code != "": Rectangle {
                 height: code.preferred-height + 16px;
                 border-radius: 4px;
@@ -82,14 +82,13 @@ export component AddPage inherits Rectangle {
             Title { text: "Got a code?"; }
             entry := Line1 { hint: "Paste it here"; label: "Your friend's code"; }
             HorizontalLayout {
-                alignment: start;
+                spacing: 6px; alignment: start;
                 TextButton { height: 28px; label: "Send Request"; enabled: root.online && entry.text != "" && !Invite.waiting; clicked => { Invite.join(entry.text); } }
+                if Invite.waiting: TextButton { height: 28px; label: "Cancel"; enabled: !Invite.stopping; clicked => { Invite.stop(); } }
             }
             Paragraph {
-                text: Invite.waiting ? "Request sent. Waiting for your friend to accept it."
-                    : Invite.problem != "" ? Invite.problem
-                    : "Your friend has to accept the request before you can chat.";
-                color: !Invite.waiting && Invite.problem != "" ? Skin.problem : Skin.dim;
+                text: Invite.progress != "" ? Invite.progress : "Your friend has to accept the request before you can chat.";
+                color: Invite.failed ? Skin.problem : Invite.waiting ? Skin.text : Skin.dim;
             }
         }
     }
@@ -106,10 +105,13 @@ export component RequestPage inherits Rectangle {
         width: min(400px, parent.width - 42px); height: self.preferred-height;
         spacing: 12px;
         Label { height: 16px; text: Invite.asked; }
-        Paragraph { text: Invite.answering ? "Sending your answer. This can take a moment." : "Accept only if you know who this is. You can chat as soon as both sides have saved the friendship."; }
+        Paragraph {
+            text: Invite.answering ? "Sending your answer. This can take a moment." : Invite.advice;
+            color: Invite.doubtful && !Invite.answering ? Skin.text : Skin.dim;
+        }
         HorizontalLayout {
             spacing: 8px; alignment: start;
-            TextButton { height: 28px; label: "Accept"; on: !Invite.answering; enabled: !Invite.answering; clicked => { Invite.answer(true); } }
+            TextButton { height: 28px; label: "Accept"; on: !Invite.doubtful && !Invite.answering; enabled: !Invite.answering; clicked => { Invite.answer(true); } }
             TextButton { height: 28px; label: "Decline"; enabled: !Invite.answering; clicked => { Invite.answer(false); } }
         }
     } }

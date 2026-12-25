@@ -4,17 +4,16 @@ use super::{
     profile::Friend,
     vault::{self, hex},
 };
-use crate::link::{CodeProblem, Request, RequestId};
+use crate::link::{Answered, CodeProblem, Request, RequestId, RequestMatch};
 use aws_lc_rs::digest::{self, SHA256};
 use damson_transport::{
     Identity,
-    pairing::{self, Code, Contact, Waiting},
+    pairing::{self, Code, Contact, Opening, Waiting},
 };
 use std::{
     fs, io,
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
-    thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
@@ -108,17 +107,19 @@ impl Offer {
     pub fn requests(&self) -> Vec<Request> {
         self.requests.iter().map(|(r, _)| r.clone()).collect()
     }
-    pub fn poll(&mut self, next: &mut u64) -> bool {
+    pub fn poll(&mut self, next: &mut u64, friends: &[Friend]) -> bool {
         let count = self.requests.len();
         let pending = self.invitation.pending();
         self.requests.retain(|(_, id)| pending.contains(id));
         if let Ok(id) = self.receive()
-            && let Some((name, _)) = self.invitation.requester(id)
+            && let Some((name, key)) = self.invitation.requester(id)
         {
+            let (known, name) = classify(name, key, friends);
             *next += 1;
             self.requests.push((
                 Request {
                     id: RequestId(*next),
+                    known,
                     name: name.to_owned(),
                     at: now(),
                 },
@@ -128,57 +129,107 @@ impl Offer {
         }
         self.requests.len() != count
     }
-    pub fn answer(&mut self, id: RequestId, accept: bool) -> io::Result<Option<Contact>> {
+    // An old button press must never approve a request whose identity
+    // warning has changed since the window was drawn.
+    pub fn refresh(&mut self, next: &mut u64, friends: &[Friend]) -> bool {
+        let mut changed = false;
+        for (request, id) in &mut self.requests {
+            if let Some((name, key)) = self.invitation.requester(*id) {
+                let (known, name) = classify(name, key, friends);
+                if request.known != known || request.name != name {
+                    *next += 1;
+                    request.id = RequestId(*next);
+                    request.name = name.to_owned();
+                    request.known = known;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn answer(&mut self, id: RequestId, accept: bool) -> Result<Contact, Answered> {
         let i = self
             .requests
             .iter()
             .position(|(r, _)| r.id == id)
-            .ok_or(io::ErrorKind::NotFound)?;
+            .ok_or(Answered::Gone)?;
         let (_, id) = self.requests.remove(i);
-        if accept {
-            self.invitation.approve(id, deadline()).map(Some)
-        } else {
-            self.invitation.decline(id, deadline())?;
-            Ok(None)
+        if !accept {
+            let _ = self.invitation.decline(id, deadline());
+            return Err(Answered::Declined);
         }
+        self.invitation
+            .approve_pending(id, deadline())
+            .map_err(|_| Answered::Uncertain)?
+            .ok_or(Answered::Gone)
+    }
+}
+
+fn classify<'a>(name: &'a str, key: &[u8], friends: &'a [Friend]) -> (RequestMatch, &'a str) {
+    if let Some(friend) = friends.iter().find(|f| f.active && f.public == key) {
+        return (RequestMatch::SameKey, &friend.name);
+    }
+    if friends
+        .iter()
+        .any(|f| f.active && crate::link::same_name(&f.name, name))
+    {
+        (RequestMatch::SameName, name)
+    } else {
+        (RequestMatch::New, name)
     }
 }
 
 // Connecting must not stop this profile from accepting the other side's request.
 pub(super) struct Dial {
-    starting: Option<JoinHandle<io::Result<Waiting>>>,
+    starting: Option<Opening>,
     pending: Option<Box<Waiting>>,
-}
-impl Drop for Dial {
-    fn drop(&mut self) {
-        // No detached worker may keep a profile open or connect after going offline.
-        if let Some(job) = self.starting.take() {
-            let _ = job.join();
-        }
-    }
+    stopping: bool,
 }
 
 impl Dial {
-    pub fn new(text: &str, identity: &Identity) -> io::Result<Self> {
-        let code = Code::parse(text)?;
-        let profile = identity.clone();
-        let job = thread::Builder::new().spawn(move || code.send_request(&profile, deadline()))?;
+    pub fn new(text: &str, identity: &Identity) -> Result<Self, CodeProblem> {
+        let code = Code::parse(text).map_err(|_| CodeProblem::NotValid)?;
+        let opening = code
+            .begin_request(identity, deadline())
+            .map_err(|_| CodeProblem::NotConnected)?;
         Ok(Self {
-            starting: Some(job),
+            starting: Some(opening),
             pending: None,
+            stopping: false,
         })
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some(opening) = &mut self.starting {
+            opening.cancel();
+        }
+        self.pending = None;
+        self.stopping = true;
+    }
+
+    pub fn asked(&self) -> bool {
+        self.pending.is_some()
     }
     pub fn reconnect(root: &Path, identity: &Identity, f: &Friend) -> Option<Self> {
         let data = vault::read(&route(root, f), &f.route, ROUTE_CONTEXT, 256).ok()?;
         Self::new(std::str::from_utf8(&data).ok()?, identity).ok()
     }
     pub fn poll(&mut self) -> Option<Result<Contact, CodeProblem>> {
-        if self.starting.as_ref().is_some_and(JoinHandle::is_finished) {
-            let wait = self.starting.take()?.join().ok().and_then(Result::ok);
-            let Some(wait) = wait else {
-                return Some(Err(CodeProblem::NotValid));
-            };
-            self.pending = Some(Box::new(wait));
+        if let Some(opening) = &mut self.starting {
+            let wait = opening.poll()?;
+            self.starting = None;
+            if !self.stopping {
+                let Ok(wait) = wait else {
+                    return Some(Err(CodeProblem::NotFound));
+                };
+                self.pending = Some(Box::new(wait));
+                // Report arrival and service cancellation before taking a decision.
+                return None;
+            }
+        }
+        if self.stopping {
+            return Some(Err(CodeProblem::Stopped));
         }
         if !self.pending.as_mut()?.ready() {
             return None;
@@ -189,7 +240,7 @@ impl Dial {
                 .decision(deadline())
                 .map_err(|e| {
                     if e.kind() == io::ErrorKind::ConnectionAborted {
-                        CodeProblem::NotValid
+                        CodeProblem::NotFound
                     } else {
                         CodeProblem::Uncertain
                     }

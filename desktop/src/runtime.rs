@@ -265,7 +265,7 @@ struct Worker<'a> {
     talks: Vec<Talk>,
     online: bool,
     offer: Option<Offer>,
-    joining: Option<Dial>,
+    joining: Option<(Ticket, Dial)>,
     request_id: u64,
     turn: usize,
 }
@@ -335,8 +335,13 @@ impl Worker<'_> {
                 self.online = ask == Ask::GoOnline;
                 if !self.online {
                     self.revoke();
-                    if self.joining.take().is_some() {
-                        self.out.emit(Tell::Joined(Err(CodeProblem::Uncertain)));
+                    if let Some((ticket, mut dial)) = self.joining.take() {
+                        dial.cancel();
+                        drop(dial);
+                        self.out.emit(Tell::Joined {
+                            ticket,
+                            result: Err(CodeProblem::Stopped),
+                        });
                     }
                 }
                 for i in 0..self.talks.len() {
@@ -383,32 +388,41 @@ impl Worker<'_> {
             Ask::Send { chat, ticket, text } => self.send(chat, ticket, text),
             Ask::Invite => self.invite(),
             Ask::Revoke => self.revoke(),
-            Ask::Join(code) => {
-                let dial = if self.online && self.joining.is_none() && code.len() <= 256 {
-                    let text = code.replace(' ', "");
-                    Dial::new(&text, &self.profile.identity).ok()
+            Ask::Join { ticket, code } => {
+                let dial = if !self.online || self.joining.is_some() {
+                    Err(CodeProblem::NotConnected)
+                } else if code.len() > 256 {
+                    Err(CodeProblem::NotValid)
                 } else {
-                    None
+                    Dial::new(&code.replace(' ', ""), &self.profile.identity)
                 };
-                if dial.is_some() {
-                    self.joining = dial;
-                } else {
-                    self.out.emit(Tell::Joined(Err(CodeProblem::NotValid)));
+                match dial {
+                    Ok(dial) => self.joining = Some((ticket, dial)),
+                    Err(why) => self.out.emit(Tell::Joined {
+                        ticket,
+                        result: Err(why),
+                    }),
+                }
+            }
+            Ask::StopJoining { ticket } => {
+                if let Some((current, dial)) = &mut self.joining
+                    && ticket == *current
+                {
+                    dial.cancel();
                 }
             }
             Ask::Answer { request, accept } => {
                 let result = self
                     .offer
                     .as_mut()
-                    .and_then(|o| o.answer(request, accept).ok());
+                    .ok_or(Answered::Gone)
+                    .and_then(|o| o.answer(request, accept));
                 let how = match result {
-                    Some(Some(contact)) => self
+                    Ok(contact) => self
                         .connect(contact, None)
                         .map(Answered::Accepted)
                         .unwrap_or(Answered::Uncertain),
-                    Some(None) => Answered::Declined,
-                    None if !accept => Answered::Declined,
-                    None => Answered::Uncertain,
+                    Err(how) => how,
                 };
                 self.out.emit(Tell::Answered { request, how });
                 if let Some(offer) = &self.offer {
@@ -482,6 +496,7 @@ impl Worker<'_> {
         self.profile
             .activate(id, replacement)
             .map_err(|_| CodeProblem::Uncertain)?;
+        self.refresh_requests();
         let talk = &mut self.talks[id.0 as usize];
         talk.session = Some(session);
         talk.listener = None;
@@ -489,6 +504,14 @@ impl Worker<'_> {
         talk.reconnecting = false;
         self.chats();
         Ok(id)
+    }
+
+    fn refresh_requests(&mut self) {
+        if let Some(offer) = &mut self.offer
+            && offer.refresh(&mut self.request_id, self.profile.friends())
+        {
+            self.out.emit(Tell::Requests(offer.requests()));
+        }
     }
 
     fn reconnect(&mut self, i: usize) {
@@ -541,14 +564,20 @@ impl Worker<'_> {
         if let Some(offer) = &mut self.offer {
             if !offer.live() {
                 self.revoke();
-            } else if offer.poll(&mut self.request_id) {
+            } else if offer.poll(&mut self.request_id, self.profile.friends()) {
                 self.out.emit(Tell::Requests(offer.requests()));
             }
         }
-        if let Some(result) = self.joining.as_mut().and_then(Dial::poll) {
-            self.joining = None;
-            let result = result.and_then(|contact| self.connect(contact, None));
-            self.out.emit(Tell::Joined(result));
+        if let Some((ticket, dial)) = &mut self.joining {
+            let ticket = *ticket;
+            let asked = dial.asked();
+            if let Some(result) = dial.poll() {
+                self.joining = None;
+                let result = result.and_then(|contact| self.connect(contact, None));
+                self.out.emit(Tell::Joined { ticket, result });
+            } else if !asked && dial.asked() {
+                self.out.emit(Tell::Asked { ticket });
+            }
         }
         let count = self.talks.len();
         let mut active = false;

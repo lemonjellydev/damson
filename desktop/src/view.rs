@@ -2,8 +2,8 @@
 
 use crate::clock::Moment;
 use crate::link::{
-    Body, Chat, CodeProblem, Connection, Delivery, Presence, Problem, ProfileProblem, Row,
-    match_start,
+    Answered, Body, Chat, CodeProblem, Connection, Delivery, Presence, Problem, ProfileProblem,
+    RequestMatch, Row, match_start,
 };
 use crate::talks::{Compared, Finding, Joining, Search, Talk, Talks, Trouble};
 use crate::{ChatItem, Hit, Line};
@@ -400,32 +400,81 @@ pub fn not_saved(problem: ProfileProblem) -> String {
     format!("This look isn't saved. {}", profile_problem(problem))
 }
 
+/// What to know before answering a request. `rival` if somebody else is asking with the same name.
+pub fn advice(known: RequestMatch, name: &str, rival: bool) -> String {
+    match known {
+        RequestMatch::New | RequestMatch::SameName if rival => format!(
+            "More than one request uses the name {name}. Somebody else may have your code. Decline \
+             them all and send your friend a new code another way."
+        ),
+        RequestMatch::New => "Accept only if you know who this is. You can chat as soon as both \
+                              sides have saved the friendship."
+            .into(),
+        RequestMatch::SameName => format!(
+            "You already have a friend called {name}, but this is a different profile. Somebody \
+             else may be using the name. Ask your friend in a call or in person before you accept."
+        ),
+        RequestMatch::SameKey => format!(
+            "You are already friends with {name}. If you accept, your chat stays as it is, and \
+             you both have to verify each other again."
+        ),
+    }
+}
+
+/// Stands in the chat while another friend has the same name and this one isn't verified.
+pub fn namesake(name: &str) -> Notice {
+    Notice {
+        headline: "Two friends have the same name",
+        detail: format!("Verify {name} in the profile, so you know who this is."),
+        action: "",
+    }
+}
+
 /// Why there is no code.
 pub fn no_code(problem: Problem) -> String {
     format!("There is no code. {}", why(problem))
 }
 
-/// What became of the request I sent with somebody's code, if it needs saying.
+/// How the request with somebody's code is doing, if there is one.
 pub fn joining(joining: Joining) -> &'static str {
     match joining {
+        Joining::Idle => "",
+        Joining::Looking(_) => "Looking for your friend. This can take a moment.",
+        Joining::Asked(_) => "Request sent. Waiting for your friend to accept it.",
+        Joining::Stopping(_) => "Canceling the request.",
         Joining::Failed(CodeProblem::NotValid) => {
-            "This code doesn't work. It may be mistyped, expired or used. Ask for a new one."
+            "This isn't a complete code. Copy it again, with nothing before or after it."
         }
+        Joining::Failed(CodeProblem::NotFound) => {
+            "Nobody answers this code. Your friend may be offline, or the code has expired or was \
+             used. Ask for a new one."
+        }
+        Joining::Failed(CodeProblem::NotConnected) => {
+            "There is no connection. Try again when you are online."
+        }
+        Joining::Failed(CodeProblem::Stopped) => "The request was canceled.",
         Joining::Failed(CodeProblem::Declined) => "Your request was declined.",
         Joining::Failed(CodeProblem::Uncertain) => {
             "It isn't certain that both sides saved the friendship. If your friend doesn't \
              appear in your list, ask for a new code."
         }
-        Joining::Idle | Joining::Waiting => "",
     }
 }
 
-/// When it isn't known whether my answer to a request was saved on both sides.
-pub fn uncertain(name: &str) -> String {
-    format!(
-        "It isn't certain that you and {name} both saved the friendship. If they don't appear in \
-         your list, send them a new code."
-    )
+/// When I accepted a request and that made no friend for sure.
+pub fn unmade(name: &str, how: Answered) -> String {
+    match how {
+        Answered::Accepted(_) | Answered::Declined => String::new(),
+        Answered::Gone => format!(
+            "The request from {name} had ended or changed before you accepted it, so nothing was \
+             saved. If it's still in your list, open it again. If not, they can ask again while \
+             your code works."
+        ),
+        Answered::Uncertain => format!(
+            "It isn't certain that you and {name} both saved the friendship. If they don't appear \
+             in your list, send them a new code."
+        ),
+    }
 }
 
 /// What came of comparing values with a friend.
@@ -648,6 +697,7 @@ mod tests {
         ];
         talks.requests = vec![Request {
             id: RequestId(1),
+            known: RequestMatch::New,
             name: "Echo".into(),
             at: NOW,
         }];
@@ -665,6 +715,73 @@ mod tests {
         assert_eq!(names("", ORDERS[2]), named);
         assert_eq!(list(&talks, "alpha", "")[0].doing, "Game One, 1 h 12 min");
         assert_eq!(list(&talks, "delta", "")[0].doing, "offline");
+    }
+
+    #[test]
+    fn a_known_name_with_another_key_is_pointed_out() {
+        let say = |known| advice(known, "Alpha", false);
+        assert!(say(RequestMatch::SameName).contains("called Alpha"));
+        assert!(say(RequestMatch::SameKey).contains("friends with Alpha"));
+        assert!(!say(RequestMatch::New).contains("Alpha"));
+        // Only the key of a friend tells two requests with the same name apart.
+        let rival = |known| advice(known, "Alpha", true);
+        assert_eq!(rival(RequestMatch::New), rival(RequestMatch::SameName));
+        assert_ne!(rival(RequestMatch::New), say(RequestMatch::New));
+        assert_eq!(rival(RequestMatch::SameKey), say(RequestMatch::SameKey));
+    }
+
+    #[test]
+    fn requests_with_the_same_name_at_the_same_time_are_noticed() {
+        let ask = |id, name: &str| Request {
+            id: RequestId(id),
+            known: RequestMatch::New,
+            name: name.into(),
+            at: 0,
+        };
+        let mut talks = Talks::default();
+        talks.requests = vec![ask(1, "Alpha"), ask(2, "Bravo")];
+        assert!(!talks.requests.iter().any(|r| talks.has_rival(r)));
+        talks.requests.push(ask(3, "ALPHA"));
+        let rivals = talks.requests.iter().map(|r| talks.has_rival(r));
+        assert_eq!(rivals.collect::<Vec<_>>(), [true, false, true]);
+    }
+
+    #[test]
+    fn friends_with_the_same_name_are_noticed_on_both_sides() {
+        let mut talks = Talks::default();
+        let (first, second) = (
+            chat(1, "\u{c4}lpha", Presence::Offline, None),
+            chat(2, "\u{e4}LPHA", Presence::Offline, None),
+        );
+        talks.chats = vec![first.clone(), chat(3, "Alpha", Presence::Offline, None)];
+        assert!(
+            !talks.has_namesake(&first),
+            "not itself, and not a similar name"
+        );
+        talks.chats.push(second.clone());
+        assert!(talks.has_namesake(&first) && talks.has_namesake(&second));
+        assert!(namesake(&second.name).detail.contains(&second.name));
+    }
+
+    #[test]
+    fn a_request_says_that_it_was_sent_only_after_it_arrived() {
+        let ticket = crate::link::Ticket(1);
+        assert!(joining(Joining::Asked(ticket)).starts_with("Request sent"));
+        let failed = [
+            CodeProblem::NotValid,
+            CodeProblem::NotFound,
+            CodeProblem::NotConnected,
+            CodeProblem::Stopped,
+            CodeProblem::Declined,
+            CodeProblem::Uncertain,
+        ]
+        .map(Joining::Failed);
+        let running = [Joining::Looking(ticket), Joining::Stopping(ticket)];
+        for state in failed.into_iter().chain(running) {
+            let said = joining(state);
+            assert!(!said.is_empty() && !said.contains("sent"), "{state:?}");
+        }
+        assert_eq!(joining(Joining::Idle), "");
     }
 
     #[test]
