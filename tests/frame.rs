@@ -244,6 +244,7 @@ fn invalid_file_content_cannot_be_sent_or_accepted() {
     use damson_core::file::{FileName, Packet::*};
     for packet in [
         Chunk(Vec::new()),
+        Chunk(vec![1; 4097]),
         Chunk(vec![1; 16385]),
         Progress(0),
         Progress(u64::MAX),

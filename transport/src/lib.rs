@@ -11,6 +11,7 @@ mod files;
 pub mod pairing;
 mod stream;
 mod tls;
+pub mod voice;
 
 pub use files::{FileConfirmationError, FileEvent, FileId};
 pub use stream::RelayStream;
@@ -53,6 +54,7 @@ pub enum SendError<E> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
     File(FileEvent),
+    Call(voice::CallEvent),
     Received { key: IncomingKey, is_new: bool },
     Delivered(MessageKey),
     IgnoredReceipt,
@@ -179,6 +181,7 @@ pub struct Session {
     pending: Pending,
     decoder: damson_core::frame::Decoder,
     files: Option<files::Files>,
+    calls: Option<voice::Calls>,
 }
 
 impl Session {
@@ -199,6 +202,7 @@ impl Session {
             pending: Pending::new(peer),
             decoder: Default::default(),
             files: None,
+            calls: None,
         })
     }
 
@@ -465,11 +469,18 @@ impl Session {
             .as_mut()
             .and_then(|link| link.partial_record(deadline));
         match frame {
+            Frame::Call { id, packet } => self
+                .receive_voice(id, packet, limit)
+                .map(Event::Call)
+                .map_err(|e| {
+                    self.close_after_failure();
+                    ReceiveError::Closed(e.kind())
+                }),
             Frame::File { id, packet } => self
                 .receive_packet(id, packet, limit)
                 .map(Event::File)
                 .map_err(|e| {
-                    self.link.take();
+                    self.close_after_failure();
                     ReceiveError::Closed(e.kind())
                 }),
             Frame::Receipt { id } => self.pending.confirm(id, |key| store.save_confirmation(key)),

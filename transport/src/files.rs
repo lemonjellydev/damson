@@ -85,6 +85,7 @@ struct Transfer {
     // These are cumulative byte counts. Only the receiver can advance written.
     sent: u64,
     written: u64,
+    sent_at: Option<Instant>,
     stopping: bool,
 }
 
@@ -171,6 +172,7 @@ impl Direction {
             phase: Phase::Offered,
             sent: 0,
             written: 0,
+            sent_at: None,
             stopping: false,
         });
         Ok(file)
@@ -328,6 +330,12 @@ impl Session {
             .as_ref()
             .and_then(|f| f.outgoing.active.as_ref())
             .filter(|t| t.file == file && !t.stopping)
+            .filter(|t| {
+                (t.sent - t.written < 2 * CHUNK_BYTES as u64
+                    && t.sent_at
+                        .is_none_or(|sent| sent.elapsed() >= Duration::from_millis(40)))
+                    || !self.calls.as_ref().is_some_and(|c| c.connected())
+            })
             .map_or(0, Transfer::allowance)
     }
 
@@ -337,8 +345,13 @@ impl Session {
         bytes: Vec<u8>,
         until: Instant,
     ) -> io::Result<()> {
+        if self.file_allowance(file) == 0 {
+            return Err(inactive());
+        }
         let side = &mut self.files()?.outgoing;
-        side.local(file)?.chunk(&bytes).map_err(|_| inactive())?;
+        let transfer = side.local(file)?;
+        transfer.chunk(&bytes).map_err(|_| inactive())?;
+        transfer.sent_at = Some(Instant::now());
         let id = side.sequence;
         self.send_packet(id, Packet::Chunk(bytes), until)
     }

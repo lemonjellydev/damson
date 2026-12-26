@@ -1,7 +1,7 @@
 # Damson
 
 Damson is a desktop messenger. The prototype lets profiles on one computer
-exchange encrypted messages and files without a hosted account.
+exchange encrypted messages and files and make voice calls without a hosted account.
 
 ## Desktop app
 
@@ -81,6 +81,18 @@ not resume it. If the sender sees no confirmation, the recipient may
 still have a copy. File history records the original name, size and
 outcome. It cannot restore a deleted file. The first file record upgrades
 older history so earlier versions of Damson cannot open it.
+
+### Voice calls
+
+Choose **Call** in a connected chat. Audio starts after the other person
+answers. **Mute** turns off your microphone. **Deafen** silences both
+directions and remembers your mute setting. A disconnect ends the call.
+Damson does not save call audio or automatically restart a call.
+
+On macOS, microphone input requires an app bundle with a microphone usage
+description. A standalone executable without that description can only
+listen. If you decline microphone access, you can still hear the other
+person. Use headphones when testing two profiles on one computer.
 
 ## Messaging core
 

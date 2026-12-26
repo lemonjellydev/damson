@@ -1,5 +1,10 @@
 //! Serial ownership of the open profile and its connections. The window
 //! exchanges bounded commands and events without blocking on storage or I/O.
+mod audio;
+mod devices;
+mod media;
+mod playback;
+use audio::Port;
 mod delivery;
 mod drafts;
 mod files;
@@ -40,13 +45,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub struct Handle {
+    pub(crate) audio: Port,
     commands: SyncSender<Ask>,
     events: Receiver<Tell>,
 }
 
 impl Handle {
     pub fn send(&self, ask: Ask) -> Result<(), ()> {
-        self.commands.try_send(ask).map_err(|_| ())
+        self.audio.submit(&self.commands, ask)
     }
     pub fn try_recv(&self) -> Result<Tell, TryRecvError> {
         self.events.try_recv()
@@ -54,6 +60,7 @@ impl Handle {
 }
 
 struct Output {
+    audio: Port,
     events: SyncSender<Tell>,
     wake: Box<dyn Fn() + Send>,
 }
@@ -68,8 +75,11 @@ impl Output {
 pub fn start(wake: impl Fn() + Send + 'static) -> Handle {
     let (commands, rx) = mpsc::sync_channel(64);
     let (tx, events) = mpsc::sync_channel(64);
+    let audio = Port::default();
+    let device = audio.clone();
     thread::spawn(move || {
         let output = Output {
+            audio: device,
             events: tx,
             wake: Box::new(wake),
         };
@@ -82,6 +92,7 @@ pub fn start(wake: impl Fn() + Send + 'static) -> Handle {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run(root.as_deref(), rx, &output)
         }));
+        output.audio.close();
         if result.is_ok() {
             output.emit(Tell::Stopped);
         } else {
@@ -90,7 +101,11 @@ pub fn start(wake: impl Fn() + Send + 'static) -> Handle {
             (output.wake)();
         }
     });
-    Handle { commands, events }
+    Handle {
+        commands,
+        events,
+        audio,
+    }
 }
 
 fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
@@ -136,6 +151,7 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
     loop {
         match rx.recv_timeout(delay) {
             Ok(Ask::Shutdown) => {
+                worker.leave_call();
                 // Persist verification before a locked history can delay shutdown.
                 if worker.profile.close().is_err() {
                     for (i, _) in worker
@@ -156,6 +172,7 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
                 break;
             }
             Err(RecvTimeoutError::Disconnected) => {
+                worker.leave_call();
                 worker.finish_drafts();
                 worker.finish_files();
                 break;
@@ -165,7 +182,7 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
         }
         let disk = worker.poll_files();
         delay = worker.poll();
-        if disk {
+        if worker.pump_audio() || disk {
             delay = delay.min(Duration::from_millis(2));
         }
         if worker.advance_search() {
@@ -253,6 +270,10 @@ impl Talk {
 struct Worker<'a> {
     root: &'a Path,
     profile: Opened,
+    media: Option<media::Media>,
+    incoming_id: u64,
+    device_fault: bool,
+    draining: Option<devices::Devices>,
     search: Option<search::Search>,
     out: &'a Output,
     talks: Vec<Talk>,
@@ -267,6 +288,10 @@ impl<'a> Worker<'a> {
     fn new(profile: Opened, root: &'a Path, out: &'a Output) -> Self {
         let mut worker = Self {
             profile,
+            media: None,
+            incoming_id: 0,
+            device_fault: false,
+            draining: None,
             search: None,
             root,
             out,
@@ -394,6 +419,11 @@ impl<'a> Worker<'a> {
                 ticket,
                 change,
             } => {
+                if matches!(change, Management::Block | Management::Remove)
+                    && let Some(m) = self.media.as_ref().filter(|m| m.state.chat == chat)
+                {
+                    self.end_call(m.state.id);
+                }
                 let result = self.profile.manage(chat, change);
                 if self
                     .profile
@@ -427,6 +457,7 @@ impl<'a> Worker<'a> {
             Ask::GoOnline | Ask::GoOffline => {
                 self.online = ask == Ask::GoOnline;
                 if !self.online {
+                    self.leave_call();
                     self.revoke();
                     if let Some((ticket, mut dial)) = self.joining.take() {
                         dial.cancel();
@@ -482,6 +513,10 @@ impl<'a> Worker<'a> {
                 sending,
             } => self.keep_draft(chat, ticket, text, sending),
             Ask::Send { chat, ticket, text } => self.send(chat, ticket, text),
+            Ask::Call { chat, ticket } => self.call(chat, ticket),
+            Ask::AnswerCall(id) => self.answer_call(id),
+            Ask::SetVoice { call, voice } => self.set_voice(call, voice),
+            Ask::EndCall(id) => self.end_call(id),
             Ask::Invite => self.invite(),
             Ask::Revoke => self.revoke(),
             Ask::Join { ticket, code } => {

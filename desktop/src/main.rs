@@ -3,6 +3,7 @@
 
 mod app;
 mod art;
+mod calls;
 mod choose;
 mod clock;
 mod dock;
@@ -144,6 +145,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     fill_about(About::get(&chat));
     connect_band!(main, Which::Main);
     connect_band!(chat, Which::Chat);
+    Call::get(&main).on_do(|id, what| soon(move |app| app.call_button(&id, &what)));
     main.on_add(|| soon(|app| app.show_page(Page::Add)));
     main.on_shut(|| soon(App::quit));
     chat.on_shut(|| soon(App::close_chat));
@@ -189,7 +191,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     main.show()?;
     let core = runtime::start(wake);
-    APP.set(Some(App::new(main, chat, list, lines, core)));
+    let app = App::new(main, chat, list, lines, core);
+    Call::get(&app.main).set_now(ModelRc::from(Rc::clone(&app.calls)));
+    APP.set(Some(app));
     with_app(App::listen_to_core);
     soon(|app| {
         show_scale(app);

@@ -1,4 +1,284 @@
 use super::*;
+use crate::voice::{CallEvent as V, CallId, Controls};
+use damson_core::voice::{Packet as Voice, Samples};
+
+fn sound(seed: i16) -> Samples {
+    Box::new(std::array::from_fn(|i| {
+        seed.wrapping_add((i as i16).wrapping_mul(431))
+    }))
+}
+fn listen(session: &mut Session) -> V {
+    let mut store = Messages::default();
+    let Event::Call(e) = session.next_event(deadline(), &mut store).unwrap() else {
+        panic!()
+    };
+    assert!(store.received.is_none() && store.sent.is_none() && !store.confirmed);
+    e
+}
+fn ring_pair(a: &mut Session, b: &mut Session) -> (CallId, CallId) {
+    let ours = a.ring(deadline()).unwrap();
+    let V::Incoming(theirs) = listen(b) else {
+        panic!()
+    };
+    assert!(ours != theirs);
+    (ours, theirs)
+}
+fn call(a: &mut Session, b: &mut Session) -> (CallId, CallId) {
+    let (x, y) = ring_pair(a, b);
+    b.answer(y, deadline()).unwrap();
+    assert_eq!(listen(a), V::Connected(x));
+    assert_eq!(listen(b), V::Connected(y));
+    (x, y)
+}
+
+#[test]
+fn voice_reduces_the_window_even_when_a_file_was_already_going() -> io::Result<()> {
+    let (mut a, mut b) = sessions()?;
+    let (file, incoming) = start(&mut a, &mut b, 65_537)?;
+    let bytes = || vec![7; 4096];
+    for i in 0..3 {
+        assert_eq!(a.file_allowance(file), 4096);
+        a.send_file_chunk(file, bytes(), deadline())?;
+        assert!(matches!(next(&mut b),FileEvent::Chunk{offset,..}if offset==4096*i));
+    }
+    let (x, y) = call(&mut a, &mut b);
+    assert_eq!(a.file_allowance(file), 0);
+    assert!(a.send_file_chunk(file, bytes(), deadline()).is_err());
+    // Advance the pacing clock without delaying the test.
+    a.files
+        .as_mut()
+        .unwrap()
+        .outgoing
+        .active
+        .as_mut()
+        .unwrap()
+        .sent_at = Some(Instant::now() - Duration::from_secs(1));
+    for i in 1..=2 {
+        b.file_written(incoming, i * 4096, deadline())?;
+        assert_eq!(
+            next(&mut a),
+            FileEvent::Progress {
+                file,
+                written: i * 4096
+            }
+        );
+        assert_eq!(a.file_allowance(file), if i == 1 { 0 } else { 4096 });
+    }
+    a.send_file_chunk(file, bytes(), deadline())?;
+    assert!(matches!(
+        next(&mut b),
+        FileEvent::Chunk { offset: 12288, .. }
+    ));
+    assert_eq!(a.file_allowance(file), 0);
+    assert!(a.send_file_chunk(file, bytes(), deadline()).is_err());
+    a.hang_up(x, deadline())?;
+    assert_eq!(listen(&mut b), V::Ended(y));
+    assert_eq!(listen(&mut a), V::Ignored);
+    assert_eq!(a.file_allowance(file), 4096);
+    a.send_file_chunk(file, bytes(), deadline())?;
+    assert!(matches!(
+        next(&mut b),
+        FileEvent::Chunk { offset: 16384, .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn voice_both_must_consent_before_any_samples() {
+    let (mut a, mut b) = sessions().unwrap();
+    let (x, y) = ring_pair(&mut a, &mut b);
+    assert!(a.voice(x, sound(1), deadline()).is_err());
+    assert!(b.voice(y, sound(2), deadline()).is_err());
+    assert!(!b.readable_now().unwrap() && !a.readable_now().unwrap());
+    assert!(a.answer(x, deadline()).is_err());
+    assert!(b.answer(x, deadline()).is_err());
+    b.answer(y, deadline()).unwrap();
+    assert!(b.voice(y, sound(3), deadline()).is_err());
+    assert_eq!(listen(&mut a), V::Connected(x));
+    assert!(a.voice(x, sound(4), deadline()).unwrap());
+    assert_eq!(listen(&mut b), V::Connected(y));
+    assert_eq!(listen(&mut b), V::Playback(y, sound(4)));
+    assert!(b.voice(y, sound(-7), deadline()).unwrap());
+    assert_eq!(listen(&mut a), V::Playback(x, sound(-7)));
+}
+
+#[test]
+fn voice_deafen_preserves_the_previous_mute_state() {
+    for initially in [false, true] {
+        let mut c = Controls::default();
+        c.mute(initially);
+        c.deafen(true);
+        assert!(c.muted() && c.deafened());
+        c.mute(!initially);
+        c.deafen(false);
+        assert_eq!(c.muted(), initially);
+        assert!(!c.deafened());
+    }
+    let (mut a, mut b) = sessions().unwrap();
+    let (x, y) = call(&mut a, &mut b);
+    a.control(x).unwrap().mute(true);
+    assert!(!a.voice(x, sound(2), deadline()).unwrap());
+    assert!(b.voice(y, sound(3), deadline()).unwrap());
+    assert_eq!(listen(&mut a), V::Playback(x, sound(3)));
+    a.control(x).unwrap().deafen(true);
+    assert!(b.voice(y, sound(4), deadline()).unwrap());
+    assert_eq!(listen(&mut a), V::Ignored);
+    assert!(!a.voice(x, sound(5), deadline()).unwrap());
+    a.control(x).unwrap().deafen(false);
+    assert!(!a.voice(x, sound(6), deadline()).unwrap());
+    a.control(x).unwrap().mute(false);
+    assert!(a.voice(x, sound(7), deadline()).unwrap());
+    assert_eq!(listen(&mut b), V::Playback(y, sound(7)));
+}
+
+#[test]
+fn voice_end_during_answer_never_connects_the_other_side() {
+    let (mut a, mut b) = sessions().unwrap();
+    let (x, y) = ring_pair(&mut a, &mut b);
+    b.answer(y, deadline()).unwrap();
+    a.hang_up(x, deadline()).unwrap();
+    assert_eq!(listen(&mut a), V::Ignored);
+    assert_eq!(listen(&mut b), V::Ended(y));
+    assert_eq!(listen(&mut a), V::Ignored);
+    let (v, w) = call(&mut b, &mut a);
+    assert!(x != w && v != y);
+    assert!(a.hang_up(x, deadline()).is_err());
+    assert!(a.voice(x, sound(2), deadline()).is_err());
+    assert!(a.voice(w, sound(8), deadline()).unwrap());
+    assert_eq!(listen(&mut b), V::Playback(v, sound(8)));
+}
+
+#[test]
+fn voice_crossed_invitations_and_crossed_ends_stay_independent() {
+    let (mut a, mut b) = sessions().unwrap();
+    let x = a.ring(deadline()).unwrap();
+    let y = b.ring(deadline()).unwrap();
+    assert_eq!(listen(&mut a), V::Crossed(x));
+    assert_eq!(listen(&mut b), V::Crossed(y));
+    assert_eq!(listen(&mut a), V::Ended(x));
+    assert_eq!(listen(&mut b), V::Ended(y));
+    for p in [&mut a, &mut b] {
+        assert_eq!(listen(p), V::Ignored);
+    }
+    let (x, y) = call(&mut a, &mut b);
+    assert!(a.voice(x, sound(4), deadline()).unwrap());
+    a.hang_up(x, deadline()).unwrap();
+    b.hang_up(y, deadline()).unwrap();
+    assert_eq!(listen(&mut b), V::Ignored);
+    for _ in 0..2 {
+        for p in [&mut a, &mut b] {
+            assert_eq!(listen(p), V::Ignored);
+        }
+    }
+    call(&mut a, &mut b);
+}
+
+#[test]
+fn voice_unexpected_media_or_sequence_closes_only_the_bad_session() {
+    for before in [true, false] {
+        let (mut a, mut b) = sessions().unwrap();
+        if before {
+            ring_pair(&mut a, &mut b);
+        } else {
+            call(&mut a, &mut b);
+        }
+        // Session a is the listener, whose first call uses wire number two.
+        a.write(
+            Frame::Call {
+                id: 2,
+                packet: Voice::Audio {
+                    sequence: u32::from(!before),
+                    samples: sound(1),
+                },
+            },
+            deadline(),
+        )
+        .unwrap();
+        let mut store = Messages::default();
+        assert!(matches!(
+            b.next_event(deadline(), &mut store),
+            Err(crate::ReceiveError::Closed(io::ErrorKind::InvalidData))
+        ));
+        assert!(b.ring(deadline()).is_err());
+        assert!(store.received.is_none() && !store.confirmed);
+    }
+}
+
+#[test]
+fn voice_no_media_or_control_packet_can_confirm_a_text() {
+    let (mut a, mut b) = sessions().unwrap();
+    let (x, y) = call(&mut a, &mut b);
+    let mut sent = Messages::default();
+    let mut received = Messages::default();
+    let key = a.send("example".into(), deadline(), &mut sent).unwrap();
+    b.voice(y, sound(9), deadline()).unwrap();
+    assert_eq!(
+        a.next_event(deadline(), &mut sent),
+        Ok(Event::Call(V::Playback(x, sound(9))))
+    );
+    assert!(!sent.confirmed);
+    b.hang_up(y, deadline()).unwrap();
+    assert_eq!(
+        a.next_event(deadline(), &mut sent),
+        Ok(Event::Call(V::Ended(x)))
+    );
+    assert!(!sent.confirmed);
+    assert!(matches!(
+        b.next_event(deadline(), &mut received),
+        Ok(Event::Received { is_new: true, .. })
+    ));
+    assert_eq!(listen(&mut b), V::Ignored);
+    assert_eq!(
+        a.next_event(deadline(), &mut sent),
+        Ok(Event::Delivered(key))
+    );
+    assert!(sent.confirmed);
+}
+
+#[test]
+fn voice_decline_and_repeated_rings_cannot_activate_media() {
+    let (mut a, mut b) = sessions().unwrap();
+    for _ in 0..4 {
+        let (x, y) = ring_pair(&mut a, &mut b);
+        b.hang_up(y, deadline()).unwrap();
+        assert_eq!(listen(&mut a), V::Ended(x));
+        assert_eq!(listen(&mut b), V::Ignored);
+    }
+    let x = a.ring(deadline()).unwrap();
+    assert_eq!(listen(&mut b), V::Ignored);
+    assert_eq!(listen(&mut a), V::Ended(x));
+    assert_eq!(listen(&mut b), V::Ignored);
+}
+
+#[test]
+fn voice_rejects_bad_frames_before_reading_the_body() {
+    for (kind, len) in [(12, 0), (12, 2), (13, 643), (13, 645), (13, u32::MAX)] {
+        let mut raw = Vec::from([kind]);
+        raw.extend_from_slice(&1u128.to_be_bytes());
+        raw.extend_from_slice(&len.to_be_bytes());
+        assert!(
+            matches!(Frame::read_from(&mut &raw[..]),Err(e) if e.kind()==io::ErrorKind::InvalidData)
+        );
+    }
+    let mut raw = Vec::new();
+    Frame::Call {
+        id: 1,
+        packet: Voice::Ring,
+    }
+    .write_to(&mut raw)
+    .unwrap();
+    for packet in [Voice::NoAnswer, Voice::Pulse] {
+        let mut bytes = Vec::new();
+        let frame = Frame::Call { id: 1, packet };
+        frame.write_to(&mut bytes).unwrap();
+        assert!(Frame::read_from(&mut &bytes[..]).unwrap() == frame);
+    }
+    *raw.last_mut().unwrap() = 7;
+    assert!(
+        matches!(Frame::read_from(&mut &raw[..]),Err(e) if e.kind()==io::ErrorKind::InvalidData)
+    );
+}
+
 use crate::{
     Event, Role,
     tests::{profile, streams},
@@ -209,7 +489,9 @@ fn start(a: &mut Session, b: &mut Session, n: u64) -> io::Result<(FileId, FileId
 #[test]
 fn empty_and_split_files_need_a_complete_save_before_a_receipt() -> io::Result<()> {
     let (mut a, mut b) = sessions()?;
-    for len in [0, 1, 16_383, 16_384, 16_385, 65_536, 65_537] {
+    for len in [
+        0, 1, 4_095, 4_096, 4_097, 16_383, 16_384, 16_385, 65_536, 65_537,
+    ] {
         let text = (0..len).map(|i| (i % 251) as u8).collect::<Vec<_>>();
         let (id, file) = start(&mut a, &mut b, len as u64)?;
         assert!(
@@ -217,7 +499,7 @@ fn empty_and_split_files_need_a_complete_save_before_a_receipt() -> io::Result<(
                 .is_err()
         );
         let mut copy = Vec::new();
-        for part in text.chunks(16_384) {
+        for part in text.chunks(4_096) {
             assert_eq!(a.file_allowance(id), part.len());
             a.send_file_chunk(id, part.to_vec(), deadline())?;
             let FileEvent::Chunk {
@@ -390,8 +672,8 @@ fn progress_limits_outstanding_data_and_preserves_chat_receipts() -> io::Result<
     let (mut outgoing, mut incoming) = (Messages::default(), Messages::default());
     std::thread::scope(|scope| -> io::Result<()> {
         let producer = scope.spawn(|| -> io::Result<()> {
-            for _ in 0..4 {
-                a.send_file_chunk(id, vec![2; 16_384], deadline())?;
+            for _ in 0..16 {
+                a.send_file_chunk(id, vec![2; 4_096], deadline())?;
             }
             assert_eq!(a.file_allowance(id), 0);
             assert!(a.send_file_chunk(id, vec![1], deadline()).is_err());
@@ -407,25 +689,25 @@ fn progress_limits_outstanding_data_and_preserves_chat_receipts() -> io::Result<
                 next(&mut a),
                 FileEvent::Progress {
                     file: id,
-                    written: 16_384
+                    written: 4_096
                 }
             );
             assert_eq!(a.file_allowance(id), 1);
             Ok(())
         });
-        for part in 0..4 {
+        for part in 0..16 {
             let FileEvent::Chunk { offset, bytes, .. } = next(&mut b) else {
                 panic!("missing chunk")
             };
-            assert_eq!((offset, bytes.len()), (part * 16_384, 16_384));
+            assert_eq!((offset, bytes.len()), (part * 4_096, 4_096));
         }
         assert!(matches!(
             b.next_event(deadline(), &mut incoming).unwrap(),
             Event::Received { .. }
         ));
         assert_eq!(incoming.received.as_deref(), Some("during transfer"));
-        assert!(b.file_written(file, 32_768, deadline()).is_err());
-        b.file_written(file, 16_384, deadline())?;
+        assert!(b.file_written(file, 8_192, deadline()).is_err());
+        b.file_written(file, 4_096, deadline())?;
         producer.join().unwrap()
     })
 }

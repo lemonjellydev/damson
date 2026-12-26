@@ -874,10 +874,15 @@ mod tests {
         .unwrap();
         let (events, rx) = std::sync::mpsc::sync_channel(32);
         let out = Output {
+            audio: Default::default(),
             events,
             wake: Box::new(|| {}),
         };
         let mut worker = Worker {
+            media: None,
+            incoming_id: 0,
+            device_fault: false,
+            draining: None,
             search: None,
             profile: opened,
             root: &root,
@@ -1166,10 +1171,15 @@ mod tests {
         let code = offer.code().unwrap();
         let (events, rx) = std::sync::mpsc::sync_channel(64);
         let out = Output {
+            audio: Default::default(),
             events,
             wake: Box::new(|| {}),
         };
         let mut worker = Worker {
+            media: None,
+            incoming_id: 0,
+            device_fault: false,
+            draining: None,
             root: &root,
             profile,
             out: &out,
@@ -1302,10 +1312,15 @@ mod tests {
         .unwrap();
         let (events, rx) = std::sync::mpsc::sync_channel(64);
         let out = Output {
+            audio: Default::default(),
             events,
             wake: Box::new(|| {}),
         };
         let mut worker = Worker {
+            media: None,
+            incoming_id: 0,
+            device_fault: false,
+            draining: None,
             root: &root,
             profile,
             out: &out,
@@ -1472,10 +1487,15 @@ mod tests {
         .unwrap();
         let (events, rx) = std::sync::mpsc::sync_channel(32);
         let out = Output {
+            audio: Default::default(),
             events,
             wake: Box::new(|| {}),
         };
         let mut worker = Worker {
+            media: None,
+            incoming_id: 0,
+            device_fault: false,
+            draining: None,
             profile,
             root: &root,
             out: &out,
@@ -1724,10 +1744,15 @@ mod tests {
                 };
                 let (events, rx) = std::sync::mpsc::sync_channel(32);
                 let out = Output {
+                    audio: Default::default(),
                     events,
                     wake: Box::new(|| {}),
                 };
                 let mut worker = Worker {
+                    media: None,
+                    incoming_id: 0,
+                    device_fault: false,
+                    draining: None,
                     profile: start(book, true),
                     root: &root,
                     out: &out,
@@ -1842,10 +1867,15 @@ mod tests {
         };
         let (events, rx) = std::sync::mpsc::sync_channel(8);
         let output = Output {
+            audio: Default::default(),
             events,
             wake: Box::new(|| {}),
         };
         let mut worker = Worker {
+            media: None,
+            incoming_id: 0,
+            device_fault: false,
+            draining: None,
             search: None,
             profile: start(book, true),
             root: &root,

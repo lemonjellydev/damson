@@ -8,6 +8,7 @@ pub mod frame;
 pub mod history;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
+pub mod voice;
 
 /// Bound plain UTF-8 text. The transport must also bound frames before allocation.
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;

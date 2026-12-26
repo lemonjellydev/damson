@@ -187,6 +187,8 @@ export component TextButton inherits Rectangle {
 export component Glyph inherits Rectangle {
     in property <string> kind;
     in property <color> ink;
+    // Switched off.
+    in property <bool> struck;
     width: 16px;
     height: 16px;
     if root.kind != "more": Path {
@@ -196,6 +198,8 @@ export component Glyph inherits Rectangle {
         fill: root.ink;
         commands: root.kind == "gear" ? "M6.67 3.18L6.80 1.00L9.20 1.00L9.33 3.18L10.46 3.65L12.10 2.20L13.80 3.90L12.35 5.54L12.82 6.67L15.00 6.80L15.00 9.20L12.82 9.33L12.35 10.46L13.80 12.10L12.10 13.80L10.46 12.35L9.33 12.82L9.20 15.00L6.80 15.00L6.67 12.82L5.54 12.35L3.90 13.80L2.20 12.10L3.65 10.46L3.18 9.33L1.00 9.20L1.00 6.80L3.18 6.67L3.65 5.54L2.20 3.90L3.90 2.20L5.54 3.65ZM10.3 8A2.3 2.3 0 1 0 5.7 8A2.3 2.3 0 1 0 10.3 8Z"
         : root.kind == "warn" ? "M8 1.6L15 14H1ZM7.2 6V10.2H8.8V6ZM7.2 11.4V12.9H8.8V11.4Z"
+        : root.kind == "phone" ? "M4.3 1.6L6.4 4.7C6.8 5.4 6.7 6 6.2 6.5L5.4 7.3C6.1 8.8 7.2 9.9 8.7 10.6L9.5 9.8C10 9.3 10.6 9.2 11.3 9.6L14.4 11.7C15 12.1 15.1 12.7 14.6 13.3L13.6 14.4C13 15 12.2 15.1 11.4 14.9C6.3 13.4 2.6 9.7 1.1 4.6C.9 3.8 1 3 1.6 2.4L2.7 1.4C3.3 .9 3.9 1 4.3 1.6Z"
+        : root.kind == "hangup" ? "M1 9.4C.8 7 4 5 8 5C12 5 15.2 7 15 9.4L14.8 10.8C14.7 11.5 14.2 11.8 13.5 11.7L11.3 11.2C10.7 11.1 10.4 10.7 10.4 10.1V8.8C8.9 8.3 7.1 8.3 5.6 8.8V10.1C5.6 10.7 5.3 11.1 4.7 11.2L2.5 11.7C1.8 11.8 1.3 11.5 1.2 10.8Z"
         : root.kind == "send" ? "M1.5 2L15 8L1.5 14L4 8.7L10 8L4 7.3Z"
         : "";
     }
@@ -213,12 +217,15 @@ export component Glyph inherits Rectangle {
         : root.kind == "check" ? "M2.5 8.5L6.3 12.2L13.5 3.8"
         : root.kind == "brush" ? "M14 2L7.9 8.3M6.2 8.4C4.4 8.4 3.6 9.6 3.5 11C3.4 12.2 2.8 13 1.8 13.5C4.4 14.4 8.4 13.8 8.4 10.6C8.4 9.3 7.4 8.4 6.2 8.4Z"
         : root.kind == "lock" ? "M3 7.2H13V14H3ZM5 7.2V4.8C5 3 6.3 1.8 8 1.8C9.7 1.8 11 3 11 4.8V7.2M8 9.8V11.4"
+        : root.kind == "mic" ? "M8 1.5C6.6 1.5 5.7 2.5 5.7 3.8V7.6C5.7 8.9 6.6 9.9 8 9.9C9.4 9.9 10.3 8.9 10.3 7.6V3.8C10.3 2.5 9.4 1.5 8 1.5ZM3.2 7.5C3.2 10.4 5.2 12.2 8 12.2C10.8 12.2 12.8 10.4 12.8 7.5M8 12.2V14.6M5.5 14.6H10.5"
+        : root.kind == "headset" ? "M2 10V8C2 4.6 4.6 2.2 8 2.2C11.4 2.2 14 4.6 14 8V10M2 9H4.8V13.8H3.4C2.6 13.8 2 13.2 2 12.4ZM14 9H11.2V13.8H12.6C13.4 13.8 14 13.2 14 12.4Z"
         : root.kind == "about" ? "M14.5 8A6.5 6.5 0 1 1 1.5 8A6.5 6.5 0 1 1 14.5 8M8 7.4V11.4M8 4.7V5"
         : "";
     }
     if root.kind == "more": Rectangle {
         for i in 3: Rectangle { x: 2px + i * 5px; y: 7px; width: 2px; height: 2px; background: root.ink; }
     }
+    if root.struck: Path { width: root.width; height: root.height; viewbox-width: 16; viewbox-height: 16; commands: "M2 14L14 2"; stroke: Skin.no; stroke-width: 2px; stroke-line-cap: round; }
 }
 
 // The search field above the list.
@@ -287,6 +294,7 @@ export component GlyphButton inherits Rectangle {
     in property <string> label;
     in property <bool> on;
     in property <bool> faded;
+    in property <bool> struck;
     in property <bool> above;
     in property <color> ink: Skin.dim;
     callback clicked();
@@ -316,7 +324,7 @@ export component GlyphButton inherits Rectangle {
         }
     }
     if scope.has-focus: Rectangle { border-width: 1px; border-color: Skin.accent; border-radius: 4px; }
-    if root.glyph != "add": Glyph { x: round((parent.width - 16px) / 2px) * 1px; y: round((parent.height - 16px) / 2px) * 1px; kind: root.glyph; ink: root.faded ? root.ink.transparentize(0.55) : area.has-hover || root.on ? Skin.text : root.ink; }
+    if root.glyph != "add": Glyph { x: round((parent.width - 16px) / 2px) * 1px; y: round((parent.height - 16px) / 2px) * 1px; kind: root.glyph; struck: root.struck; ink: root.faded ? root.ink.transparentize(0.55) : area.has-hover || root.on ? Skin.text : root.ink; }
     // This one is painted.
     if root.glyph == "add": Image { x: 3px; y: 3px; width: 22px; height: 22px; source: Art.person(self.width, Art.scale); image-fit: fill; image-rendering: pixelated; }
 }

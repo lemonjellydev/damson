@@ -2,34 +2,38 @@ use std::{env, error::Error, fs, path::Path};
 
 fn main() -> Result<(), Box<dyn Error>> {
     if env::var_os("CARGO_CFG_TARGET_OS").as_deref() == Some("macos".as_ref()) {
-        println!("cargo:rerun-if-changed=src/runtime/keychain.c");
-        let object = Path::new(&env::var("OUT_DIR")?).join("keychain.o");
         let arch = match env::var("CARGO_CFG_TARGET_ARCH")?.as_str() {
             "aarch64" => "arm64",
             "x86_64" => "x86_64",
             _ => return Err("unsupported macOS architecture".into()),
         };
-        let status = std::process::Command::new("/usr/bin/clang")
-            .args([
-                "-std=c11",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-arch",
-                arch,
-                "-O2",
-                "-c",
-                "src/runtime/keychain.c",
-                "-o",
-            ])
-            .arg(&object)
-            .status()?;
-        if !status.success() {
-            return Err("cannot build Keychain support".into());
+        let out = env::var("OUT_DIR")?;
+        for (source, object, flag) in [
+            ("src/runtime/keychain.c", "keychain.o", "-std=c11"),
+            ("src/runtime/devices/queue.m", "queue.o", "-fobjc-arc"),
+        ] {
+            println!("cargo:rerun-if-changed={source}");
+            let object = Path::new(&out).join(object);
+            let status = std::process::Command::new("/usr/bin/clang")
+                .args([
+                    flag, "-Wall", "-Wextra", "-Werror", "-arch", arch, "-O2", "-c", source, "-o",
+                ])
+                .arg(&object)
+                .status()?;
+            if !status.success() {
+                return Err(format!("cannot compile {source}").into());
+            }
+            println!("cargo:rustc-link-arg={}", object.display());
         }
-        println!("cargo:rustc-link-arg={}", object.display());
-        println!("cargo:rustc-link-lib=framework=CoreFoundation");
-        println!("cargo:rustc-link-lib=framework=Security");
+        for framework in [
+            "CoreFoundation",
+            "Security",
+            "Foundation",
+            "AVFoundation",
+            "AudioToolbox",
+        ] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
     }
     // The same widgets on every system.
     let config = slint_build::CompilerConfiguration::new().with_style("fluent".into());

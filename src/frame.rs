@@ -16,9 +16,21 @@ const RECEIPT: u8 = 2;
 
 #[derive(Eq, PartialEq)]
 pub enum Frame {
-    Message { id: u128, text: String },
-    Receipt { id: u128 },
-    File { id: u128, packet: Packet },
+    Message {
+        id: u128,
+        text: String,
+    },
+    Receipt {
+        id: u128,
+    },
+    File {
+        id: u128,
+        packet: Packet,
+    },
+    Call {
+        id: u128,
+        packet: crate::voice::Packet,
+    },
 }
 
 fn invalid() -> io::Error {
@@ -52,7 +64,7 @@ impl Decoder {
                 let size = u32::from_be_bytes(self.header[17..].try_into().unwrap()) as usize;
                 match (kind, size) {
                     (TEXT, 1..=MAX_TEXT_BYTES) | (RECEIPT, 0) => {}
-                    _ if Packet::valid_header(kind, size) => {}
+                    _ if Packet::valid_header(kind, size) || crate::voice::valid(kind, size) => {}
                     _ => return Err(invalid()),
                 }
                 self.payload.resize(size, 0);
@@ -71,6 +83,10 @@ impl Decoder {
                 validate::<()>(&text).map_err(|_| invalid())?;
                 Ok(Frame::Message { id, text })
             }
+            kind if crate::voice::valid(kind, payload.len()) => Ok(Frame::Call {
+                id,
+                packet: crate::voice::decode(kind, &payload)?,
+            }),
             kind => Ok(Frame::File {
                 id,
                 packet: Packet::decode(kind, payload)?,
@@ -105,6 +121,10 @@ impl Frame {
                 (TEXT, id, Cow::Borrowed(text.as_bytes()))
             }
             Self::Receipt { id } => (RECEIPT, id, Cow::Borrowed(&[][..])),
+            Self::Call { id, packet } => {
+                let (kind, body) = crate::voice::encode(packet);
+                (kind, id, Cow::Owned(body))
+            }
             Self::File { id, packet } => {
                 let (kind, body) = packet.encode()?;
                 (kind, id, body)

@@ -1,18 +1,19 @@
 //! What the program knows and how it gets onto the screen: my profile, chats, conversations, adding
 //! friends and settings.
 
+use crate::calls::Stage;
 use crate::choose;
 use crate::link::ManageProblem::DurabilityUnknown;
 use crate::link::{
-    Answered, Ask, Bond, ChatId, FileAnswer, Layout, Management, OfferId, Profile, ProfileId,
-    RequestId, RequestMatch, RowId, Tell,
+    Answered, Ask, Bond, CallEnd, ChatId, Device, FileAnswer, Layout, Management, OfferId, Profile,
+    ProfileId, RequestId, RequestMatch, RowId, Tell,
 };
 use crate::runtime::{self, Handle};
 use crate::talks::{Change, Compared, Finding, Joining, Talks, too_long};
 use crate::windows::{Drag, Place, Which, center, show_scale};
 use crate::{
-    ChatItem, ChatWindow, Invite, Line, Lookup, MainWindow, Mine, Options, Person, ProfileItem,
-    Question, Skin, Start, Talk, clock, view,
+    CallItem, ChatItem, ChatWindow, Invite, Line, Lookup, MainWindow, Mine, Options, Person,
+    ProfileItem, Question, Skin, Start, Talk, Tip, clock, view,
 };
 use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::window::WindowLevel;
@@ -38,6 +39,15 @@ const PATIENCE: Duration = Duration::from_secs(2);
 
 /// A pause in typing after which core looks for the text.
 const PAUSE: Duration = Duration::from_millis(250);
+
+/// How long a button that appeared by itself has to be there before it takes a click.
+const SETTLE: Duration = Duration::from_millis(700);
+
+/// How long the strip says that a friend hung up.
+const GOODBYE: Duration = Duration::from_secs(4);
+
+/// How long closing the microphone can take before the strip says so.
+const LINGER: Duration = Duration::from_millis(400);
 
 /// What the chat side shows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,7 +82,9 @@ pub struct App {
     pub chat: ChatWindow,
     pub list: Rc<VecModel<ChatItem>>,
     pub lines: Rc<VecModel<Line>>,
-    core: Handle,
+    /// The strip for a call, or nothing.
+    pub calls: Rc<VecModel<CallItem>>,
+    pub(crate) core: Handle,
     /// What core hasn't taken yet, in order.
     asks: VecDeque<Ask>,
     /// Core has ended by itself. Nothing can be saved or sent anymore.
@@ -129,6 +141,7 @@ impl App {
             chat,
             list,
             lines,
+            calls: Rc::default(),
             core,
             asks: VecDeque::new(),
             broken: false,
@@ -205,6 +218,7 @@ impl App {
         if let Some(ask) = ask.into()
             && !self.broken
         {
+            self.core.audio.stop_if_needed(&ask);
             self.asks.push_back(ask);
             // Otherwise a later try is already on its way.
             if self.asks.len() == 1 {
@@ -256,6 +270,7 @@ impl App {
         self.talks.lose_core();
         self.show_me();
         self.show_talk();
+        self.show_call();
         self.show_found();
         self.question(
             "Damson has to be restarted",
@@ -354,6 +369,7 @@ impl App {
     /// The system ends the program, for example with Quit in the menu or the Dock, or by logging out.
     /// No window event comes anymore, so this waits for core right here.
     pub fn end_now(&mut self) {
+        self.core.audio.stop_if_needed(&Ask::Shutdown);
         if self.ending.is_none() {
             // Core takes these in order, so what comes last is saved before it closes.
             self.keep_draft();
@@ -429,6 +445,17 @@ impl App {
         }
         if let Some(chat) = change.joined.filter(|_| adding) {
             self.open(chat);
+        }
+        if change.call {
+            let ask = self.talks.calls.next();
+            self.ask(ask);
+            self.settle_call();
+            if self.talks.calls.now.is_some_and(|c| c.stuck()) {
+                self.question("Restart Damson", "An audio device may still be on. Quit Damson and open it again before the next call.", "");
+            }
+        }
+        if change.call || change.chats {
+            self.show_call();
         }
         self.show_talk();
         self.show_person();
@@ -704,6 +731,7 @@ impl App {
             "Block…" => self.ask_about(window, chat, Management::Block),
             view::UNBLOCK => self.manage(chat, Management::Unblock),
             view::ADD_FRIEND => self.show_page(Page::Add),
+            "Call" => self.call(chat),
             _ => self.ask(Ask::Reconnect(chat)),
         }
     }
@@ -799,6 +827,7 @@ impl App {
                 notice = view::namesake(&chat.name);
             }
         }
+        let can_call = self.current.is_some_and(|c| self.talks.can_call(c));
         let hint = if state == "offline" && parcel.is_some() {
             "Files need a connection. Remove the file to queue text.".to_owned()
         } else if state == "offline" && notice.action.is_empty() {
@@ -839,6 +868,7 @@ impl App {
             talk.set_verified(verified);
             talk.set_typing(typing);
             talk.set_ready(ready);
+            talk.set_can_call(can_call);
             talk.set_parcel(parcel.is_some());
             let (start, end, detail) = parcel.clone().unwrap_or_default();
             talk.set_parcel_file(start.into());
@@ -931,6 +961,102 @@ impl App {
             self.ask(ask);
             self.show_talk();
         }
+    }
+
+    // ---- calls
+
+    /// My yes to a call with this friend. Theirs is still missing.
+    fn call(&mut self, chat: ChatId) {
+        let ask = self.talks.call(chat);
+        self.ask(ask);
+        self.show_calling();
+    }
+
+    /// A button on the strip. `id` is the call that it was drawn for.
+    pub fn call_button(&mut self, id: &str, what: &str) {
+        let calls = &mut self.talks.calls;
+        let Some(call) = calls.now.filter(|c| view::call_id(c.id) == id) else {
+            return;
+        };
+        let ask = match what {
+            "Answer" => calls.answer(call.id),
+            "End" => calls.end(call.id),
+            "Mute" => calls.mute(call.id),
+            "Deafen" => calls.deafen(call.id),
+            "Close" => {
+                calls.close(call.id);
+                None
+            }
+            "Call Again" if call.ready => return self.call(call.chat),
+            "Show" => return self.friend(call.chat, "Write", Which::Main),
+            _ => return,
+        };
+        if matches!(what, "Mute" | "Deafen")
+            && let Some(current) = calls.live()
+        {
+            self.core.audio.hold(call.id, current.wanted());
+        }
+        self.ask(ask);
+        self.show_calling();
+    }
+
+    /// The strip and every button that starts a call.
+    fn show_calling(&mut self) {
+        self.show_call();
+        self.show_talk();
+        self.show_person();
+    }
+
+    /// Buttons that appeared by themselves wait a moment, and a goodbye doesn't stay.
+    fn settle_call(&self) {
+        let Some(call) = self.talks.calls.now else {
+            return;
+        };
+        let (id, stage) = (call.id, call.stage);
+        if !call.ready {
+            later(SETTLE, move |app| {
+                app.talks.calls.arm(id, stage);
+                app.show_call();
+            });
+        }
+        if call.mic == Device::Stopping && !call.slow {
+            later(LINGER, move |app| {
+                app.talks.calls.linger(id);
+                app.show_call();
+            });
+        }
+        if stage == Stage::Over(CallEnd::Theirs) {
+            later(GOODBYE, move |app| {
+                app.talks.calls.close(id);
+                app.show_call();
+            });
+        }
+    }
+
+    fn show_call(&self) {
+        let before = self.main.get_call();
+        let call = self.talks.calls.now.as_ref();
+        let item = call.and_then(|call| {
+            let chat = self.talks.chat(call.chat)?;
+            Some(view::call(call, chat, self.talks.can_call(call.chat)))
+        });
+        let old = self.calls.row_data(0);
+        if item == old {
+            return;
+        }
+        let what = |c: &CallItem| (c.id.clone(), c.stage.clone());
+        if item.as_ref().map(what) != old.as_ref().map(what) {
+            // The button that it names may be gone.
+            Tip::get(&self.main).set_text("".into());
+        }
+        match item {
+            // Another call gets new buttons, so none of the old ones can reach it.
+            Some(item) if old.is_some_and(|old| old.id == item.id) => {
+                self.calls.set_row_data(0, item);
+            }
+            item => self.calls.set_vec(item.into_iter().collect::<Vec<_>>()),
+        }
+        self.make_room(self.main.get_call() - before);
     }
 
     // ---- files
@@ -1197,6 +1323,7 @@ impl App {
         person.set_problem(problem.into());
         person.set_given(chat.given.as_str().into());
         person.set_bond(view::bond(&chat).into());
+        person.set_can_call(self.talks.can_call(id));
         // It was right, so the card shows "verified" instead.
         if person.get_waiting() && compared == Compared::Idle {
             person.set_comparing(false);

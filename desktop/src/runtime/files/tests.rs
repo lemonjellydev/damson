@@ -95,6 +95,7 @@ impl Side {
         .unwrap();
         let (events, rx) = mpsc::sync_channel(256);
         let out = Output {
+            audio: Default::default(),
             events,
             wake: Box::new(|| {}),
         };

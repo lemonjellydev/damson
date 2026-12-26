@@ -105,6 +105,37 @@ export global Skin {
     out property <color> button-hover: dark ? #535056 : #edebe7;
     out property <color> field: dark ? #242126 : #ffffff;
     out property <color> problem: dark ? #ff9d66 : #a33a00;
+    // Ending a call, and the line through what is switched off.
+    out property <color> stop: dark ? #ff9a90 : #9c2018;
+    out property <color> no: #e0402e;
+}
+
+// A call that waits for an answer, goes on or has just ended.
+export struct CallItem {
+    // Names this call and no other.
+    id: string,
+    name: string,
+    initial: string,
+    state: string,
+    // "calling", "asks", "starting", "on", "ending" or "over"
+    stage: string,
+    doing: string,
+    // The call is quiet or a device needs attention.
+    silent: bool,
+    // It has been there long enough to be read before a click.
+    ready: bool,
+    // The friend can be called right now.
+    again: bool,
+    muted: bool,
+    // Neither do I hear the friend, nor do they hear me.
+    deaf: bool,
+}
+
+export global Call {
+    // One or none.
+    in property <[CallItem]> now;
+    // The name of a button, for the call it was drawn for.
+    callback do(string, string);
 }
 
 // What the chat shows. Both windows carry a copy, so the chat can move between them.
@@ -134,6 +165,8 @@ export global Talk {
     callback typed(string, int, int, int);
     // A text can go out right now.
     in property <bool> ready;
+    // The friend can be called right now.
+    in property <bool> can-call;
     // Stands in the empty text field.
     in property <string> hint;
     // What is wrong: a headline, an explanation, and a button that helps.
@@ -173,7 +206,7 @@ export global Talk {
     callback back();
     callback split-or-join();
     callback grab();
-    // An entry of the friend's menu.
+    // "Call", or an entry of the friend's menu.
     callback do(string);
     out property <string> title: page == "add" ? "Add Friend" : page == "settings" ? "Settings" : page == "search" ? "Search" : name;
 }
@@ -312,6 +345,7 @@ export global Person {
     in property <bool> waiting;
     // "friend", "removed" or "blocked"
     in property <string> bond;
+    in property <bool> can-call;
     // What they call themselves.
     in property <string> given;
     // Entering a nickname: whether it is being saved, and why it isn't.
@@ -322,7 +356,7 @@ export global Person {
     callback compare();
     callback verify(string);
     callback rename(string);
-    // "Write", or an entry of the friend's menu
+    // "Write", "Call", or an entry of the friend's menu
     callback do(string);
     public function show(who: string, x: length, y: length) { self.x = x; self.y = y; self.look(who); }
 }

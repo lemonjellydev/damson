@@ -1,10 +1,12 @@
 //! What the window knows: my profile, chats, loaded rows, drafts and requests. No toolkit in here, so
 //! the rules about drafts and late answers can be tested on their own.
 
+use crate::calls::Calls;
 use crate::link::{
-    Answered, Appearance, Ask, Bond, Chat, ChatId, CodeProblem, Connection, FileAnswer, FileName,
-    FileProblem, Invitation, ManageProblem, Management, OfferId, Problem, Profile, ProfileId,
-    ProfileProblem, Request, RequestId, Row, RowId, Sending, Tell, Ticket, put, same_name,
+    Answered, Appearance, Ask, Bond, CallId, Chat, ChatId, CodeProblem, Connection, FileAnswer,
+    FileName, FileProblem, Invitation, ManageProblem, Management, OfferId, Presence, Problem,
+    Profile, ProfileId, ProfileProblem, Request, RequestId, Row, RowId, Sending, Tell, Ticket, put,
+    same_name,
 };
 use std::collections::HashMap;
 use std::ops::Range;
@@ -438,6 +440,7 @@ pub struct Talks {
     /// The request that I accepted last, if that made no friend for sure.
     pub unmade: Option<(Request, Answered)>,
     pub joining: Joining,
+    pub calls: Calls,
     tickets: u64,
 }
 
@@ -463,6 +466,7 @@ pub struct Change {
     pub search: bool,
     pub invite: bool,
     pub joined: Option<ChatId>,
+    pub call: bool,
     /// Core has closed everything.
     pub stopped: bool,
 }
@@ -779,6 +783,25 @@ impl Talks {
         })
     }
 
+    /// One call at a time, and only with somebody who is there.
+    pub fn can_call(&self, id: ChatId) -> bool {
+        let there = |c: &Chat| c.bond == Bond::Friend && c.presence == Presence::Online;
+        self.me.connection == Connection::Online
+            && self.calls.free()
+            && self.chat(id).is_some_and(there)
+            && !self.talks.get(&id).is_some_and(Talk::parting)
+    }
+
+    pub fn call(&mut self, chat: ChatId) -> Option<Ask> {
+        if !self.can_call(chat) {
+            return None;
+        }
+        self.tickets += 1;
+        let ticket = Ticket(self.tickets);
+        self.calls.start(CallId::Mine(ticket), chat);
+        Some(Ask::Call { chat, ticket })
+    }
+
     /// Compares what the friend read out to me.
     pub fn verify(&mut self, chat: ChatId, value: &str) -> Option<Ask> {
         let value = bare(value);
@@ -867,6 +890,7 @@ impl Talks {
         }
         self.search = Search::default();
         (self.inviting, self.joining) = (false, Joining::Idle);
+        self.calls.lose();
     }
 
     pub fn hear(&mut self, tell: Tell) -> Change {
@@ -1127,6 +1151,16 @@ impl Talks {
                     change.invite = true;
                 }
             }
+            Tell::Call(state) => {
+                self.calls.hear(state);
+                change.call = true;
+            }
+            Tell::Sound { call, mic, speaker } => {
+                change.call = self.calls.hear_sound(call, mic, speaker);
+            }
+            Tell::CallEnded { call, why } => {
+                change.call = self.calls.hear_end(call, why);
+            }
             Tell::Answered { request, how } => {
                 let at = self.answering.iter().position(|r| r.id == request);
                 let answered = at.map(|at| self.answering.remove(at));
@@ -1161,7 +1195,7 @@ impl Talks {
 mod tests {
     use super::*;
     use crate::link::Management::{Block, Remove, Rename, Unblock};
-    use crate::link::{Body, Delivery, FileState, Layout, Presence, RequestMatch};
+    use crate::link::{Body, CallEnd, Delivery, Device, FileState, Layout, Presence, RequestMatch};
 
     const FRIEND: ChatId = ChatId(1);
 
@@ -2517,5 +2551,68 @@ mod tests {
             });
             assert!(talks.talk(FRIEND).rows.last() == Some(&row(kept)));
         }
+    }
+
+    #[test]
+    fn a_call_needs_a_friend_who_is_there() {
+        let friend = |bond, presence| Chat {
+            id: FRIEND,
+            name: "Mika".into(),
+            given: "Mika".into(),
+            bond,
+            presence,
+            playing: None,
+            status: String::new(),
+            verified: false,
+            typing: false,
+            unread: 0,
+        };
+        let there = |bond, presence| Tell::Chats(vec![friend(bond, presence)]);
+        let mut talks = Talks::default();
+        talks.hear(there(Bond::Friend, Presence::Online));
+        assert!(talks.call(FRIEND).is_none(), "I'm offline");
+        talks.hear(Tell::Connection(Connection::Online));
+        assert!(talks.call(ChatId(2)).is_none(), "nobody");
+        for (bond, presence) in [
+            (Bond::Friend, Presence::Offline),
+            (Bond::Friend, Presence::Reconnecting),
+            (Bond::Removed, Presence::Online),
+            (Bond::Blocked, Presence::Online),
+        ] {
+            talks.hear(there(bond, presence));
+            assert!(talks.call(FRIEND).is_none(), "{bond:?} {presence:?}");
+        }
+        talks.hear(there(Bond::Friend, Presence::Online));
+        assert!(talks.manage(FRIEND, Block).is_some());
+        assert!(talks.call(FRIEND).is_none(), "about to be blocked");
+        talks.talk(FRIEND).managing = None;
+        let Some(Ask::Call { chat, ticket }) = talks.call(FRIEND) else {
+            panic!("they are there")
+        };
+        assert_eq!(chat, FRIEND);
+        assert!(talks.call(FRIEND).is_none(), "one at a time");
+        let (call, why) = (CallId::Mine(ticket), CallEnd::NoAnswer);
+        assert!(talks.hear(Tell::CallEnded { call, why }).call);
+        assert!(!talks.hear(Tell::CallEnded { call, why }).call);
+        // Every call has a number of its own.
+        assert!(
+            matches!(talks.call(FRIEND), Some(Ask::Call { ticket: next, .. }) if next != ticket)
+        );
+        talks.lose_core();
+        assert_eq!(talks.calls.now, None);
+        // A device that can't be closed ends calling altogether.
+        talks.hear(Tell::Connection(Connection::Online));
+        let Some(Ask::Call { ticket, .. }) = talks.call(FRIEND) else {
+            panic!("they are there")
+        };
+        let call = CallId::Mine(ticket);
+        let (mic, speaker) = (Device::Stuck, Device::Off);
+        assert!(talks.hear(Tell::Sound { call, mic, speaker }).call);
+        assert!(!talks.hear(Tell::Sound { call, mic, speaker }).call);
+        let why = CallEnd::DeviceStuck;
+        assert!(talks.hear(Tell::CallEnded { call, why }).call);
+        assert!(!talks.can_call(FRIEND) && talks.call(FRIEND).is_none());
+        talks.lose_core();
+        assert!(talks.calls.now.is_some_and(|c| c.stuck()));
     }
 }

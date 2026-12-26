@@ -28,9 +28,9 @@ const APPROVED: u8 = 3;
 
 // Format version, loopback port, SHA-256 pin of the fresh invitation key, random secret.
 const VERSION: u8 = 1;
-// Reject text-only invitations before an incompatible peer stages a contact.
-const PROFILE_VERSION: u8 = 5;
-const RELAY_VERSION: u8 = 6;
+// Refuse earlier frame formats before either side stores a contact.
+const PROFILE_VERSION: u8 = 7;
+const RELAY_VERSION: u8 = 8;
 const RELAY_SIZE: usize = SIZE + 2 * 32;
 
 /// Longest supported invitation in lowercase hexadecimal, without spaces.
@@ -938,7 +938,7 @@ impl Session {
     ) -> io::Result<Self> {
         // The client must finish reading the final nested TLS record
         // before the server switches the outer stream to chat frames.
-        const READY: &[u8; 14] = b"damson-ready/2";
+        const READY: &[u8; 14] = b"damson-ready/3";
         if matches!(role, Role::Client) {
             link.write(READY, deadline)?;
         }
@@ -955,6 +955,7 @@ impl Session {
             pending: crate::Pending::new(peer),
             decoder: Default::default(),
             files: Some(crate::files::Files::default()),
+            calls: Some(crate::voice::Calls::new(role)),
         })
     }
 }
@@ -1074,7 +1075,8 @@ mod tests {
         let mut invite = Invitation::create(&local, &listener)?;
         let text = invite.code()?;
         assert_eq!(text.len(), 134);
-        assert!(text.starts_with("05"));
+        assert!(text.starts_with("07"));
+        assert!(Code::parse(&format!("05{}", &text[2..])).is_err());
         assert!(Code::parse(&format!("02{}", &text[2..])).is_err());
         let code = Code::parse(&text)?;
         let deadline = Instant::now() + Duration::from_secs(8);

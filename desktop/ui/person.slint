@@ -88,6 +88,7 @@ component Card inherits Rectangle {
         if root.plain && Person.bond == "friend": HorizontalLayout {
             spacing: 6px; alignment: start;
             TextButton { label: "Message"; on: true; clicked => { Person.open = false; Person.do("Write"); } }
+            if Person.state != "offline": TextButton { label: "Call"; enabled: Person.can-call; clicked => { Person.open = false; Person.do("Call"); } }
             TextButton { label: Person.verified ? "Verify Again…" : "Verify…"; clicked => { Person.compare(); } }
             if Person.state == "offline" && Mine.standing == "Online": TextButton { label: "Connect Again"; clicked => { Person.do("Connect Again"); } }
         }

@@ -1,13 +1,14 @@
 //! Turns what the window knows into what it shows.
 
+use crate::calls::{Call, Stage};
 use crate::clock::Moment;
 use crate::link::{
-    Answered, Body, Bond, Chat, CodeProblem, Connection, Delivery, FileName, FileProblem,
-    FileState, ManageProblem, Management, Presence, Problem, ProfileProblem, RequestMatch, Row,
-    match_start,
+    Answered, Body, Bond, CallEnd, CallId, CallPhase, Chat, CodeProblem, Connection, Delivery,
+    Device, FileName, FileProblem, FileState, ManageProblem, Management, Presence, Problem,
+    ProfileProblem, RequestMatch, Row, match_start,
 };
 use crate::talks::{Compared, Finding, Joining, Offer, Parcel, Search, Talk, Talks, Trouble};
-use crate::{ChatItem, Hit, Line};
+use crate::{CallItem, ChatItem, Hit, Line};
 use chrono::TimeZone;
 use slint::StyledText;
 
@@ -616,6 +617,97 @@ pub fn ready(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) -> 
         && (talk.parcel.is_none() || reachable(broken, connection, chat, talk))
 }
 
+/// The ID that a button on the strip sends back.
+pub fn call_id(id: CallId) -> String {
+    match id {
+        CallId::Mine(ticket) => format!("m{}", ticket.0),
+        CallId::Theirs(id) => format!("t{id}"),
+    }
+}
+
+/// A device that isn't closed although it should be, the microphone first. It counts whatever I have
+/// switched off.
+fn unclosed(call: &Call) -> Option<&'static str> {
+    match (call.mic, call.speaker) {
+        (Device::Stuck, _) => Some("Mic may be on"),
+        (Device::Stopping, _) if call.slow => Some("Closing the mic"),
+        (_, Device::Stuck) => Some("Sound may be on"),
+        _ => None,
+    }
+}
+
+/// What keeps us from hearing each other. What I switched off myself is no trouble.
+fn trouble(call: &Call) -> Option<&'static str> {
+    use Device::{Denied, Missing, Restricted};
+    let voice = call.voice();
+    let quiet = !voice.deaf && matches!(call.speaker, Denied | Restricted | Missing);
+    let mic = match call.mic {
+        _ if voice.muted || voice.deaf => None,
+        // Something that I can do comes before what is broken.
+        #[cfg(any(test, target_os = "macos"))]
+        Device::Asking => Some("Mic needs your OK"),
+        Denied => Some("No mic access"),
+        Restricted => Some("Mic is blocked"),
+        Missing if quiet => Some("No mic or sound"),
+        Missing => Some("Mic not working"),
+        _ => None,
+    };
+    mic.or(quiet.then_some("No sound"))
+}
+
+/// The strip for a call. `again` says whether the friend can be called right now.
+pub fn call(call: &Call, chat: &Chat, again: bool) -> CallItem {
+    use CallPhase::{Calling, Connecting, Ringing, Talking};
+    let (stage, doing) = match call.stage {
+        Stage::Live(Calling) => ("calling", "Waiting for an answer"),
+        Stage::Live(Ringing) => ("asks", "is calling"),
+        Stage::Live(Connecting) => ("starting", "Connecting"),
+        Stage::Live(Talking) => ("on", "In a call"),
+        Stage::Ending => ("ending", "Ending"),
+        // "ending" has no buttons. There is nothing to close and nobody to call before a restart.
+        Stage::Over(why) => (
+            if call.stuck() { "ending" } else { "over" },
+            match why {
+                CallEnd::Mine | CallEnd::Theirs => "Call ended",
+                CallEnd::Missed => "Missed call",
+                CallEnd::Declined => "Can't talk now",
+                CallEnd::NoAnswer => "No answer",
+                CallEnd::Crossed => "You called each other",
+                CallEnd::NotConnected => "Not connected",
+                CallEnd::Lost => "Connection lost",
+                // If it isn't certain that the microphone is closed, it could be that.
+                CallEnd::DeviceStuck
+                    if call.speaker == Device::Stuck && call.mic == Device::Off =>
+                {
+                    "Sound may be on. Restart Damson"
+                }
+                CallEnd::DeviceStuck => "Mic may be on. Restart Damson",
+            },
+        ),
+    };
+    let wrong = match call.stage {
+        Stage::Live(Talking) => unclosed(call).or(trouble(call)),
+        Stage::Live(_) | Stage::Ending => unclosed(call),
+        Stage::Over(_) => None,
+    };
+    let doing = wrong.unwrap_or(doing);
+    let silent = wrong.is_some() || matches!(call.stage, Stage::Ending | Stage::Over(_));
+    let voice = call.voice();
+    CallItem {
+        id: call_id(call.id).into(),
+        name: chat.name.as_str().into(),
+        initial: initial(&chat.name).into(),
+        state: state(chat).into(),
+        stage: stage.into(),
+        doing: doing.into(),
+        silent,
+        ready: call.ready,
+        again,
+        muted: voice.muted,
+        deaf: voice.deaf,
+    }
+}
+
 pub fn connection(connection: Connection) -> &'static str {
     match connection {
         Connection::Offline => "Offline",
@@ -829,7 +921,8 @@ pub fn grouped(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::link::{Ask, ChatId, Playing, Request, RequestId, RowId, Tell};
+    use crate::calls::Calls;
+    use crate::link::{Ask, CallState, ChatId, Playing, Request, RequestId, RowId, Tell, Voice};
 
     const NOW: i64 = 1_798_145_400;
 
@@ -844,6 +937,135 @@ mod tests {
 
     fn theirs() -> Body {
         Body::Theirs("a".into())
+    }
+
+    const CALL: CallId = CallId::Theirs(1);
+    const OPEN: Voice = Voice {
+        muted: false,
+        deaf: false,
+    };
+    const MUTED: Voice = Voice {
+        muted: true,
+        ..OPEN
+    };
+    const DEAF: Voice = Voice { deaf: true, ..OPEN };
+
+    /// A call in which core has confirmed my switches and told about the devices.
+    fn talking(voice: Voice, mic: Device, speaker: Device) -> Calls {
+        let state = |voice| CallState {
+            id: CALL,
+            chat: ChatId(1),
+            phase: CallPhase::Talking,
+            voice,
+        };
+        let mut calls = Calls::default();
+        calls.hear(state(OPEN));
+        if voice.muted {
+            assert!(calls.mute(CALL).is_some());
+        }
+        if voice.deaf {
+            assert!(calls.deafen(CALL).is_some());
+        }
+        calls.hear(state(voice));
+        calls.hear_sound(CALL, mic, speaker);
+        calls
+    }
+
+    fn strip(calls: &Calls) -> CallItem {
+        let chat = chat(1, "Juno", Presence::Online, None);
+        super::call(&calls.now.unwrap(), &chat, calls.free())
+    }
+
+    #[test]
+    fn the_strip_says_what_keeps_us_from_hearing_each_other() {
+        use Device::{Asking, Denied, Missing, Off, On, Opening, Restricted, Stopping, Stuck};
+        let fine = "In a call";
+        for (voice, mic, speaker, doing) in [
+            (OPEN, On, On, fine),
+            (OPEN, Off, Off, fine),
+            (OPEN, Opening, Opening, fine),
+            (OPEN, Asking, On, "Mic needs your OK"),
+            (OPEN, Denied, On, "No mic access"),
+            (OPEN, Restricted, On, "Mic is blocked"),
+            (OPEN, Missing, On, "Mic not working"),
+            (OPEN, On, Missing, "No sound"),
+            (OPEN, On, Denied, "No sound"),
+            (OPEN, Missing, Missing, "No mic or sound"),
+            // I can do something about these.
+            (OPEN, Asking, Missing, "Mic needs your OK"),
+            (OPEN, Denied, Missing, "No mic access"),
+            // What I have switched off is no trouble.
+            (MUTED, Asking, On, fine),
+            (MUTED, Denied, On, fine),
+            (MUTED, Missing, Missing, "No sound"),
+            (DEAF, Restricted, Missing, fine),
+            // Unless it can still be on.
+            (OPEN, Stuck, Missing, "Mic may be on"),
+            (MUTED, Stuck, On, "Mic may be on"),
+            (DEAF, Stuck, Stuck, "Mic may be on"),
+            (DEAF, Off, Stuck, "Sound may be on"),
+            (OPEN, Denied, Stuck, "Sound may be on"),
+            // Most of the time it is closed before anybody could read this.
+            (MUTED, Stopping, On, fine),
+            (DEAF, Off, Stopping, fine),
+        ] {
+            let item = strip(&talking(voice, mic, speaker));
+            let case = format!("{voice:?} {mic:?} {speaker:?}");
+            assert_eq!(item.doing, doing, "{case}");
+            assert_eq!(item.silent, doing != fine, "{case}");
+            assert_eq!((item.muted, item.deaf), (voice.muted, voice.deaf), "{case}");
+            assert_eq!(item.stage, "on", "it stays a call that I can end, {case}");
+        }
+    }
+
+    #[test]
+    fn a_microphone_that_closes_slowly_is_mentioned() {
+        for voice in [OPEN, MUTED, DEAF] {
+            let mut calls = talking(voice, Device::Stopping, Device::Stuck);
+            calls.linger(CALL);
+            assert_eq!(strip(&calls).doing, "Closing the mic", "{voice:?}");
+            assert!(calls.end(CALL).is_some());
+            let item = strip(&calls);
+            assert_eq!(
+                (item.stage.as_str(), item.doing.as_str()),
+                ("ending", "Closing the mic")
+            );
+            calls.hear_sound(CALL, Device::Off, Device::Off);
+            assert_eq!(strip(&calls).doing, "Ending");
+        }
+    }
+
+    #[test]
+    fn a_stuck_device_leaves_a_warning_without_buttons() {
+        let (mic, sound) = (
+            "Mic may be on. Restart Damson",
+            "Sound may be on. Restart Damson",
+        );
+        for (heard, doing) in [
+            ((Device::Stuck, Device::Off), mic),
+            ((Device::Stuck, Device::Stuck), mic),
+            ((Device::Off, Device::Stuck), sound),
+            // Only a closed microphone is certain to be off.
+            ((Device::Stopping, Device::Stuck), mic),
+            ((Device::On, Device::Stuck), mic),
+            ((Device::Off, Device::Off), mic),
+        ] {
+            for hang_up in [false, true] {
+                let mut calls = talking(MUTED, heard.0, heard.1);
+                if hang_up {
+                    assert!(calls.end(CALL).is_some());
+                }
+                assert!(calls.hear_end(CALL, CallEnd::DeviceStuck));
+                let item = strip(&calls);
+                assert_eq!(item.doing, doing, "{heard:?}");
+                assert_eq!(item.stage, "ending", "no Close and no Call Again");
+                assert!(item.silent && !item.again);
+            }
+        }
+        // Every other end can be closed.
+        let mut calls = talking(OPEN, Device::Off, Device::Off);
+        assert!(calls.hear_end(CALL, CallEnd::Lost));
+        assert_eq!(strip(&calls).stage, "over");
     }
 
     fn mine(state: Delivery) -> Body {

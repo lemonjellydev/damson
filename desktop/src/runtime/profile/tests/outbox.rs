@@ -35,6 +35,7 @@ impl Profiles {
         book.friends[0].public = remote.public_key().to_vec();
         let (events, rx) = sync_channel(128);
         let out = Output {
+            audio: Default::default(),
             events,
             wake: Box::new(|| {}),
         };
@@ -678,5 +679,79 @@ fn only_a_lost_connection_delays_a_text_and_only_that_text() {
     let _reopened = pair.connect(&mut worker);
     assert!(worker.dispatch(0));
     drop(worker);
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
+fn a_live_call_needs_an_answer_and_hangup_keeps_the_chat() {
+    use crate::link::{CallEnd, CallId, CallPhase};
+    use crate::runtime::audio::{Callback, Microphone};
+    use damson_transport::voice::CallEvent;
+
+    let (pair, book, rx) = Profiles::new();
+    let mut worker = pair.open(Some(book));
+    let mut other = pair.connect(&mut worker);
+    let mut store = Store::create(
+        &pair.root.join("peer"),
+        EncryptedRecords::new(&random().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let id = other.ring(until()).unwrap();
+    let limit = until();
+    let receive = |worker: &mut Worker<'_>| {
+        while !worker.receive(0) {
+            assert!(Instant::now() < limit);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    receive(&mut worker);
+    let call = rx
+        .try_iter()
+        .find_map(|e| match e {
+            Tell::Call(s) if s.phase == CallPhase::Ringing => Some(s.id),
+            _ => None,
+        })
+        .unwrap();
+    assert!(matches!(call, CallId::Theirs(_)));
+    assert!(Microphone::new(pair.out.audio.clone(), call).is_none());
+    worker.command(Ask::AnswerCall(call));
+    assert!(Microphone::new(pair.out.audio.clone(), call).is_none());
+    assert!(
+        matches!(other.next_event(until(),&mut store),Ok(Event::Call(CallEvent::Connected(i))) if i==id)
+    );
+    receive(&mut worker);
+    let mut mic = Microphone::new(pair.out.audio.clone(), call).unwrap();
+    let samples = [71; damson_core::voice::SAMPLES];
+    assert_eq!(mic.heard(&samples), Callback::Complete);
+    assert!(worker.pump_audio());
+    assert!(
+        matches!(other.next_event(until(),&mut store),Ok(Event::Call(CallEvent::Playback(i,block))) if i==id && *block==samples)
+    );
+    let end = Ask::EndCall(call);
+    pair.out.audio.stop_if_needed(&end);
+    assert_eq!(mic.heard(&samples), Callback::Retired);
+    worker.command(end);
+    assert!(
+        rx.try_iter()
+            .any(|e| matches!(e,Tell::CallEnded{call:i,why:CallEnd::Mine} if i==call))
+    );
+    assert!(
+        matches!(other.next_event(until(),&mut store),Ok(Event::Call(CallEvent::Ended(i))) if i==id)
+    );
+    receive(&mut worker);
+    worker.command(send(9, "still here"));
+    assert!(worker.talks[0].sending.is_some());
+    assert_eq!(
+        worker.talks[0].sending,
+        worker.talks[0].queued.front().copied()
+    );
+    assert!(!worker.dispatch(0), "the text is already in flight");
+    assert!(matches!(
+        other.next_event(until(), &mut store),
+        Ok(Event::Received { is_new: true, .. })
+    ));
+    receive(&mut worker);
+    assert!(worker.talks[0].queued.is_empty());
+    drop((worker, store, other));
     fs::remove_dir_all(pair.root).unwrap();
 }

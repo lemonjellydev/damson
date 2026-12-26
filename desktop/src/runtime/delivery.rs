@@ -471,7 +471,10 @@ impl Worker<'_> {
 
     pub(super) fn receive(&mut self, i: usize) -> bool {
         let chat = ChatId(i as u64);
-        // A 16 KiB piece can span many polls. The session keeps the first
+        if !self.check_call(i) {
+            return true;
+        }
+        // A file piece can span many polls. The session keeps the first
         // deadline, so later traffic cannot keep an incomplete frame alive.
         let limit = if self.talks[i].files.queued_bytes() {
             Instant::now() + Duration::from_secs(12)
@@ -495,6 +498,7 @@ impl Worker<'_> {
                 self.talks[i].queued.retain(|pending| *pending != key);
                 self.refresh(chat, Key::Outgoing(key), false);
             }
+            Ok(Some(Event::Call(e))) => self.audio(chat, e),
             Ok(Some(Event::File(event))) => self.file_event(chat, event),
             Ok(Some(Event::IgnoredReceipt)) => {}
             Err(ReceiveError::Closed(_)) => self.disconnect(i),
@@ -529,6 +533,7 @@ impl Worker<'_> {
     }
 
     pub(super) fn disconnect(&mut self, i: usize) {
+        self.close_audio(ChatId(i as u64));
         let t = &mut self.talks[i];
         t.listener = None;
         t.dial = None;

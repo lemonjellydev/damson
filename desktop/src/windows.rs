@@ -105,6 +105,23 @@ impl App {
         }
     }
 
+    /// The strip for a call came or went. A shelf that stands alone has no room for it, so it grows
+    /// upward, away from the chat below it.
+    pub fn make_room(&self, more: f32) {
+        let window = self.main.window();
+        if more == 0.0 || self.place == Place::Inside || self.side() != Side::Below {
+            return;
+        }
+        let more = (more * window.scale_factor()).round() as i32;
+        let now = rect(window);
+        let to = Rect {
+            y: now.y - more,
+            h: now.h + more,
+            ..now
+        };
+        place(window, self.screen().map_or(to, |s| dock::on_screen(to, s)));
+    }
+
     fn screen(&self) -> Option<Rect> {
         let screen = self.main.window().with_winit_window(|w| {
             let screen = w.current_monitor().or_else(|| w.primary_monitor())?;

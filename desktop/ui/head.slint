@@ -49,6 +49,7 @@ export component Head inherits Rectangle {
         width: self.preferred-width;
         height: 28px;
         spacing: 3px;
+        if root.person: GlyphButton { glyph: "phone"; label: "Call"; faded: !Talk.can-call; clicked => { Talk.do("Call"); } }
         if root.person: GlyphButton { glyph: "search"; label: "Search"; clicked => { Lookup.begin(); } }
         if root.person: more := GlyphButton {
             glyph: "more"; label: "More";

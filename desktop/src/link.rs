@@ -65,6 +65,92 @@ pub struct Ticket(pub u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RequestId(pub u64);
 
+/// Names one call for as long as the program runs, so no order can reach a later one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CallId {
+    /// I called, with this ticket.
+    Mine(Ticket),
+    /// The friend called. Core counts these.
+    Theirs(u64),
+}
+
+/// My two switches in a call. The microphone is open only while both are off, so switching `deaf`
+/// off brings back what `muted` says.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Voice {
+    pub muted: bool,
+    /// Silences the friend and my microphone.
+    pub deaf: bool,
+}
+
+/// There is no audio in either direction before `Connecting`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CallPhase {
+    /// I called. The friend hasn't answered.
+    Calling,
+    /// The friend called. I haven't answered.
+    Ringing,
+    /// Both of us agreed.
+    Connecting,
+    Talking,
+}
+
+/// A call as it is right now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CallState {
+    pub id: CallId,
+    pub chat: ChatId,
+    pub phase: CallPhase,
+    /// What is in effect, not what was asked for.
+    pub voice: Voice,
+}
+
+/// What the microphone or the speaker really does in a call, whatever the switches say.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Device {
+    /// Closed, and the system has confirmed it.
+    #[default]
+    Off,
+    /// The system is asking me about the microphone. The friend can't hear me yet.
+    #[cfg(any(test, target_os = "macos"))]
+    Asking,
+    Opening,
+    /// It runs, and the system has come back for sound since. That doesn't mean that anybody hears
+    /// something.
+    On,
+    /// The system doesn't let Damson use it. I can change that in its settings.
+    Denied,
+    /// The system doesn't let Damson use it, and I can't change that.
+    Restricted,
+    /// There is none, or it is busy or broken.
+    Missing,
+    /// No sound passes anymore, but the system hasn't confirmed yet that it is closed.
+    Stopping,
+    /// Closing it failed or took too long, so it can still be on.
+    Stuck,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CallEnd {
+    /// I ended it, also by going offline, by removing or blocking the friend, or by quitting.
+    Mine,
+    /// The friend hung up.
+    Theirs,
+    /// The friend stopped calling before I answered.
+    Missed,
+    /// The friend declined or is in another call. They don't tell me which.
+    Declined,
+    NoAnswer,
+    /// We called each other at the same time.
+    Crossed,
+    NotConnected,
+    /// The connection broke.
+    Lost,
+    /// A device couldn't be closed. The last `Tell::Sound` says which one. There is no other call
+    /// before a restart.
+    DeviceStuck,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Profile {
     pub id: ProfileId,
@@ -455,6 +541,19 @@ pub enum Ask {
         request: RequestId,
         accept: bool,
     },
+    /// Calls this friend. The call is `CallId::Mine(ticket)` from here on.
+    Call {
+        chat: ChatId,
+        ticket: Ticket,
+    },
+    /// Only while it rings. An order with a call that is over changes nothing.
+    AnswerCall(CallId),
+    /// Cancels, declines or hangs up, in every phase.
+    EndCall(CallId),
+    SetVoice {
+        call: CallId,
+        voice: Voice,
+    },
     /// Asks for my value, which the friend enters on their side.
     Compare(ChatId),
     /// The value that the friend read out, without spaces. It differs from mine.
@@ -602,6 +701,20 @@ pub enum Tell {
     Joined {
         ticket: Ticket,
         result: Result<ChatId, CodeProblem>,
+    },
+    /// After every change to a call, and after every `SetVoice` for it.
+    Call(CallState),
+    /// After every change to a device, until the call has ended.
+    Sound {
+        call: CallId,
+        mic: Device,
+        speaker: Device,
+    },
+    /// Once for each call, also if it never started. Nothing about it follows. After a call with
+    /// sound it waits until the devices are closed.
+    CallEnded {
+        call: CallId,
+        why: CallEnd,
     },
     /// My value for this friend.
     Comparison {

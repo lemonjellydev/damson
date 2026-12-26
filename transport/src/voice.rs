@@ -1,0 +1,480 @@
+//! A call belongs only to its authenticated connection. No invitation, sample
+//! or call state goes to disk or to an offline retry queue.
+use super::{Frame, Role, Session};
+use damson_core::voice::{Packet, Samples};
+use std::io;
+use std::time::{Duration, Instant};
+const LIVE_WAIT: Duration = Duration::from_secs(30);
+// The recipient's ring begins after transmission. Allow the answer and
+// the following start to travel without extending the local answer button.
+const TRAVEL: Duration = Duration::from_secs(5);
+const REFRESH: Duration = Duration::from_secs(1);
+pub const SILENCE_LIMIT: Duration = Duration::from_secs(6);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct CallId(u128);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn replay_and_cross_direction_offer_are_refused() {
+        let mut v = Calls::new(Role::Client);
+        let now = Instant::now();
+        assert!(v.receive(1, Packet::Ring, now).is_err());
+        assert!(v.receive(4, Packet::Ring, now).is_err());
+        assert!(matches!(
+            v.receive(2, Packet::Ring, now),
+            Ok((CallEvent::Incoming(_), None))
+        ));
+        assert!(v.receive(2, Packet::Ring, now).is_err());
+        assert!(matches!(
+            v.receive(2, Packet::End, now),
+            Ok((CallEvent::Ended(_), Some(Packet::Ended)))
+        ));
+        assert!(v.receive(2, Packet::Ring, now).is_err());
+    }
+    #[test]
+    fn late_answer_is_ended_instead_of_starting_the_microphone() {
+        let mut v = Calls::new(Role::Server);
+        let now = Instant::now();
+        let (wire, id) = v.begin(now).unwrap();
+        assert!(
+            matches!(v.receive(wire,Packet::Answer,now+LIVE_WAIT+TRAVEL),Ok((CallEvent::NoAnswer(i),Some(Packet::End))) if i==id)
+        );
+        assert!(v.active(id).is_err());
+    }
+    #[test]
+    fn ring_and_answer_have_separate_travel_allowances() {
+        let mut v = Calls::new(Role::Client);
+        let now = Instant::now();
+        let (wire, id) = v.begin(now).unwrap();
+        assert!(
+            matches!(v.receive(wire,Packet::Answer,now+LIVE_WAIT+FRAME),Ok((CallEvent::Connected(token),Some(Packet::Start))) if token==id)
+        );
+        let next = now + LIVE_WAIT + 2 * FRAME;
+        assert!(
+            matches!(v.receive(wire,Packet::Pulse,next),Ok((CallEvent::Pulse(_,when),None)) if when==next+SILENCE_LIMIT)
+        );
+        assert!(matches!(
+            v.receive(wire, Packet::Pulse, next + SILENCE_LIMIT),
+            Ok((CallEvent::Ignored, None))
+        ));
+        assert_eq!(v.active(id).unwrap().deadline, next + SILENCE_LIMIT);
+        assert!(v.receive(wire, Packet::NoAnswer, next).is_err());
+    }
+    #[test]
+    fn delayed_confirmations_use_bounded_space_and_cannot_end_the_next_call() {
+        let mut v = Calls::new(Role::Client);
+        let now = Instant::now();
+        let mut earlier = vec![];
+        for _ in 0..3 {
+            let (wire, id) = v.begin(now).unwrap();
+            assert!(v.receive(wire, Packet::Pulse, now).is_err());
+            v.active(id).unwrap().close();
+            earlier.push(wire);
+        }
+        assert!(matches!(v.begin(now),Err(e) if e.kind()==io::ErrorKind::WouldBlock));
+        assert!(matches!(
+            v.receive(earlier[1], Packet::Ended, now),
+            Ok((CallEvent::Ignored, None))
+        ));
+        let (wire, id) = v.begin(now).unwrap();
+        for old in [earlier[0], earlier[2]] {
+            assert!(matches!(
+                v.receive(old, Packet::End, now),
+                Ok((CallEvent::Ignored, Some(Packet::Ended)))
+            ));
+            assert!(matches!(
+                v.receive(old, Packet::Ended, now),
+                Ok((CallEvent::Ignored, None))
+            ));
+        }
+        assert!(
+            matches!(v.receive(wire,Packet::NoAnswer,now),Ok((CallEvent::NoAnswer(token),Some(Packet::Ended))) if token==id)
+        );
+        assert!(v.active(id).is_err());
+    }
+    #[test]
+    fn incoming_burst_is_bounded_and_new_media_recovers() {
+        let now = Instant::now();
+        let mut c = Call::new(1, Phase::Active, now).unwrap();
+        let samples = || Box::new([0; damson_core::voice::SAMPLES]);
+        for n in 0..22 {
+            let event = c.audio(n, samples(), now).unwrap();
+            assert_eq!(matches!(event, CallEvent::Playback(..)), n < 20);
+        }
+        assert!(matches!(
+            c.audio(22, samples(), now + FRAME),
+            Ok(CallEvent::Playback(..))
+        ));
+        assert!(c.audio(22, samples(), now + FRAME).is_err());
+    }
+}
+impl CallId {
+    fn new() -> io::Result<Self> {
+        let mut bytes = [0; 16];
+        aws_lc_rs::rand::fill(&mut bytes).map_err(|_| io::ErrorKind::Other)?;
+        Ok(Self(u128::from_be_bytes(bytes)))
+    }
+}
+#[derive(Eq, PartialEq)]
+pub enum CallEvent {
+    Incoming(CallId),
+    Crossed(CallId),
+    Connected(CallId),
+    Ended(CallId),
+    NoAnswer(CallId),
+    Pulse(CallId, Instant),
+    Playback(CallId, Samples),
+    Ignored,
+}
+impl std::fmt::Debug for CallEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CallEvent")
+    }
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Controls {
+    muted: bool,
+    deafened: bool,
+}
+impl Controls {
+    pub fn muted(self) -> bool {
+        self.muted || self.deafened
+    }
+    pub fn deafened(self) -> bool {
+        self.deafened
+    }
+    pub fn mute(&mut self, muted: bool) {
+        if !self.deafened {
+            self.muted = muted
+        }
+    }
+    pub fn deafen(&mut self, deafened: bool) {
+        self.deafened = deafened;
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Phase {
+    Offering,
+    Ringing,
+    Answering,
+    Active,
+}
+struct Call {
+    token: CallId,
+    wire: u128,
+    phase: Phase,
+    closing: bool,
+    deadline: Instant,
+    refresh: Instant,
+    settings: Controls,
+    sent: u32,
+    received: u32,
+    credit: Duration,
+    last: Instant,
+}
+fn denied() -> io::Error {
+    io::ErrorKind::InvalidInput.into()
+}
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+const BURST: Duration = Duration::from_millis(400);
+const FRAME: Duration = Duration::from_millis(20);
+impl Call {
+    fn new(wire: u128, phase: Phase, now: Instant) -> io::Result<Self> {
+        Ok(Self {
+            wire,
+            token: CallId::new()?,
+            phase,
+            closing: false,
+            deadline: now + LIVE_WAIT,
+            refresh: now + REFRESH,
+            settings: Controls::default(),
+            sent: 0,
+            received: 0,
+            credit: BURST,
+            last: now,
+        })
+    }
+    fn close(&mut self) {
+        self.closing = true;
+    }
+    fn activate(&mut self, now: Instant) {
+        self.phase = Phase::Active;
+        self.deadline = now + SILENCE_LIMIT;
+        self.refresh = now + REFRESH;
+    }
+    fn audio(&mut self, sequence: u32, samples: Samples, now: Instant) -> io::Result<CallEvent> {
+        if self.phase != Phase::Active || sequence != self.received {
+            return Err(invalid());
+        }
+        self.received = self.received.checked_add(1).ok_or_else(invalid)?;
+        self.credit = self
+            .credit
+            .saturating_add(now.saturating_duration_since(self.last))
+            .min(BURST);
+        self.last = now;
+        if self.closing || self.settings.deafened() || self.credit < FRAME {
+            return Ok(CallEvent::Ignored);
+        }
+        self.credit -= FRAME;
+        Ok(CallEvent::Playback(self.token, samples))
+    }
+}
+// A crossed offer can be refused without confusing its Ended response
+// with the user's own cancellation. Each side can have one outstanding offer.
+pub(super) struct Calls {
+    // Two extra slots accept the last in-flight packets and acknowledgments
+    // of ended calls. A delayed acknowledgment cannot suspend chat.
+    slots: [Option<Call>; 4],
+    next: [u128; 2],
+    rings: std::collections::VecDeque<Instant>,
+}
+impl Calls {
+    pub(super) fn new(role: Role) -> Self {
+        Self {
+            slots: [None, None, None, None],
+            next: if matches!(role, Role::Client) {
+                [1, 2]
+            } else {
+                [2, 1]
+            },
+            rings: Default::default(),
+        }
+    }
+    pub(super) fn connected(&self) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|c| c.phase == Phase::Active && !c.closing)
+    }
+    fn active(&mut self, id: CallId) -> io::Result<&mut Call> {
+        self.slots
+            .iter_mut()
+            .flatten()
+            .find(|c| c.token == id && !c.closing)
+            .ok_or_else(denied)
+    }
+    fn make_room(&mut self, side: usize) -> bool {
+        let Some(old) = self.slots[side].as_ref() else {
+            return true;
+        };
+        if !old.closing {
+            return false;
+        }
+        let (live, retired) = self.slots.split_at_mut(2);
+        let Some(free) = retired.iter_mut().find(|s| s.is_none()) else {
+            return false;
+        };
+        *free = live[side].take();
+        true
+    }
+    fn begin(&mut self, now: Instant) -> io::Result<(u128, CallId)> {
+        if self.slots.iter().flatten().any(|c| !c.closing) || !self.make_room(0) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let wire = self.next[0];
+        let mut call = Call::new(wire, Phase::Offering, now)?;
+        call.deadline += TRAVEL;
+        let token = call.token;
+        self.next[0] = wire.checked_add(2).ok_or_else(denied)?;
+        self.slots[0] = Some(call);
+        Ok((wire, token))
+    }
+    fn receive(
+        &mut self,
+        wire: u128,
+        packet: Packet,
+        now: Instant,
+    ) -> io::Result<(CallEvent, Option<Packet>)> {
+        use CallEvent::*;
+        use Packet as P;
+        if matches!(packet, P::Ring) {
+            if wire != self.next[1] || !self.make_room(1) {
+                return Err(invalid());
+            }
+            self.next[1] = wire.checked_add(2).ok_or_else(invalid)?;
+            let mut call = Call::new(wire, Phase::Ringing, now)?;
+            while self
+                .rings
+                .front()
+                .is_some_and(|&t| now.saturating_duration_since(t) >= LIVE_WAIT)
+            {
+                self.rings.pop_front();
+            }
+            let reply =
+                if self.slots[0].as_ref().is_some_and(|c| !c.closing) || self.rings.len() >= 4 {
+                    call.close();
+                    let event = match &self.slots[0] {
+                        Some(m) if m.phase == Phase::Offering && !m.closing => Crossed(m.token),
+                        _ => Ignored,
+                    };
+                    (event, Some(P::End))
+                } else {
+                    self.rings.push_back(now);
+                    (Incoming(call.token), None)
+                };
+            self.slots[1] = Some(call);
+            return Ok(reply);
+        }
+        let slot = self
+            .slots
+            .iter_mut()
+            .find(|s| s.as_ref().is_some_and(|c| c.wire == wire))
+            .ok_or_else(invalid)?;
+        let c = slot.as_mut().unwrap();
+        let event = match packet {
+            P::NoAnswer if c.phase != Phase::Offering => return Err(invalid()),
+            P::End | P::NoAnswer => {
+                let event = if c.closing {
+                    Ignored
+                } else {
+                    let id = c.token;
+                    *slot = None;
+                    if matches!(packet, P::NoAnswer) {
+                        NoAnswer(id)
+                    } else {
+                        Ended(id)
+                    }
+                };
+                (event, Some(P::Ended))
+            }
+            P::Ended if c.closing => {
+                *slot = None;
+                (Ignored, None)
+            }
+            P::Answer if c.phase == Phase::Offering => {
+                if c.closing {
+                    (Ignored, None)
+                } else if c.deadline <= now {
+                    c.close();
+                    (NoAnswer(c.token), Some(P::End))
+                } else {
+                    c.activate(now);
+                    (Connected(c.token), Some(P::Start))
+                }
+            }
+            P::Start if c.phase == Phase::Answering => {
+                c.phase = Phase::Active;
+                if c.closing {
+                    (Ignored, None)
+                } else if c.deadline <= now {
+                    c.close();
+                    (Ended(c.token), Some(P::End))
+                } else {
+                    c.activate(now);
+                    (Connected(c.token), None)
+                }
+            }
+            P::Pulse if c.phase == Phase::Active => {
+                if !c.closing && now < c.deadline {
+                    c.deadline = now + SILENCE_LIMIT;
+                    (Pulse(c.token, c.deadline), None)
+                } else {
+                    (Ignored, None)
+                }
+            }
+            P::Audio { sequence, samples } => (c.audio(sequence, samples, now)?, None),
+            _ => return Err(invalid()),
+        };
+        Ok(event)
+    }
+}
+impl Session {
+    fn calls(&mut self) -> io::Result<&mut Calls> {
+        if self.link.is_none() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        self.calls
+            .as_mut()
+            .ok_or_else(|| io::ErrorKind::Unsupported.into())
+    }
+    fn voice_packet(&mut self, id: u128, packet: Packet, until: Instant) -> io::Result<()> {
+        self.write(Frame::Call { id, packet }, self.pending.limit(until))
+    }
+    pub(super) fn receive_voice(
+        &mut self,
+        id: u128,
+        packet: Packet,
+        until: Instant,
+    ) -> io::Result<CallEvent> {
+        let (event, response) = self.calls()?.receive(id, packet, Instant::now())?;
+        if let Some(reply) = response {
+            self.voice_packet(id, reply, until)?;
+        }
+        Ok(event)
+    }
+    pub fn ring(&mut self, until: Instant) -> io::Result<CallId> {
+        let (wire, token) = self.calls()?.begin(Instant::now())?;
+        self.voice_packet(wire, Packet::Ring, until)?;
+        Ok(token)
+    }
+    pub fn answer(&mut self, id: CallId, until: Instant) -> io::Result<()> {
+        let c = self.calls()?.active(id)?;
+        if c.phase != Phase::Ringing || Instant::now() >= c.deadline {
+            return Err(denied());
+        }
+        c.phase = Phase::Answering;
+        c.deadline = Instant::now() + 2 * TRAVEL;
+        let wire = c.wire;
+        self.voice_packet(wire, Packet::Answer, until)
+    }
+    pub fn hang_up(&mut self, id: CallId, until: Instant) -> io::Result<()> {
+        let c = self.calls()?.active(id)?;
+        let wire = c.wire;
+        c.close();
+        self.voice_packet(wire, Packet::End, until)
+    }
+    pub fn control(&mut self, id: CallId) -> io::Result<&mut Controls> {
+        Ok(&mut self.calls()?.active(id)?.settings)
+    }
+    pub fn voice(&mut self, id: CallId, samples: Samples, until: Instant) -> io::Result<bool> {
+        let c = self.calls()?.active(id)?;
+        if c.phase != Phase::Active {
+            return Err(denied());
+        }
+        if c.settings.muted() {
+            return Ok(false);
+        }
+        let sequence = c.sent;
+        c.sent = c.sent.checked_add(1).ok_or_else(denied)?;
+        let wire = c.wire;
+        self.voice_packet(wire, Packet::Audio { sequence, samples }, until)?;
+        Ok(true)
+    }
+    pub fn expire_call(&mut self, until: Instant) -> io::Result<Option<CallId>> {
+        let now = Instant::now();
+        if self.calls.is_none() {
+            return Ok(None);
+        }
+        let Some(c) = self
+            .calls()?
+            .slots
+            .iter_mut()
+            .flatten()
+            .find(|c| !c.closing)
+        else {
+            return Ok(None);
+        };
+        let wire = c.wire;
+        if now >= c.deadline {
+            let id = c.token;
+            let response = if c.phase == Phase::Ringing {
+                Packet::NoAnswer
+            } else {
+                Packet::End
+            };
+            c.close();
+            self.voice_packet(wire, response, until)?;
+            return Ok(Some(id));
+        }
+        if c.phase == Phase::Active && now >= c.refresh {
+            c.refresh = now + REFRESH;
+            self.voice_packet(wire, Packet::Pulse, until)?;
+        }
+        Ok(None)
+    }
+}

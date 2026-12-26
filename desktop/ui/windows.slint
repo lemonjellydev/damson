@@ -1,13 +1,13 @@
 // The list of chats in its two layouts, and the two windows.
 import "../fonts/Scada-Regular.ttf";
 import "../fonts/Scada-Bold.ttf";
-import { About, Art, ChatItem, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, Skin, Start, Talk, Tip } from "shared.slint";
+import { About, Art, Call, CallItem, ChatItem, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, Skin, Start, Talk, Tip } from "shared.slint";
 import { Band, Field, GlyphButton, Label, MenuLayer, Portrait, ThinBar } from "parts.slint";
 import { Pane } from "chat.slint";
 import { PersonLayer } from "person.slint";
 import { Parts, StartPage } from "pages.slint";
 
-export { About, Art, ChatItem, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, Skin, Start, Talk, Tip }
+export { About, Art, Call, CallItem, ChatItem, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, Skin, Start, Talk, Tip }
 
 component Pick inherits Rectangle {
     in property <ChatItem> item;
@@ -138,6 +138,50 @@ component Finder inherits HorizontalLayout {
     GlyphButton { glyph: "add"; label: "Add Friend"; on: Talk.page == "add"; clicked => { root.add(); } }
 }
 
+// The call, whatever chat or page is open. Each call has a strip of its own, so a button that is held
+// down never acts on the next one.
+component CallStrip inherits Rectangle {
+    in property <CallItem> call;
+    in property <bool> narrow;
+    function do(what: string) { Call.do(root.call.id, what); }
+    private property <bool> two-rows: root.narrow && call.stage == "on";
+    Rectangle { y: 0px; height: 1px; background: Skin.line; }
+    visit := TouchArea {
+        x: 3px; y: 3px; width: root.narrow ? parent.width - 6px : start.x - 6px; height: root.narrow ? 40px : 42px;
+        clicked => { root.do("Show"); }
+        // A narrow strip has no room for words.
+        changed has-hover => {
+            if self.has-hover && root.narrow { Tip.show(self.accessible-label, root.absolute-position.x + root.width / 2, root.absolute-position.y - 26px); }
+            else if Tip.text == self.accessible-label { Tip.text = ""; }
+        }
+        accessible-role: button;
+        accessible-label: call.name + ": " + call.doing;
+        accessible-action-default => { self.clicked(); }
+        Rectangle { border-radius: 4px; background: visit.has-hover ? Skin.touch : transparent; }
+    }
+    Portrait { x: root.narrow ? round((parent.width - 36px) / 2px) * 1px : 11px; y: 6px; width: 36px; height: 36px; initial: call.initial; state: call.state; }
+    if !root.narrow: Label { x: 57px; y: 7px; height: 19px; width: start.x - 61px; text: call.name; color: Skin.text; font-size: 15px; font-weight: 700; overflow: elide; }
+    if !root.narrow: Label { x: 57px; y: 25px; height: 14px; width: start.x - 61px; text: call.doing; font-size: 11px; color: call.silent ? Skin.dim : Skin.play; overflow: elide; }
+    // What starts or changes something, and after it what ends the call.
+    start := HorizontalLayout {
+        x: !root.narrow ? stop.x - self.width : root.two-rows ? round((parent.width - self.width) / 2px) * 1px : stop.x - self.width;
+        y: root.narrow ? 46px : 10px;
+        width: self.preferred-width; height: 28px;
+        if call.stage == "asks": GlyphButton { above: true; glyph: "phone"; label: "Answer"; ink: Skin.play; faded: !call.ready; clicked => { root.do("Answer"); } }
+        if call.stage == "on": GlyphButton { above: true; glyph: "mic"; label: call.muted ? "Unmute" : "Mute"; struck: call.muted || call.deaf; faded: call.deaf; clicked => { root.do("Mute"); } }
+        if call.stage == "on": GlyphButton { above: true; glyph: "headset"; label: call.deaf ? "Undeafen" : "Deafen"; struck: call.deaf; clicked => { root.do("Deafen"); } }
+        if call.stage == "over": GlyphButton { above: true; glyph: "phone"; label: "Call Again"; faded: !call.ready || !call.again; clicked => { root.do("Call Again"); } }
+    }
+    stop := HorizontalLayout {
+        x: !root.narrow ? parent.width - self.width - 6px : root.two-rows ? round((parent.width - self.width) / 2px) * 1px : round((parent.width - self.width + start.width) / 2px) * 1px;
+        y: root.two-rows ? 74px : start.y;
+        width: self.preferred-width; height: 28px;
+        if call.stage == "asks": GlyphButton { above: true; glyph: "hangup"; label: "Decline"; ink: Skin.stop; faded: !call.ready; clicked => { root.do("End"); } }
+        if call.stage == "calling" || call.stage == "starting" || call.stage == "on": GlyphButton { above: true; glyph: "hangup"; label: call.stage == "calling" ? "Cancel" : "Hang Up"; ink: Skin.stop; clicked => { root.do("End"); } }
+        if call.stage == "over": GlyphButton { above: true; glyph: "close"; label: "Close"; clicked => { root.do("Close"); } }
+    }
+}
+
 // Friends stand on a shelf above the conversation.
 component Shelf inherits Rectangle {
     in property <[ChatItem]> chats;
@@ -218,7 +262,9 @@ export component MainWindow inherits Window {
     callback add();
     callback settings();
     // Room for the friends, including the frame. The window keeps this much when the chat splits off.
-    out property <length> keep: root.layout == 2 ? 133px : root.wide;
+    out property <length> keep: root.layout == 2 ? 133px + root.call : root.wide;
+    // Height of the strip for a call.
+    out property <length> call: Call.now.length == 0 ? 0px : !root.narrow || root.layout == 2 ? 48px : Call.now[0].stage == "on" ? 108px : 80px;
     private property <length> block: root.width < 600px ? 190px : 250px;
     callback sort(string);
     callback friend(string, string);
@@ -250,7 +296,7 @@ export component MainWindow inherits Window {
     preferred-width: 860px;
     preferred-height: 620px;
     min-width: 220px;
-    min-height: 134px;
+    min-height: 134px + root.call;
     default-font-family: "Scada";
     default-font-size: 12px;
 
@@ -272,11 +318,11 @@ export component MainWindow inherits Window {
         }
 
         if !Start.open && root.joined && root.layout == 1: Rectangle { x: root.side; y: 28px; width: 1px; height: parent.height - 28px; background: Skin.line; }
-        if !Start.open && root.joined && root.layout == 2: Rectangle { y: 131px; height: 1px; background: Skin.line; }
+        if !Start.open && root.joined && root.layout == 2: Rectangle { y: 131px + root.call; height: 1px; background: Skin.line; }
         if !Start.open: keys := FocusScope {
             x: 0px; y: 28px;
             width: root.layout == 2 ? parent.width : root.side;
-            height: root.layout == 2 ? 104px : parent.height - 28px;
+            height: root.layout == 2 ? 104px + root.call : parent.height - 28px;
             key-pressed(event) => {
                 if event.text == Key.UpArrow || event.text == Key.LeftArrow { root.step(-1); return accept; }
                 if event.text == Key.DownArrow || event.text == Key.RightArrow { root.step(1); return accept; }
@@ -285,15 +331,20 @@ export component MainWindow inherits Window {
             if root.layout == 1 && !root.narrow && !root.parts: Finder { x: 7px; y: 9px; width: parent.width - 13px; order: root.order; orders: root.orders; search(text) => { root.search(text); } add => { root.add(); } }
             if root.layout == 1 && root.narrow && !root.parts: GlyphButton { x: 16px; y: 9px; glyph: "add"; label: "Add Friend"; on: Talk.page == "add"; clicked => { root.add(); } }
             if root.layout == 1 && root.parts: Parts {
-                x: 0px; y: 4px; width: parent.width + 1px; height: parent.height - self.y - me.height;
+                x: 0px; y: 4px; width: parent.width + 1px; height: parent.height - self.y - me.height - root.call;
                 bare: root.narrow;
             }
             if root.layout == 1 && !root.parts: Column {
                 x: 0px; y: 46px;
                 width: parent.width + 1px;
-                height: parent.height - self.y - me.height;
+                height: parent.height - self.y - me.height - root.call;
                 chats: root.chats; selected: root.selected; narrow: root.narrow; searching: root.searching;
                 pick(id) => { keys.focus(); root.pick(id); }
+            }
+            for call in Call.now: CallStrip {
+                x: 0px; y: root.layout == 2 ? 104px : parent.height - me.height - root.call;
+                width: parent.width; height: root.call;
+                call: call; narrow: root.narrow && root.layout == 1;
             }
             me := Me {
                 x: root.layout == 2 ? parent.width - self.width : 0px; y: root.layout == 2 ? 2px : parent.height - self.height;
@@ -312,7 +363,7 @@ export component MainWindow inherits Window {
 
         if !Start.open && root.joined: Pane {
             x: root.layout == 2 ? 0px : root.side + 1px;
-            y: root.layout == 2 ? 132px : 28px;
+            y: root.layout == 2 ? 132px + root.call : 28px;
             width: parent.width - self.x;
             height: parent.height - self.y;
         }

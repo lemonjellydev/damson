@@ -641,7 +641,7 @@ mod tests {
 
         fn save(&self, name: &str, bytes: &[u8]) -> Result<String, Problem> {
             let mut saving = self.start(name, bytes.len())?;
-            for piece in bytes.chunks(16 * 1024) {
+            for piece in bytes.chunks(damson_core::file::CHUNK_BYTES) {
                 saving.write(piece)?;
             }
             saving.finish()
