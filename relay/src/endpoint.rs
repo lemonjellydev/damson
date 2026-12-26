@@ -94,15 +94,10 @@ pub(super) struct Managed(Arc<Guard>);
 impl Pool {
     pub(super) async fn bind(
         self: &Arc<Self>,
+        permit: OwnedSemaphorePermit,
         url: &RelayUrl,
         to: Option<EndpointId>,
     ) -> io::Result<(Managed, mpsc::Receiver<Incoming>)> {
-        self.check()?;
-        let permit = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| io::ErrorKind::WouldBlock)?;
         self.check()?;
         let mut config = iroh::NetReportConfig::default();
         config.captive_portal_check = false;

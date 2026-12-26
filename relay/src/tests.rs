@@ -1,5 +1,8 @@
 use super::*;
+use damson_transport::pairing::{MAX_CODE_BYTES, RelayCode};
+use std::net::TcpListener;
 use tokio::runtime::{Builder, Runtime};
+use tokio::time::{sleep, timeout};
 
 fn runtime() -> Runtime {
     Builder::new_multi_thread()
@@ -142,5 +145,144 @@ fn validate_every_candidate_and_deadline_before_registration() {
         c.close(end).await.unwrap();
         let closed = c.listen_pair(&[1, 2], end).await.err().unwrap();
         assert_eq!(closed.kind(), ErrorKind::ConnectionAborted);
+    });
+}
+
+/// Operators that never answer. The system still completes a TCP handshake,
+/// so any contact stays visible in the accept queue.
+fn silent_operators() -> [TcpListener; 4] {
+    std::array::from_fn(|_| {
+        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket
+    })
+}
+
+fn contacted(operators: &[TcpListener]) -> bool {
+    operators.iter().any(|socket| socket.accept().is_ok())
+}
+
+fn connector(rt: &Runtime, limit: u16, operators: &[TcpListener]) -> Connector {
+    let list = operators
+        .iter()
+        .zip(1..)
+        .map(|(socket, number)| (number, url(socket.local_addr().unwrap().port())));
+    Connector::new(rt.handle().clone(), limit, list).unwrap()
+}
+
+/// Route selection reads only the version, operator numbers and endpoints.
+fn invitation(c: &Connector) -> RelayCode {
+    let routes = [route(1), route(2)];
+    let mut bytes = vec![0; MAX_CODE_BYTES / 2 - 64];
+    bytes[..3].copy_from_slice(&[8, 1, 2]);
+    bytes.extend(routes.iter().flat_map(|r| r.endpoint));
+    let text: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    RelayCode::parse(&text, |r| c.approves(r)).unwrap()
+}
+
+fn kind<T>(result: io::Result<T>) -> ErrorKind {
+    result.err().unwrap().kind()
+}
+
+#[test]
+fn a_temporary_shortage_contacts_no_operator() {
+    let rt = runtime();
+    let operators = silent_operators();
+    let c = connector(&rt, 4, &operators);
+    let code = invitation(&c);
+    let free = || c.pool.slots.available_permits();
+    rt.block_on(async {
+        let end = Instant::now() + Duration::from_secs(10);
+        // Two free slots would start a pair but not replace a failed half.
+        let held = c.pool.reserve(2).unwrap();
+        let result = c.listen_pair(&[1, 2, 3, 4], end).await;
+        assert_eq!(kind(result), ErrorKind::WouldBlock);
+        assert_eq!(free(), 2);
+        let last = c.pool.reserve(1).unwrap();
+        assert_eq!(
+            kind(c.listen_pair(&[1, 2], end).await),
+            ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            kind(c.probe_invitation(&code, end).await),
+            ErrorKind::WouldBlock
+        );
+        assert_eq!(free(), 1);
+        // A started endpoint first connects after about 200 ms.
+        sleep(Duration::from_millis(500)).await;
+        assert!(!contacted(&operators));
+
+        // The same request reaches the operators once the slots are back.
+        drop((held, last));
+        let end = Instant::now() + Duration::from_secs(2);
+        let result = c.listen_pair(&[1, 2, 3, 4], end).await;
+        assert_eq!(kind(result), ErrorKind::TimedOut);
+        assert!(contacted(&operators));
+        c.close(Instant::now() + Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(free(), 4);
+    });
+}
+
+#[test]
+fn a_pool_below_the_required_slots_is_never_temporary() {
+    let rt = runtime();
+    let operators = silent_operators();
+    let (small, single) = (connector(&rt, 3, &operators), connector(&rt, 1, &operators));
+    let code = invitation(&single);
+    rt.block_on(async {
+        let end = Instant::now() + Duration::from_secs(1);
+        let held = small.pool.reserve(3).unwrap();
+        let result = small.listen_pair(&[1, 2, 3, 4], end).await;
+        assert_eq!(kind(result), ErrorKind::InvalidInput);
+        let result = small.listen_pair(&[1, 2, 3], end).await;
+        assert_eq!(kind(result), ErrorKind::WouldBlock);
+        drop(held);
+        let result = small.listen_pair(&[1, 2, 3, 4], end).await;
+        assert_eq!(kind(result), ErrorKind::InvalidInput);
+        let result = single.probe_invitation(&code, end).await;
+        assert_eq!(kind(result), ErrorKind::InvalidInput);
+
+        // Policy and deadline errors take precedence over capacity.
+        let result = single.listen_pair(&[1, 5], end).await;
+        assert_eq!(kind(result), ErrorKind::PermissionDenied);
+        let now = Instant::now();
+        assert_eq!(
+            kind(single.listen_pair(&[1, 2], now).await),
+            ErrorKind::TimedOut
+        );
+        assert_eq!(
+            kind(single.probe_invitation(&code, now).await),
+            ErrorKind::TimedOut
+        );
+        assert_eq!(small.pool.slots.available_permits(), 3);
+        assert_eq!(single.pool.slots.available_permits(), 1);
+    });
+}
+
+#[test]
+fn canceling_a_pair_returns_its_unused_slots_at_once() {
+    let rt = runtime();
+    let operators = silent_operators();
+    let c = connector(&rt, 5, &operators);
+    let free = || c.pool.slots.available_permits();
+    rt.block_on(async {
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut pair = Box::pin(c.listen_pair(&[1, 2, 3, 4], end));
+        let early = timeout(Duration::from_millis(600), &mut pair).await;
+        assert!(early.is_err());
+        // Two candidates are registering. Two more slots cover replacements.
+        assert_eq!(free(), 1);
+        assert_eq!(
+            kind(c.listen_pair(&[3, 4], end).await),
+            ErrorKind::WouldBlock
+        );
+        drop(pair);
+        assert!(free() >= 3);
+        c.close(Instant::now() + Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(free(), 5);
     });
 }

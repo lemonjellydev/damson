@@ -26,6 +26,9 @@ impl Connector {
     /// Candidates are in application preference order. Only contact another
     /// operator when a previous registration fails. Use a separate pool from
     /// saved contacts with space for all attempts, including pending closes.
+    /// `WouldBlock` means that no operator was contacted because the pool
+    /// lacks a slot for every candidate. More candidates than the pool's
+    /// limit return `InvalidInput`.
     pub async fn listen_pair(&self, order: &[u8], end: Instant) -> io::Result<[Listener; 2]> {
         self.pool.check()?;
         if !(2..=4).contains(&order.len())
@@ -39,8 +42,16 @@ impl Connector {
         if Instant::now() >= end {
             return Err(expired());
         }
+        // A failed candidate keeps its slot while closing, so a replacement
+        // needs another. Without all of them, a shortage on this computer
+        // could expose it to an operator for a pair it cannot complete.
+        let mut slots = self.pool.reserve(order.len())?;
         let first = registration_limit(end, order.len() - 1);
-        let (a, b) = tokio::join!(self.listen(order[0], first), self.listen(order[1], first));
+        let (a, b) = (slots.take()?, slots.take()?);
+        let (a, b) = tokio::join!(
+            self.listen_with(a, order[0], first),
+            self.listen_with(b, order[1], first)
+        );
         let mut ready = Vec::with_capacity(2);
         for attempt in [a, b] {
             match attempt {
@@ -54,7 +65,7 @@ impl Connector {
             (1, rest) => {
                 for (i, id) in rest.iter().enumerate() {
                     let until = registration_limit(end, rest.len() - i);
-                    match self.listen(*id, until).await {
+                    match self.listen_with(slots.take()?, *id, until).await {
                         Ok(l) if l.reachable() => {
                             ready.push(l);
                             break;
@@ -64,11 +75,14 @@ impl Connector {
                     }
                 }
             }
-            (0, [a, b]) => match tokio::try_join!(self.listen(*a, end), self.listen(*b, end)) {
-                Ok((x, y)) => ready.extend([x, y]),
-                Err(e) if !unavailable(&e) => return Err(e),
-                _ => {}
-            },
+            (0, [a, b]) => {
+                let (x, y) = (slots.take()?, slots.take()?);
+                match tokio::try_join!(self.listen_with(x, *a, end), self.listen_with(y, *b, end)) {
+                    Ok((x, y)) => ready.extend([x, y]),
+                    Err(e) if !unavailable(&e) => return Err(e),
+                    _ => {}
+                }
+            }
             _ => {}
         }
         self.pool.check()?;
@@ -88,19 +102,28 @@ impl Connector {
 
     /// Probe the primary first. A failed echo can use the backup within the
     /// same deadline. Never call this again to retry a started friend request.
+    /// `WouldBlock` means that the pool lacks the two slots and no operator
+    /// was contacted.
     pub async fn probe_invitation(&self, code: &RelayCode, end: Instant) -> io::Result<Tunnel> {
         self.pool.check()?;
         let routes = code.routes();
         if !self.approves(routes) {
             return Err(denied());
         }
-        let result = match self.connect(routes[0], end).await {
-            Err(first) if unavailable(&first) => match self.connect(routes[1], end).await {
-                Err(e) if unavailable(&e) && first.kind() == ErrorKind::ConnectionReset => {
-                    Err(first)
+        if Instant::now() >= end {
+            return Err(expired());
+        }
+        // The primary can still be closing when the backup starts.
+        let mut slots = self.pool.reserve(routes.len())?;
+        let result = match self.connect_with(slots.take()?, routes[0], end).await {
+            Err(first) if unavailable(&first) => {
+                match self.connect_with(slots.take()?, routes[1], end).await {
+                    Err(e) if unavailable(&e) && first.kind() == ErrorKind::ConnectionReset => {
+                        Err(first)
+                    }
+                    result => result,
                 }
-                result => result,
-            },
+            }
             x => x,
         }?;
         self.pool.check()?;

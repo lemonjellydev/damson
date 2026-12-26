@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 pub use stream::Tunnel;
 use tokio::runtime::{Handle, RuntimeFlavor};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::timeout_at;
 
 // A relay URL must also fit in a saved contact's discovery record.
@@ -98,6 +98,37 @@ impl Pool {
         }
         Ok(())
     }
+
+    /// Take every slot an operation can need, or none. `WouldBlock` can
+    /// clear when endpoints close. `InvalidInput` exceeds the pool's limit
+    /// and cannot succeed later.
+    fn reserve(&self, count: usize) -> io::Result<Reservation> {
+        self.check()?;
+        let count = u32::try_from(count)
+            .ok()
+            .filter(|n| *n <= self.limit)
+            .ok_or(ErrorKind::InvalidInput)?;
+        let slots = self
+            .slots
+            .clone()
+            .try_acquire_many_owned(count)
+            .map_err(|_| ErrorKind::WouldBlock)?;
+        // A shutdown that began meanwhile must get these slots back.
+        self.check()?;
+        Ok(Reservation(slots))
+    }
+}
+
+/// Slots of one operation that no endpoint uses yet. Each endpoint takes its
+/// own and keeps it until closed. Dropping this returns only the unused ones.
+struct Reservation(OwnedSemaphorePermit);
+
+impl Reservation {
+    fn take(&mut self) -> io::Result<OwnedSemaphorePermit> {
+        self.0
+            .split(1)
+            .ok_or_else(|| io::Error::other("relay reservation exceeded"))
+    }
 }
 
 /// One profile's operator policy, admission limit and outstanding closes.
@@ -165,10 +196,23 @@ impl Connector {
 
     /// Register a fresh identity with one approved operator.
     pub async fn listen(&self, number: u8, end: Instant) -> io::Result<Listener> {
+        if !self.operators.contains_key(&number) {
+            return Err(denied());
+        }
+        let slot = self.pool.reserve(1)?.take()?;
+        self.listen_with(slot, number, end).await
+    }
+
+    async fn listen_with(
+        &self,
+        slot: OwnedSemaphorePermit,
+        number: u8,
+        end: Instant,
+    ) -> io::Result<Listener> {
         let url = self.operators.get(&number).ok_or_else(denied)?;
         self.pool
             .pending(until(end.min(Instant::now() + SETUP), async {
-                let (owner, incoming) = self.pool.bind(url, None).await?;
+                let (owner, incoming) = self.pool.bind(slot, url, None).await?;
                 owner.ready(url).await?;
                 self.pool.check()?;
                 let route = RelayRoute {
@@ -189,11 +233,22 @@ impl Connector {
     /// On a failed probe, `NotConnected` indicates that the local endpoint
     /// lacked a relay connection. A missing friend alone does not establish this.
     pub async fn connect(&self, route: RelayRoute, end: Instant) -> io::Result<Tunnel> {
+        self.destination(route)?;
+        let slot = self.pool.reserve(1)?.take()?;
+        self.connect_with(slot, route, end).await
+    }
+
+    async fn connect_with(
+        &self,
+        slot: OwnedSemaphorePermit,
+        route: RelayRoute,
+        end: Instant,
+    ) -> io::Result<Tunnel> {
         let (url, id) = self.destination(route)?;
         let end = end.min(Instant::now() + SETUP);
         self.pool
             .pending(async {
-                let (owner, incoming) = until(end, self.pool.bind(url, Some(id))).await?;
+                let (owner, incoming) = until(end, self.pool.bind(slot, url, Some(id))).await?;
                 drop(incoming);
                 // A fast rejection can arrive before Iroh reports its relay
                 // status. Wait for registration within the same setup budget
