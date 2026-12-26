@@ -436,9 +436,10 @@ pub struct Talks {
     /// Failure from the most recent invitation attempt.
     pub no_invitation: Option<Problem>,
     pub requests: Vec<Request>,
-    /// Retain answered requests until their outcomes arrive, even if the list changes.
-    answering: Vec<Request>,
-    /// Retain the request details when the worker cannot confirm the outcome.
+    /// Keep each pending decision with its request. The worker can report `Gone`
+    /// for either choice after the request leaves the list.
+    answering: Vec<(Request, bool)>,
+    /// Details for the warning when an attempted acceptance fails or remains uncertain.
     pub unmade: Option<(Request, Answered)>,
     pub joining: Joining,
     pub calls: Calls,
@@ -764,7 +765,7 @@ impl Talks {
     }
 
     pub fn answering(&self, id: RequestId) -> bool {
-        self.answering.iter().any(|r| r.id == id)
+        self.answering.iter().any(|(r, _)| r.id == id)
     }
 
     pub fn answer(&mut self, id: RequestId, accept: bool) -> Option<Ask> {
@@ -772,8 +773,11 @@ impl Talks {
             return None;
         }
         let request = self.requests.iter().find(|r| r.id == id)?;
-        self.answering.push(request.clone());
-        self.unmade = None;
+        self.answering.push((request.clone(), accept));
+        // Declining another request must preserve an earlier acceptance warning.
+        if accept {
+            self.unmade = None;
+        }
         Some(Ask::Answer {
             request: id,
             accept,
@@ -1158,13 +1162,15 @@ impl Talks {
                 change.call = self.calls.hear_end(call, why);
             }
             Tell::Answered { request, how } => {
-                let at = self.answering.iter().position(|r| r.id == request);
+                let at = self.answering.iter().position(|(r, _)| r.id == request);
                 let answered = at.map(|at| self.answering.remove(at));
                 match how {
                     Answered::Accepted(chat) => change.joined = Some(chat),
                     Answered::Declined => {}
                     Answered::Gone | Answered::Uncertain => {
-                        self.unmade = answered.map(|r| (r, how));
+                        if let Some((request, true)) = answered {
+                            self.unmade = Some((request, how));
+                        }
                     }
                 }
                 change.invite = true;
@@ -1535,6 +1541,52 @@ mod tests {
         assert!(talks.answer(RequestId(9), true).is_none(), "unknown");
         assert!(talks.invite() == Some(Ask::Invite));
         assert_eq!(talks.unmade, None);
+    }
+
+    #[test]
+    fn expired_request_notice_requires_an_attempt_to_accept() {
+        let request = asking(1, "Bravo");
+        for accept in [false, true] {
+            let mut talks = Talks::default();
+            talks.hear(Tell::Requests(vec![request.clone()]));
+            assert!(talks.answer(request.id, accept).is_some());
+            talks.hear(Tell::Requests(vec![]));
+            let change = talks.hear(Tell::Answered {
+                request: request.id,
+                how: Answered::Gone,
+            });
+            assert!(change.invite);
+            assert_eq!(change.joined, None);
+            assert!(!talks.answering(request.id));
+            let expected = accept.then(|| (request.clone(), Answered::Gone));
+            assert_eq!(talks.unmade, expected);
+        }
+    }
+
+    #[test]
+    fn declining_an_expired_request_preserves_an_unrelated_acceptance_warning() {
+        let (first, second) = (asking(1, "Bravo"), asking(2, "Charlie"));
+        let warning = || Tell::Answered {
+            request: first.id,
+            how: Answered::Uncertain,
+        };
+        for answer_pending in [true, false] {
+            let mut talks = Talks::default();
+            talks.hear(Tell::Requests(vec![first.clone(), second.clone()]));
+            assert!(talks.answer(first.id, true).is_some());
+            if !answer_pending {
+                talks.hear(warning());
+            }
+            assert!(talks.answer(second.id, false).is_some());
+            if answer_pending {
+                talks.hear(warning());
+            }
+            talks.hear(Tell::Answered {
+                request: second.id,
+                how: Answered::Gone,
+            });
+            assert_eq!(talks.unmade, Some((first.clone(), Answered::Uncertain)));
+        }
     }
 
     #[test]
