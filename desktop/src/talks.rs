@@ -322,7 +322,7 @@ fn number(state: Resume) -> Option<u64> {
         Resume::Ready(number) | Resume::Failed(number) | Resume::Unavailable(number) => {
             Some(number)
         }
-        Resume::Trying => None,
+        Resume::Trying | Resume::Lost => None,
     }
 }
 
@@ -737,7 +737,10 @@ impl Talks {
     }
 
     pub fn is_resuming(&self, person: &Unfinished) -> bool {
-        let trying = number(person.state).is_none_or(|n| self.resumed.contains(&n));
+        let trying = match number(person.state) {
+            Some(number) => self.resumed.contains(&number),
+            None => person.state == Resume::Trying,
+        };
         trying && self.me.connection == Connection::Online
     }
 
@@ -1304,7 +1307,7 @@ impl Talks {
 mod tests {
     use super::*;
     use crate::link::Management::{Block, Remove, Rename, Unblock};
-    use crate::link::{Body, CallEnd, Delivery, Device, FileState, Layout};
+    use crate::link::{Body, CallEnd, Delivery, Device, FileState, Layout, Route};
 
     const FRIEND: ChatId = ChatId(1);
 
@@ -1967,6 +1970,7 @@ mod tests {
             verified: false,
             typing: false,
             unread: 0,
+            route: Route::Ready,
         }
     }
 
@@ -2790,6 +2794,7 @@ mod tests {
             verified: false,
             typing: false,
             unread: 0,
+            route: Route::Ready,
         };
         let there = |bond, presence| Tell::Chats(vec![friend(bond, presence)]);
         let mut talks = Talks::default();

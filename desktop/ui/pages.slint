@@ -57,6 +57,7 @@ component Unfinished inherits Rectangle {
     }
     again := TextButton {
         x: parent.width - self.width; y: root.stacked ? note.y + note.height + 4px : 1px; width: 70px;
+        visible: !person.lost;
         label: person.trying ? "Trying…" : "Try Again";
         enabled: Mine.standing == "Online" && !person.trying;
         accessible-label: self.label + ", " + person.name;

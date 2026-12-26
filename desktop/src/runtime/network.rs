@@ -636,11 +636,8 @@ impl Reconnect {
         id: ChatId,
         routes: &mut routing::Routes,
         requested: bool,
-    ) -> Res<Self> {
+    ) -> Result<Self, directory::Error> {
         let f = p.friend(id);
-        if !f.can_connect() {
-            return Err("blocked");
-        }
         let server = p.identity.public_key() < f.public.as_slice();
         let now = now() as u64;
         let lease = record::Lease::default();
@@ -648,8 +645,7 @@ impl Reconnect {
         if requested {
             retry.request();
         }
-        let mut service = record::Service::new(p, f, lease.clone(), server, now, routes, ticket)
-            .map_err(directory_problem)?;
+        let mut service = record::Service::new(p, f, lease.clone(), server, now, routes, ticket)?;
         let owner = Credentials {
             proofs: routes.pool.proofs.clone(),
             lease: lease.clone(),

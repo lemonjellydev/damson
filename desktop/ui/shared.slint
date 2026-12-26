@@ -147,6 +147,8 @@ export global Talk {
     in property <string> state;
     // Removed and blocked conversations retain read-only history.
     in property <string> bond: "friend";
+    // Also set for a friend who has to pair again.
+    in property <bool> read-only;
     in property <string> doing;
     in property <bool> verified;
     in property <bool> joined;
@@ -231,6 +233,8 @@ export struct UnfinishedItem {
     name-warning: string,
     note: string,
     trying: bool,
+    // Another attempt can't succeed.
+    lost: bool,
 }
 
 // Invitation lifecycle and incoming friend requests.

@@ -1,6 +1,7 @@
 //! A lookup can locate a saved friend. Only the authenticated session can confirm delivery.
 use super::directory::{Checkpoint, Client, Directory, Error, Journal};
 use super::{IDS, Opened, RelayRoute};
+use crate::link::ProfileProblem;
 use crate::runtime::vault::{self, Secret};
 use aws_lc_rs::aead::{AES_256_GCM_SIV, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
 use aws_lc_rs::digest::{SHA256, digest};
@@ -274,6 +275,11 @@ fn location(dir: &Path, own: &[u8], other: &[u8], secret: &Secret) -> Result<Pat
     Ok(dir.join(format!("route-{}", vault::hex(&id[..]))))
 }
 
+fn absent(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
 // Never overwrite an earlier pairing. The contact book is the only durable
 // pointer to these two files. Prepare them before publishing the new book.
 pub struct Prepared(Option<PathBuf>);
@@ -330,6 +336,9 @@ fn discard(path: &Path) -> Result<()> {
 }
 pub fn retire(p: &Opened, f: &Friend) -> Result<()> {
     let path = location(p.directory(), p.identity.public_key(), &f.public, &f.route)?;
+    if absent(&path) {
+        return Ok(());
+    }
     discard(&path)
 }
 // One file per direction held under the existing exclusive profile lock.
@@ -352,6 +361,10 @@ impl Ledger {
         lease: Lease,
     ) -> Result<(Current, Self)> {
         let path = location(dir, own, other, secret)?;
+        // An unreachable profile directory says nothing about its contents.
+        if absent(&path) && vault::private_directory(dir, false).is_ok() {
+            return Err(Error::Missing);
+        }
         vault::private_directory(&path, false).map_err(|_| Error::Storage)?;
         let (from, to) = if writing { (own, other) } else { (other, own) };
         let current = Current::new(secret, from, to, now)?;
@@ -403,15 +416,19 @@ impl Journal for Ledger {
         if id != self.expected {
             return Err(Error::Storage);
         }
-        let data = vault::read(
-            &self.dir.join(self.name),
-            &self.key,
-            self.name.as_bytes(),
-            STAMP + 28,
-        )
-        .map_err(|_| Error::Storage)?;
+        let file = self.dir.join(self.name);
+        // Both files exist before the contact is saved and every update
+        // replaces a whole file, so a lone missing file is damage as well.
+        let data =
+            vault::read(&file, &self.key, self.name.as_bytes(), STAMP + 28).map_err(|problem| {
+                match problem {
+                    ProfileProblem::IncompleteHistory => Error::Damaged,
+                    _ if absent(&file) => Error::Damaged,
+                    _ => Error::Storage,
+                }
+            })?;
         if data.len() != STAMP || data[48] > 1 {
-            return Err(Error::Storage);
+            return Err(Error::Damaged);
         }
         let day = u64::from_be_bytes(data[..8].try_into().unwrap());
         if day > self.day {
@@ -423,14 +440,14 @@ impl Journal for Ledger {
             return Ok(None);
         }
         if &data[8..40] != id.as_bytes() {
-            return Err(Error::Storage);
+            return Err(Error::Damaged);
         }
         let sequence = i64::from_be_bytes(data[40..48].try_into().unwrap());
         if sequence == 0 && data[48..].iter().all(|x| *x == 0) {
             return Ok(None);
         }
         if sequence < 1 || (data[48] == 0 && data[49..].iter().any(|b| *b != 0)) {
-            return Err(Error::Storage);
+            return Err(Error::Damaged);
         }
         Ok(Some(Checkpoint {
             sequence,
@@ -725,6 +742,57 @@ mod tests {
         assert!(found.is_none());
         assert!(original == after);
         assert!(matches!(old,Ok(Some(s)) if s==mark));
+    }
+
+    #[test]
+    fn journal_errors_distinguish_missing_damaged_and_unreadable_records() {
+        let (own, other) = (b"first", b"second");
+        let root = scratch();
+        let route = Secret::new(vault::random().unwrap());
+        let load = |dir: &Path| {
+            let lease = Lease::default();
+            let (_, mut journal) = Ledger::new(dir, own, other, &route, true, 12345, lease)?;
+            let id = journal.expected;
+            journal.load(id)
+        };
+        assert!(load(&root) == Err(Error::Missing));
+        // A profile directory that is gone proves nothing about its contacts.
+        assert!(load(&root.join("absent")) == Err(Error::Storage));
+        Prepared::create(&root, own, other, &route, 12345)
+            .unwrap()
+            .keep();
+        assert!(load(&root) == Ok(None));
+
+        let path = location(&root, own, other, &route).unwrap();
+        let file = path.join(SEND);
+        let original = fs::read(&file).unwrap();
+        let mut altered = original.clone();
+        altered[20] ^= 1;
+        let foreign = fs::read(path.join(READ)).unwrap();
+        for bytes in [&altered, &foreign, &original[..40].to_vec(), &Vec::new()] {
+            fs::write(&file, bytes).unwrap();
+            assert!(load(&root) == Err(Error::Damaged));
+            assert!(&fs::read(&file).unwrap() == bytes);
+        }
+        fs::remove_file(&file).unwrap();
+        assert!(load(&root) == Err(Error::Damaged) && absent(&file));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let allow = |path: &Path, mode| {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+            };
+            fs::write(&file, &original).unwrap();
+            for (denied, usual) in [(&file, 0o600), (&path, 0o700)] {
+                allow(denied, 0);
+                assert!(load(&root) == Err(Error::Storage));
+                allow(denied, usual);
+            }
+            allow(&file, 0o600);
+            assert!(load(&root) == Ok(None));
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

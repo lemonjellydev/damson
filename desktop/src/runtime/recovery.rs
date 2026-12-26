@@ -1,10 +1,13 @@
 //! A pending contact can attempt a saved connection only after a click
 //! on its current action. Each attempt is bounded, including listener time.
 
+use super::routing::directory::Error;
 use super::*;
 use std::io;
 
 const RETRY_WINDOW: Duration = Duration::from_secs(20);
+/// Delay between checks for a route record that was restored while running.
+const RECORD_CHECK: Duration = Duration::from_secs(60);
 
 pub(super) struct Start {
     initial: profile::Friend,
@@ -36,7 +39,7 @@ impl Recovery {
     fn accepts(&self, action: u64) -> bool {
         match self.state {
             Resume::Ready(id) | Resume::Failed(id) | Resume::Unavailable(id) => id == action,
-            Resume::Trying => false,
+            Resume::Trying | Resume::Lost => false,
         }
     }
 
@@ -158,6 +161,20 @@ impl Worker<'_> {
         }
     }
 
+    fn set_route(&mut self, i: usize, route: Route) {
+        if std::mem::replace(&mut self.talks[i].route, route) != route {
+            self.chats();
+        }
+    }
+
+    /// Pause connection attempts until the record is restored or replaced.
+    /// Keep the outbox bound to the original pairing.
+    fn needs_pairing(&mut self, i: usize, route: Route) {
+        self.set_route(i, route);
+        self.retry_failed(i, |_| Resume::Lost);
+        self.talks[i].retry = Instant::now() + RECORD_CHECK;
+    }
+
     fn routed_retry(&mut self, i: usize, now: Instant) {
         let id = ChatId(i as u64);
         let friend = self.profile.friend(id);
@@ -170,6 +187,18 @@ impl Worker<'_> {
             let initial = job.original.clone();
             let requested = job.pending_retry() && !pending;
             talk.routed = None;
+            // A failed save ends the job after its record was read. Keep that
+            // report until a whole attempt runs without a storage error.
+            let failed = matches!(result, Err("storage"));
+            self.set_route(
+                i,
+                if failed {
+                    Route::Unavailable
+                } else {
+                    Route::Ready
+                },
+            );
+            let talk = &mut self.talks[i];
             match result {
                 Ok(session) => {
                     if !self.install_retry(id, initial, session) {
@@ -193,8 +222,18 @@ impl Worker<'_> {
             // request may take a priority slot in the directory schedule.
             let requested = std::mem::take(&mut talk.requested) || pending;
             match network::Reconnect::begin(&self.profile, id, routes, requested) {
-                Ok(job) => talk.routed = Some(job),
-                Err("storage") => self.retry_failed(i, Resume::Unavailable),
+                Ok(job) => {
+                    talk.routed = Some(job);
+                    if talk.route.needs_pairing() {
+                        self.set_route(i, Route::Ready);
+                    }
+                }
+                Err(Error::Missing) => self.needs_pairing(i, Route::Missing),
+                Err(Error::Damaged) => self.needs_pairing(i, Route::Damaged),
+                Err(Error::Storage) => {
+                    self.set_route(i, Route::Unavailable);
+                    self.retry_failed(i, Resume::Unavailable);
+                }
                 Err(_) => self.retry_failed(i, Resume::Failed),
             }
         }

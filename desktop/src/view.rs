@@ -7,7 +7,7 @@ use crate::clock::Moment;
 use crate::link::{
     Answered, Body, Bond, CallEnd, CallId, CallPhase, Chat, CodeProblem, Connection, Delivery,
     Device, FileName, FileProblem, FileState, ManageProblem, Management, Presence, Problem,
-    ProfileProblem, RequestMatch, Resume, Row, Unfinished, match_start, same_name,
+    ProfileProblem, RequestMatch, Resume, Route, Row, Unfinished, match_start, same_name,
 };
 use crate::talks::{Compared, Finding, Joining, Offer, Parcel, Search, Talk, Talks, Trouble};
 use crate::{CallItem, ChatItem, Hit, Line, UnfinishedItem};
@@ -579,6 +579,27 @@ pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) ->
             );
         }
     }
+    // Going online cannot repair the record, so this comes before the
+    // connection notices.
+    if chat.route.needs_pairing() {
+        let cause = if chat.route == Route::Damaged {
+            "The saved connection is damaged."
+        } else {
+            "There is no saved connection."
+        };
+        return say(
+            cause,
+            "Pair again. Queued messages won't be sent.",
+            ADD_FRIEND,
+        );
+    }
+    if chat.route == Route::Unavailable && connection == Connection::Online {
+        return say(
+            "Can't read or save the connection",
+            "Damson will retry automatically.",
+            "",
+        );
+    }
     match (connection, chat.presence) {
         (Connection::Offline, _) => {
             return say(
@@ -605,10 +626,15 @@ pub fn reachable(broken: bool, connection: Connection, chat: &Chat, talk: &Talk)
     !broken && there && !talk.parting()
 }
 
+/// Neither a new text nor a queued one could reach this contact.
+pub fn read_only(chat: &Chat) -> bool {
+    chat.bond != Bond::Friend || chat.route.needs_pairing()
+}
+
 /// Texts can wait in the local outbox. Attachments need a live connection.
 pub fn ready(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) -> bool {
     !broken
-        && chat.bond == Bond::Friend
+        && !read_only(chat)
         && !talk.parting()
         && !talk.saving()
         && (talk.paused.is_none() || talk.parcel.is_some())
@@ -849,6 +875,7 @@ pub fn unfinished(talks: &Talks) -> Vec<UnfinishedItem> {
             Resume::Ready(_) | Resume::Trying => "",
             Resume::Failed(_) => "Couldn't connect.",
             Resume::Unavailable(_) => "Storage error.",
+            Resume::Lost => "Use a new code.",
         };
         let shared = if talks.chats.iter().any(|c| same(&c.name)) {
             "This name is also in your list."
@@ -864,6 +891,7 @@ pub fn unfinished(talks: &Talks) -> Vec<UnfinishedItem> {
             note: news.into(),
             name_warning: shared.into(),
             trying,
+            lost: person.state == Resume::Lost,
         }
     };
     talks.unfinished.iter().map(shown).collect()
@@ -1341,6 +1369,7 @@ mod tests {
             verified: false,
             typing: false,
             unread: 0,
+            route: Route::Ready,
         }
     }
 
@@ -1451,6 +1480,46 @@ mod tests {
         assert!(namesake(&second.name).detail.contains(&second.name));
         talks.chats[2].bond = Bond::Removed;
         assert!(!talks.has_namesake(&first), "they aren't a friend anymore");
+    }
+
+    #[test]
+    fn a_lost_route_asks_for_another_pairing_and_an_unreadable_one_does_not() {
+        let mut talks = Talks::default();
+        let mut friend = chat(1, "Bravo", Presence::Offline, None);
+        let shown = |talks: &mut Talks, friend: &Chat, connection| {
+            talks.hear(Tell::Chats(vec![friend.clone()]));
+            let talk = talks.talk(friend.id);
+            (
+                notice(false, connection, friend, talk),
+                ready(false, connection, friend, talk),
+            )
+        };
+        let (before, writable) = shown(&mut talks, &friend, Connection::Online);
+        assert!(before == Notice::default() && writable);
+        for (route, cause) in [
+            (Route::Missing, "There is no saved connection."),
+            (Route::Damaged, "The saved connection is damaged."),
+        ] {
+            friend.route = route;
+            // Neither going online nor another attempt can help.
+            for connection in [Connection::Online, Connection::Offline] {
+                for presence in [Presence::Offline, Presence::Reconnecting] {
+                    friend.presence = presence;
+                    let (notice, writable) = shown(&mut talks, &friend, connection);
+                    assert_eq!(notice.headline, cause);
+                    assert_eq!(notice.detail, "Pair again. Queued messages won't be sent.");
+                    assert!(notice.action == ADD_FRIEND && !writable && read_only(&friend));
+                }
+            }
+        }
+        friend.presence = Presence::Offline;
+        friend.route = Route::Unavailable;
+        let (notice, writable) = shown(&mut talks, &friend, Connection::Online);
+        assert_eq!(notice.headline, "Can't read or save the connection");
+        assert_eq!(notice.detail, "Damson will retry automatically.");
+        assert!(notice.action.is_empty() && writable && !read_only(&friend));
+        let (notice, _) = shown(&mut talks, &friend, Connection::Offline);
+        assert_eq!(notice.action, GO_ONLINE);
     }
 
     #[test]
@@ -1566,6 +1635,7 @@ mod tests {
             person(2, "Bravo", Resume::Trying),
             person(3, "Charlie", Resume::Failed(11)),
             person(4, "Delta", Resume::Unavailable(12)),
+            person(5, "Echo", Resume::Lost),
         ];
         talks.hear(Tell::Unfinished(None, people));
         let shown = |talks: &Talks| -> Vec<(String, bool)> {
@@ -1577,12 +1647,16 @@ mod tests {
         assert_eq!(before[1], (String::new(), true));
         assert_eq!(before[2], ("Couldn't connect.".into(), false));
         assert_eq!(before[3], ("Storage error.".into(), false));
+        assert_eq!(before[4], ("Use a new code.".into(), false));
+        let lost = unfinished(&talks).into_iter().map(|p| p.lost);
+        assert_eq!(lost.collect::<Vec<_>>(), [false, false, false, false, true]);
+        assert!(talks.resume(5).is_none());
         // A new attempt hides the previous result.
         for id in [3, 4] {
             assert!(talks.resume(id).is_some());
         }
         assert_eq!(
-            shown(&talks)[2..],
+            shown(&talks)[2..4],
             [(String::new(), true), (String::new(), true)]
         );
         talks.hear(Tell::Connection(Connection::Offline));

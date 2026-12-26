@@ -274,6 +274,29 @@ pub struct Chat {
     pub verified: bool,
     pub typing: bool,
     pub unread: u32,
+    pub route: Route,
+}
+
+/// Status of the local routing record at the last relay connection attempt.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Route {
+    #[default]
+    Ready,
+    /// The contact was paired without a record, or the record was not restored
+    /// with the profile. Nothing on this computer tells the two apart.
+    Missing,
+    /// The record is incomplete or fails authentication.
+    Damaged,
+    /// A failed read or write will be retried automatically.
+    Unavailable,
+}
+
+impl Route {
+    /// Only another pairing creates a usable record. Starting an empty one
+    /// would accept advertisements that the lost record had superseded.
+    pub fn needs_pairing(self) -> bool {
+        matches!(self, Self::Missing | Self::Damaged)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -486,6 +509,8 @@ pub enum Resume {
     Trying,
     Failed(u64),
     Unavailable(u64),
+    /// The route record is missing or damaged. Only a new code can help.
+    Lost,
 }
 
 /// Alternate draft state for an edit made while a send is pending.

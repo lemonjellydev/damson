@@ -690,14 +690,12 @@ impl Worker<'_> {
                 }
             }
         }
-        let mut prepared = if self.routes.is_some() {
-            Some(
-                routing::record::Prepared::begin(&self.profile, contact, network::now() as u64)
-                    .map_err(|_| CodeProblem::Uncertain)?,
-            )
-        } else {
-            None
-        };
+        // Builds without relays need the record too. An update can add relays,
+        // and a record missing by then can only be replaced by another pairing.
+        let mut prepared = Some(
+            routing::record::Prepared::begin(&self.profile, contact, network::now() as u64)
+                .map_err(|_| CodeProblem::Uncertain)?,
+        );
         let previous = self
             .profile
             .friends()
@@ -785,6 +783,7 @@ impl Worker<'_> {
         let changed_route = prior.is_some_and(|route| route != self.profile.friend(id).route);
         if changed_route && let Some(p) = prepared {
             p.keep();
+            self.talks[id.0 as usize].route = Route::Ready;
             if durable && initial.bond == Some(Bond::Friend) {
                 self.retire_route(&initial);
             }

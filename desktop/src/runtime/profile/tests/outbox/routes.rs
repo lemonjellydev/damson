@@ -1,7 +1,7 @@
 //! Saved contacts with relay routing enabled. The relays accept TCP
 //! connections and never answer, so no attempt can produce a session.
 use super::*;
-use crate::link::{CodeProblem, Management, Presence, Resume};
+use crate::link::{CodeProblem, Management, Presence, Problem, Resume, Route, Row};
 use crate::runtime::routing::{Links, Routes, record};
 use std::net::{SocketAddrV4, UdpSocket};
 
@@ -64,6 +64,14 @@ fn journals(pair: &Profiles) -> Vec<PathBuf> {
         .collect();
     found.sort();
     found
+}
+
+fn copy(from: &Path, to: &Path) {
+    crate::runtime::vault::private_directory(to, true).unwrap();
+    for file in fs::read_dir(from).unwrap() {
+        let file = file.unwrap();
+        fs::copy(file.path(), to.join(file.file_name())).unwrap();
+    }
 }
 
 fn accept(pair: &Profiles, worker: &mut Worker<'_>) {
@@ -168,19 +176,228 @@ fn a_pending_contact_keeps_the_journal_of_its_latest_pairing() {
     });
 }
 
-#[test]
-fn a_missing_journal_is_reported_and_never_recreated() {
-    with_routes(Vec::new(), |pair, worker, rx| {
-        interrupt(pair, worker, CodeProblem::Pending);
-        let dir = journals(pair).remove(0);
-        for file in fs::read_dir(&dir).unwrap() {
-            fs::remove_file(file.unwrap().path()).unwrap();
+type Loss = fn(&Path);
+
+/// Missing directory, incomplete journal and failed authentication.
+const LOSSES: [(Loss, Route); 3] = [
+    (|dir| fs::remove_dir_all(dir).unwrap(), Route::Missing),
+    (
+        |dir| {
+            for file in fs::read_dir(dir).unwrap() {
+                fs::remove_file(file.unwrap().path()).unwrap();
+            }
+        },
+        Route::Damaged,
+    ),
+    (
+        |dir| {
+            for file in fs::read_dir(dir).unwrap() {
+                let path = file.unwrap().path();
+                let mut bytes = fs::read(&path).unwrap();
+                bytes[20] ^= 1;
+                fs::write(path, bytes).unwrap();
+            }
+        },
+        Route::Damaged,
+    ),
+];
+
+/// Names and contents of everything in the profile's route directories.
+fn contents(pair: &Profiles) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut all = Vec::new();
+    for dir in journals(pair) {
+        for file in fs::read_dir(dir).unwrap() {
+            let path = file.unwrap().path();
+            let bytes = fs::read(&path).unwrap();
+            all.push((path, bytes));
         }
+    }
+    all.sort();
+    all
+}
+
+fn route(rx: &Receiver<Tell>) -> Option<Route> {
+    rx.try_iter()
+        .filter_map(|event| match event {
+            Tell::Chats(list) => list.first().map(|chat| chat.route),
+            _ => None,
+        })
+        .last()
+}
+
+#[test]
+fn a_pending_contact_without_a_usable_journal_needs_a_new_code() {
+    for (lose, _) in LOSSES {
+        with_routes(Vec::new(), |pair, worker, rx| {
+            interrupt(pair, worker, CodeProblem::Pending);
+            lose(&journals(pair)[0]);
+            let left = contents(pair);
+            worker.command(Ask::GoOnline);
+            resume(worker, rx);
+            assert_eq!(state(rx), Resume::Lost);
+            assert!(worker.talks[0].routed.is_none());
+            assert!(contents(pair) == left);
+            // The new code works, and nothing of the lost journal remains.
+            accept(pair, worker);
+            assert_eq!((journals(pair).len(), contents(pair).len()), (1, 2));
+        });
+    }
+}
+
+#[test]
+fn a_friend_without_a_usable_journal_keeps_every_message() {
+    for (lose, expected) in LOSSES {
+        with_routes(Vec::new(), |pair, worker, rx| {
+            accept(pair, worker);
+            worker.command(Ask::GoOffline);
+            worker.command(send(1, "queued"));
+            let friend = worker.profile.friend(ChatId(0)).clone();
+            let queue = |worker: &Worker<'_>| {
+                let history = &worker.profile.history;
+                history.pending(friend.peer, &friend.route).unwrap()
+            };
+            let queued = queue(worker);
+            assert_eq!(queued.len(), 1);
+            let saved = pair.root.join("saved");
+            let dir = journals(pair).remove(0);
+            copy(&dir, &saved);
+            lose(&dir);
+            let left = contents(pair);
+
+            let _ = route(rx);
+            worker.command(Ask::GoOnline);
+            worker.poll();
+            assert_eq!(route(rx), Some(expected));
+            assert!(worker.talks[0].routed.is_none());
+            // No early repetition. Every attempt would fail the same way.
+            let wait = worker.talks[0].retry.duration_since(Instant::now());
+            assert!(wait > Duration::from_secs(50));
+            // Reject new sends before they can enter the outbox.
+            worker.command(send(2, "refused"));
+            assert!(rx.try_iter().any(|event| matches!(
+                event,
+                Tell::Refused {
+                    ticket: Ticket(2),
+                    why: Problem::NotConnected,
+                    ..
+                }
+            )));
+            assert!(queue(worker) == queued && contents(pair) == left);
+
+            // A journal restored from a copy is used again.
+            let _ = fs::remove_dir_all(&dir);
+            copy(&saved, &dir);
+            worker.command(Ask::Reconnect(ChatId(0)));
+            worker.poll();
+            assert_eq!(route(rx), Some(Route::Ready));
+            assert!(worker.talks[0].routed.is_some());
+            assert!(queue(worker) == queued);
+        });
+    }
+}
+
+#[test]
+fn pairing_again_replaces_a_lost_journal_and_keeps_the_history() {
+    for (lose, expected) in LOSSES {
+        with_routes(Vec::new(), |pair, worker, rx| {
+            accept(pair, worker);
+            worker.command(Ask::GoOffline);
+            worker.command(send(1, "queued"));
+            let first = journals(pair).remove(0);
+            lose(&first);
+            worker.command(Ask::GoOnline);
+            worker.poll();
+            assert_eq!(route(rx), Some(expected));
+
+            accept(pair, worker);
+            worker.chats();
+            assert_eq!(route(rx), Some(Route::Ready));
+            let second = journals(pair);
+            assert!(second.len() == 1 && second[0] != first);
+            // The queued text was never sent. It must not look delivered.
+            worker.command(Ask::Open(ChatId(0)));
+            let rows: Vec<_> = rx
+                .try_iter()
+                .filter_map(|event| match event {
+                    Tell::Page { rows, .. } => Some(rows),
+                    _ => None,
+                })
+                .flatten()
+                .collect();
+            assert!(matches!(
+                &rows[..],
+                [Row { body: Body::Mine(text, Delivery::Unconfirmed), .. }] if text == "queued"
+            ));
+        });
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_journal_is_tried_again_without_another_pairing() {
+    use std::os::unix::fs::PermissionsExt;
+    with_routes(Vec::new(), |pair, worker, rx| {
+        accept(pair, worker);
+        worker.command(Ask::GoOffline);
+        let dir = journals(pair).remove(0);
+        let allow = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0);
         worker.command(Ask::GoOnline);
-        resume(worker, rx);
-        assert!(matches!(state(rx), Resume::Unavailable(_)));
-        assert!(worker.talks[0].routed.is_none());
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        worker.poll();
+        assert_eq!(route(rx), Some(Route::Unavailable));
+        let wait = worker.talks[0].retry.duration_since(Instant::now());
+        assert!(wait <= Duration::from_secs(2));
+        // The text can still be sent once the disk responds.
+        worker.command(send(1, "queued"));
+        assert!(!rx.try_iter().any(|e| matches!(e, Tell::Refused { .. })));
+        allow(0o700);
+        worker.talks[0].retry = Instant::now();
+        worker.poll();
+        // End the attempt without waiting for its deadline.
+        worker.talks[0].routed.as_mut().unwrap().original.peer = PeerId(u128::MAX);
+        worker.poll();
+        assert_eq!(route(rx), Some(Route::Ready));
+    });
+}
+
+#[test]
+fn a_pairing_without_relays_can_use_them_after_an_update() {
+    with_routes(Vec::new(), |pair, worker, rx| {
+        let routes = worker.routes.take();
+        accept(pair, worker);
+        assert_eq!(journals(pair).len(), 1);
+        worker.command(Ask::GoOffline);
+        worker.routes = routes;
+        worker.command(Ask::GoOnline);
+        worker.poll();
+        assert!(worker.talks[0].routed.is_some());
+        assert_ne!(route(rx), Some(Route::Missing));
+
+        worker.routes = None;
+        worker.command(Ask::Manage {
+            chat: ChatId(0),
+            ticket: Ticket(1),
+            change: Management::Remove,
+        });
+        assert!(journals(pair).is_empty());
+    });
+}
+
+#[test]
+fn a_friend_without_a_journal_still_connects_without_relays() {
+    with_routes(Vec::new(), |pair, worker, rx| {
+        worker.routes = None;
+        accept(pair, worker);
+        worker.command(Ask::GoOffline);
+        fs::remove_dir_all(&journals(pair)[0]).unwrap();
+        worker.command(Ask::GoOnline);
+        worker.poll();
+        let talk = &worker.talks[0];
+        assert!(talk.listener.is_some() || talk.dial.is_some() || talk.retry > Instant::now());
+        assert_eq!(route(rx), Some(Route::Ready));
+        worker.command(send(1, "queued"));
+        assert!(!rx.try_iter().any(|e| matches!(e, Tell::Refused { .. })));
+        assert!(journals(pair).is_empty());
     });
 }
 

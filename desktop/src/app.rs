@@ -826,6 +826,7 @@ impl App {
                 notice = view::namesake(&chat.name);
             }
         }
+        let read_only = chat.as_ref().is_some_and(view::read_only);
         let can_call = self.current.is_some_and(|c| self.talks.can_call(c));
         let hint = if state == "offline" && parcel.is_some() {
             "Files need a connection. Remove the file to queue text.".to_owned()
@@ -862,6 +863,7 @@ impl App {
             talk.set_name(name.as_str().into());
             talk.set_state(state.into());
             talk.set_bond(bond.into());
+            talk.set_read_only(read_only);
             talk.set_doing(doing.as_str().into());
             talk.set_verified(verified);
             talk.set_typing(typing);

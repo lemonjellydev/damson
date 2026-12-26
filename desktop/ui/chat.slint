@@ -150,8 +150,8 @@ component ChatPane inherits Rectangle {
     private property <length> writer: max(22px, min(110px, input.preferred-height + 4px));
     private property <length> tray: Talk.parcel ? 62px : 0px;
     private property <length> foot: root.writer + 20px + root.tray;
-    // Keep unsent drafts readable after removal or blocking disables editing.
-    private property <bool> closed: Talk.bond != "friend";
+    // Preserve the draft when the conversation becomes read-only.
+    private property <bool> closed: Talk.read-only;
     // Refocus the editor so the input method picks up changes to read-only state.
     changed closed => { if input.has-focus { input.clear-focus(); input.focus(); } }
     private property <bool> empty: root.closed && Talk.draft == "";

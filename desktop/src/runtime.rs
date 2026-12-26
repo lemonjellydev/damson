@@ -229,6 +229,7 @@ struct Talk {
     saved: Option<Ticket>,
     failed_receive: Option<ReceiveFailure>,
     reconnecting: bool,
+    route: Route,
 }
 impl Talk {
     fn viewed(&mut self) {
@@ -280,6 +281,7 @@ impl Talk {
             saved: None,
             failed_receive: None,
             reconnecting: false,
+            route: Route::Ready,
         }
     }
 }
@@ -383,6 +385,11 @@ impl<'a> Worker<'a> {
                 verified: f.verified,
                 typing: false,
                 unread: t.unread.len() as u32,
+                route: if bond == Bond::Friend {
+                    t.route
+                } else {
+                    Route::Ready
+                },
             });
         }
         list.sort_by_key(|chat| std::cmp::Reverse(self.talks[chat.id.0 as usize].last));
@@ -467,7 +474,7 @@ impl<'a> Worker<'a> {
                     .profile
                     .friends()
                     .get(chat.0 as usize)
-                    .filter(|f| revoking && self.routes.is_some() && f.can_connect())
+                    .filter(|f| revoking && f.can_connect())
                     .cloned();
                 let result = self.profile.manage(chat, change);
                 if self

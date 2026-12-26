@@ -21,6 +21,10 @@ pub(in crate::runtime) enum Error {
     Configuration,
     Clock,
     Storage,
+    /// The profile has no journal for this contact.
+    Missing,
+    /// The journal is incomplete or fails authentication.
+    Damaged,
     NoNetwork,
     NotFound,
     Unavailable,

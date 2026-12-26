@@ -72,6 +72,11 @@ Each chat can hold up to 256 queued texts. Removing or blocking a
 friend ends retries. Pairing again with a new code starts a new
 queue. Earlier messages stay in history.
 
+If Damson reports a missing or damaged connection, use **Add Friend**
+to pair again. Your history and draft stay on this computer. Messages
+queued under the previous pairing remain unconfirmed. If the connection
+record is temporarily unavailable, Damson retries automatically.
+
 After repeated interruptions, Damson waits longer between attempts.
 If it can't read a queued text, it pauses delivery to that friend
 and keeps the later texts in order. **Try Now** checks the queue again.

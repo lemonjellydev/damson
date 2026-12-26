@@ -239,7 +239,9 @@ impl Worker<'_> {
         }
         self.talks[i].saved = None;
         let friend = self.profile.friend(chat);
-        if friend.bond != Some(Bond::Friend) {
+        // A new pairing cannot authorize messages queued for the previous one.
+        let stranded = self.talks[i].session.is_none() && self.talks[i].route.needs_pairing();
+        if friend.bond != Some(Bond::Friend) || stranded {
             refuse(Problem::NotConnected);
             return;
         }
