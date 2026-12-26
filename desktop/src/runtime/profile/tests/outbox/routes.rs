@@ -427,19 +427,8 @@ fn the_local_search_limit_does_not_apply_to_a_relay_attempt() {
 }
 
 #[test]
-fn a_request_that_cannot_register_ends_and_keeps_the_retry_delay() {
-    // Sixteen registrations take every slot of the connector. The next one
-    // fails at once.
-    with_routes(listened_for(17), |_, worker, rx| {
-        let last = ChatId(16);
-        let presence = |rx: &Receiver<Tell>| {
-            rx.try_iter()
-                .filter_map(|event| match event {
-                    Tell::Chats(list) => list.iter().find(|c| c.id == last).map(|c| c.presence),
-                    _ => None,
-                })
-                .last()
-        };
+fn a_deferred_friend_waits_while_other_registrations_start() {
+    with_routes(listened_for(17), |_, worker, _| {
         worker.command(Ask::GoOnline);
         worker.talks[16].retry = Instant::now() + Duration::from_secs(60);
         let start_limit = until();
@@ -447,19 +436,47 @@ fn a_request_that_cannot_register_ends_and_keeps_the_retry_delay() {
             assert!(Instant::now() < start_limit);
             worker.poll();
         }
-        // Let each registration reserve its slots.
-        std::thread::sleep(Duration::from_millis(200));
-        worker.command(Ask::Reconnect(last));
+        assert!(worker.talks[16].routed.is_none());
+    });
+}
+
+#[test]
+fn a_request_that_cannot_register_ends_and_keeps_the_retry_delay() {
+    use crate::runtime::routing::Offers;
+    use std::task::{Context, Waker};
+
+    with_routes(listened_for(1), |_, worker, rx| {
+        let chat = ChatId(0);
+        let presence = |rx: &Receiver<Tell>| {
+            rx.try_iter()
+                .filter_map(|event| match event {
+                    Tell::Chats(list) => list.iter().find(|c| c.id == chat).map(|c| c.presence),
+                    _ => None,
+                })
+                .last()
+        };
+        worker.command(Ask::GoOnline);
+        // Each first poll reserves four slots before waiting for a relay.
+        // A spawned job alone does not establish that it has reserved them.
+        let connector = worker.routes.as_ref().unwrap().links.saved.clone();
+        let mut registrations = Vec::new();
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..16 {
+            let mut registration = Box::pin(Offers::create(connector.clone()));
+            assert!(registration.as_mut().poll(&mut cx).is_pending());
+            registrations.push(registration);
+        }
+        worker.command(Ask::Reconnect(chat));
         assert_eq!(presence(rx), Some(Presence::Reconnecting));
         let limit = until();
-        while worker.talks[16].reconnecting {
+        while worker.talks[0].reconnecting {
             assert!(Instant::now() < limit, "the request restarts without end");
             worker.poll();
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(presence(rx), Some(Presence::Offline));
-        assert!(worker.talks[16].routed.is_none());
-        assert!(worker.talks[16].retry > Instant::now() + Duration::from_secs(1));
+        assert!(worker.talks[0].routed.is_none());
+        assert!(worker.talks[0].retry > Instant::now() + Duration::from_secs(1));
     });
 }
 
