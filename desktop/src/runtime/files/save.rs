@@ -9,26 +9,25 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
-/// Why nothing was saved. It says nothing about the file or the folder.
+/// Local save failures. Never include a path or file contents in the reported error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Problem {
-    /// The folder is gone or can't hold the file safely. Offer another one.
+    /// The destination cannot support safe publication. Allow a different directory.
     Folder,
-    /// The system doesn't let Damson write there.
+    /// The OS denied write access.
     Denied,
-    /// The disk is full.
     Full,
-    /// More or fewer bytes than announced.
+    /// The received byte count differs from the declared size.
     Size,
-    /// The file can't be marked as downloaded. Offer another folder.
+    /// The destination cannot preserve the required download marker.
     Unmarked,
-    /// All numbered names are taken as well.
+    /// All candidate names, including numbered alternatives, are occupied.
     Taken,
-    /// Something else touched the unfinished file.
+    /// The temporary file no longer matches the expected identity or contents.
     Changed,
-    /// Any other failure of the disk.
+    /// Unclassified storage failure.
     Storage,
-    /// It failed, and a file could not be removed from the folder again.
+    /// Cleanup could not confirm removal. The destination may contain residual data.
     Leftover,
 }
 
@@ -42,9 +41,9 @@ fn problem(error: io::Error) -> Problem {
     }
 }
 
-/// One unfinished file. Dropping it removes the file again.
-///
-/// It has no `Debug`, because names of files and folders are private.
+/// Owns a temporary file until publication. Drop attempts cleanup, but callers
+/// that need to report cleanup failures must stop the transfer explicitly.
+/// Omit `Debug` to avoid exposing local paths.
 pub struct Saving {
     folder: PathBuf,
     name: FileName,
@@ -56,8 +55,8 @@ pub struct Saving {
 }
 
 impl Saving {
-    /// The folder is my own choice, never the friend's. `random` must be fresh
-    /// for every file. Only call this after I accepted the file.
+    /// Create only after local acceptance. The receiver chooses the directory
+    /// and supplies fresh randomness for each temporary file name.
     pub fn start(
         folder: &Path,
         name: FileName,
@@ -70,7 +69,7 @@ impl Saving {
         if !folder.is_absolute() {
             return Err(Problem::Folder);
         }
-        // My folder may be a link. Follow it once and stay there.
+        // Resolve the selected directory once so a retargeted symlink cannot redirect later writes.
         let folder = folder.canonicalize().map_err(problem)?;
         #[cfg(unix)]
         {
@@ -92,12 +91,12 @@ impl Saving {
         })
     }
 
-    /// Bytes handed to the system so far. They can still be lost until `finish`.
+    /// Bytes accepted by the OS. Durability requires a successful `finish`.
     pub fn written(&self) -> u64 {
         self.written
     }
 
-    /// After an error only `stop` is left.
+    /// A failed write invalidates the transfer. Only cleanup may follow.
     pub fn write(&mut self, piece: &[u8]) -> Result<(), Problem> {
         let result = self.append(piece);
         self.failed |= result.is_err();
@@ -120,16 +119,14 @@ impl Saving {
         Ok(())
     }
 
-    /// Compare the hash of all pieces with the friend's before calling this.
-    ///
-    /// Returns the name in the folder, which can have a number. Only then is
-    /// the file complete. A cleanup failure can leave a file behind.
+    /// Verify the received digest against the sender's before publication.
+    /// Return the actual local name, including any collision suffix. A cleanup
+    /// error can leave a file on disk even when publication reports failure.
     pub fn finish(mut self) -> Result<String, Problem> {
         self.commit()
             .map_err(|why| self.clean().err().unwrap_or(why))
     }
 
-    /// Remove the unfinished file.
     pub fn stop(mut self) -> Result<(), Problem> {
         self.clean()
     }
@@ -178,8 +175,7 @@ impl Saving {
         }
     }
 
-    /// Give the file its name. A link fails if the name is taken, while a
-    /// rename would replace the other file.
+    /// Publish with an exclusive hard link. A rename could overwrite an existing file.
     fn link(&self, scratch: &Path) -> Result<String, Problem> {
         for name in self.name.candidates() {
             match at(Step::Link).and_then(|()| fs::hard_link(scratch, self.folder.join(&name))) {
@@ -193,7 +189,7 @@ impl Saving {
 
     fn settle(&mut self, target: &Path, id: Id) -> Result<(), Problem> {
         self.check(target, id)?;
-        // Windows can't sync a folder. This writes the new name as well.
+        // Flush the file after linking because this path cannot sync the directory on Windows.
         #[cfg(windows)]
         if let Some(scratch) = &self.scratch {
             scratch.file.sync_all().map_err(problem)?;
@@ -207,7 +203,7 @@ impl Saving {
         self.check(target, id)
     }
 
-    /// As soon as the name can be seen, and again after the other one is gone.
+    /// Recheck the published file before and after removing its temporary name.
     fn check(&self, target: &Path, id: Id) -> Result<(), Problem> {
         let marked = at(Step::Check).is_ok() && mark::is_set(target);
         if !holds(target, id, Some(self.size)) {
@@ -226,7 +222,7 @@ impl Drop for Saving {
     }
 }
 
-/// The open file under its random name.
+/// The open handle anchors the identity of the temporary file.
 struct Scratch {
     path: PathBuf,
     file: File,
@@ -238,7 +234,7 @@ impl Scratch {
         let file = at(Step::Create)
             .and_then(|()| create(&path))
             .map_err(problem)?;
-        // Without its identity it can't be told from the file of somebody else.
+        // Cleanup must distinguish this file from a replacement at the same path.
         let id = Found::file(&file).map_err(|_| Problem::Leftover)?.id;
         let scratch = Self { path, file, id };
         match scratch.mark() {
@@ -251,9 +247,9 @@ impl Scratch {
         at(Step::Mark)
             .and_then(|()| mark::set(&self.file, &self.path))
             .map_err(|_| Problem::Unmarked)?;
-        // The disk may know no links, or keep the mark beside the file. Find
-        // out while the file is empty. Windows keeps it inside the file, and
-        // doesn't remove a second name while the file is open.
+        // Test hard-link support and marker visibility before writing payload bytes.
+        // Skip the probe on Windows, where the marker is a file stream and the
+        // open handle prevents unlinking the probe.
         #[cfg(not(windows))]
         {
             let second = self.path.with_extension("test");
@@ -271,18 +267,18 @@ impl Scratch {
         Ok(())
     }
 
-    /// Remove my file, but not another one that has its name now.
+    /// Check the file identity before attempting to remove the temporary entry.
     fn remove(self) -> Result<(), Problem> {
         let Self { path, file, id } = self;
         at(Step::Remove).map_err(|_| Problem::Leftover)?;
         if holds(&path, id, None) {
-            // Windows removes a file only after it is closed. Elsewhere it
-            // stays open, so that its identity can't pass to another file.
+            // Windows requires closing this handle before deletion. Elsewhere, keep it
+            // open to prevent reuse of its file ID during the check.
             #[cfg(windows)]
             drop(file);
             return fs::remove_file(path).map_err(|_| Problem::Leftover);
         }
-        // Somebody removed it, or gave it another name.
+        // A missing path does not prove deletion. The file may have been renamed.
         match Found::file(&file) {
             Ok(found) if found.names == 0 => Ok(()),
             _ => Err(Problem::Leftover),
@@ -290,7 +286,7 @@ impl Scratch {
     }
 }
 
-/// Fails if the name exists, even as a link. Never makes a file executable.
+/// Exclusive creation rejects occupied names, including symbolic links.
 fn create(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
@@ -302,7 +298,7 @@ fn create(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // Others can read. Nobody can change, move or remove it meanwhile.
+        // Share read access only. Deny writes, renames and deletion while the handle is open.
         const FILE_SHARE_READ: u32 = 1;
         options.share_mode(FILE_SHARE_READ);
     }
@@ -320,26 +316,25 @@ pub(super) fn outside(folder: &Path, private: &Path) -> bool {
         .all(|parent| Found::path(parent).is_ok_and(|entry| entry.id != root.id))
 }
 
-/// Whether the name belongs to my file, and to all of it if the size is given.
+/// Compare file identity and, when provided, the expected final byte count.
 fn holds(path: &Path, id: Id, size: Option<u64>) -> bool {
     Found::path(path).is_ok_and(|found| found.id == id && size.is_none_or(|n| n == found.size))
 }
 
-/// Take a name back, but never from a file of somebody else.
-///
-/// The system has no call that compares and removes at once. A program of mine
-/// that puts another file there in this very moment would lose it.
+/// Remove a directory entry only after checking its identity. The check and
+/// unlink are separate operations. Another process can replace the entry in
+/// between, so the destination must be under the local user's control.
 fn withdraw(path: &Path, id: Id) -> bool {
     holds(path, id, None) && fs::remove_file(path).is_ok()
 }
 
-/// The disk and the number of the file on it.
+/// Volume or device ID paired with the file ID on that volume.
 type Id = (u64, u64);
 
 struct Found {
     id: Id,
     size: u64,
-    /// Zero after the last name of an open file was removed.
+    /// An unlinked file can remain open with a link count of zero.
     names: u64,
 }
 
@@ -349,7 +344,7 @@ impl Found {
         file.metadata().map(Self::new)
     }
 
-    /// Links aren't followed.
+    /// Inspect the directory entry without following a symbolic link.
     fn path(path: &Path) -> io::Result<Self> {
         path.symlink_metadata().map(Self::new)
     }
@@ -399,7 +394,7 @@ mod number {
             })
         }
 
-        /// Links aren't followed. Asks for no access, so it never disturbs.
+        /// Request metadata without data access and inspect the reparse point itself.
         pub fn path(path: &Path) -> io::Result<Self> {
             let file = OpenOptions::new()
                 .access_mode(0)
@@ -527,7 +522,7 @@ mod mark {
     }
 }
 
-/// Other systems have no common mark that they check. Save nothing there.
+/// Fail closed on platforms without a supported download marker.
 #[cfg(not(any(windows, target_os = "macos")))]
 mod mark {
     use std::{fs::File, io, path::Path};
@@ -571,7 +566,7 @@ mod tests {
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    /// In the order in which they happen.
+    /// Fault injection points in execution order.
     const STEPS: &[Step] = &[
         Step::Create,
         Step::Mark,
@@ -591,7 +586,7 @@ mod tests {
         static ACT: RefCell<Option<(Step, Act)>> = const { RefCell::new(None) };
     }
 
-    /// Do something every time a step is reached in this thread.
+    /// Install a thread-local callback for each step of the save operation.
     fn when(step: Step, act: impl FnMut() -> io::Result<()> + 'static) {
         ACT.set(Some((step, Box::new(act))));
     }
@@ -611,7 +606,6 @@ mod tests {
         })
     }
 
-    /// An empty folder of its own for every test.
     struct Folder(PathBuf);
 
     impl Folder {
@@ -708,7 +702,7 @@ mod tests {
         assert_eq!(folder.save("photo.jpg", b"newer").unwrap(), "photo (4).jpg");
         assert_eq!(folder.read("photo.jpg"), b"mine");
         assert_eq!(folder.read("photo (3).jpg"), b"new");
-        // The disk decides whether two names are the same.
+        // Name collisions follow the destination filesystem's comparison rules.
         let same = folder.0.join("PHOTO.JPG").exists();
         let other = folder.save("PHOTO.JPG", b"loud").unwrap();
         assert_eq!(other == "PHOTO.JPG", !same);
@@ -761,7 +755,7 @@ mod tests {
                 saving.write(piece.as_bytes()).unwrap();
             }
             assert_eq!(saving.write(pieces[last].as_bytes()), Err(Problem::Size));
-            // Nothing goes on after an error, not even with the right bytes.
+            // A failed write is terminal even if a subsequent buffer has the expected length.
             assert_eq!(saving.write(b""), Err(Problem::Storage));
             assert_eq!(saving.finish(), Err(Problem::Storage));
             assert!(folder.list().is_empty());
@@ -824,7 +818,7 @@ mod tests {
         assert_eq!(folder.list().len(), 2);
     }
 
-    /// Another program takes one of the two names while the file is saved.
+    /// Simulate another process replacing an entry during publication.
     #[cfg(unix)]
     #[test]
     fn a_file_of_somebody_else_is_never_removed() {
@@ -856,7 +850,7 @@ mod tests {
                         reached,
                         "{what}"
                     );
-                    // Whatever happened, a name is only reported for my file.
+                    // Report a final name only when it still resolves to the transferred file.
                     match result {
                         Ok(name) => assert_eq!(folder.read(&name), b"abc", "{what}"),
                         Err(why) => assert!(
@@ -918,7 +912,7 @@ mod tests {
                 }
             }
             assert_eq!(saving.finish(), Err(Problem::Changed));
-            // Only a file or a link that somebody else put there stays.
+            // Cleanup must preserve unrelated replacement files and links.
             assert_eq!(folder.list().len(), usize::from(matches!(change, 3 | 4)));
             assert_eq!(other.read("mine.txt"), b"abc");
         }
@@ -955,13 +949,13 @@ mod tests {
             saving.write(b"abc").unwrap();
             saving
         };
-        // The link leads elsewhere now. The file still goes where it started.
+        // Retargeting the symlink must not redirect a transfer already in progress.
         let saving = start();
         fs::remove_file(&link).unwrap();
         symlink(&other.0, &link).unwrap();
         assert_eq!(saving.finish().unwrap(), "a.txt");
         assert_eq!(fs::read(real.join("a.txt")).unwrap(), b"abc");
-        // The folder itself is replaced. Nothing is saved in the new one.
+        // Replacing the directory must not publish the file into its replacement.
         fs::remove_file(&link).unwrap();
         symlink(&real, &link).unwrap();
         let saving = start();

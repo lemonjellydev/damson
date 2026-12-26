@@ -1,10 +1,9 @@
-// The top of the chat side.
+// Shared conversation header and page selection for both window layouts.
 import { Lookup, Menu, Person, Skin, Talk } from "shared.slint";
 import { GlyphButton, Label, Portrait, SplitButton } from "parts.slint";
 
-// Pulling it takes the chat out of the window.
+// The header is the drag handle for detaching a conversation.
 export component Head inherits Rectangle {
-    // Shows the friend and what one can do with them.
     in property <bool> person;
     in property <bool> portrait: root.person;
     in property <string> title;
@@ -33,7 +32,6 @@ export component Head inherits Rectangle {
     if root.person && who.has-hover: Rectangle { x: name.x; y: 25px; width: name.width; height: 1px; background: Skin.text; }
     if root.person && Talk.verified && name.x + name.width + 60px < tools.x: Label { x: name.x + name.width + 9px; y: 9px; height: 15px; text: "Verified"; font-size: 11px; color: Skin.dim; }
     Label { x: name.x; y: 25px; height: 15px; width: max(0px, tools.x - self.x - 8px); text: root.under; color: root.under-color; font-size: 11px; overflow: elide; }
-    // The picture and the name open the profile.
     who := TouchArea {
         enabled: root.person;
         x: 21px; width: root.person ? name.x + name.width - 21px : 0px;
@@ -59,7 +57,6 @@ export component Head inherits Rectangle {
     }
 }
 
-// The page below the top.
 export component Well inherits Rectangle {
     background: Skin.page;
 }

@@ -184,7 +184,7 @@ fn expired_work_interrupts_an_idle_relay_but_normal_shutdown_does_not() {
     }
 }
 
-/// The friend's text is saved and the receipt written, then my own text is overdue.
+/// The incoming message was committed and its receipt written before a local send timed out.
 fn receipt_before(end: fn(&mut Session)) -> Result<Event, ReceiveError<()>> {
     let (mut mine, mut friend, line) = both();
     let key = friend.send("theirs".into(), soon(), &mut Store).unwrap();
@@ -217,7 +217,7 @@ fn a_text_stays_pending_until_its_receipt_was_read() {
     assert!(matches!(kept, Ok(Event::Delivered(_))));
 }
 
-/// The friend's file is published and confirmed, then my own text is overdue.
+/// File publication and its receipt preceded the timeout of an unrelated outgoing text.
 fn file_before(end: fn(&mut Session)) -> Result<Event, ReceiveError<()>> {
     let (mut mine, mut friend, line) = both();
     let next = |s: &mut Session| match s.next_event(soon(), &mut Store) {

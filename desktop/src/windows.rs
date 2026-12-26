@@ -1,4 +1,5 @@
-//! The window on the screen: the chat splits off into its own window, follows the pointer, snaps
+//! Coordinates native window placement, focus and pointer capture while the chat
+//! detaches or docks. The `dock` module computes geometry in physical pixels.
 //! back beside the list and joins again.
 
 use crate::app::{App, later, soon, with_app};
@@ -12,17 +13,17 @@ use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::Window as RealWindow;
 
-/// The narrowest chat window, at 100% scaling. The same as in `windows.slint`.
+/// Minimum chat width in logical pixels. Keep in sync with `windows.slint`.
 const MIN_CHAT: f32 = 280.0;
-/// The list's other side when it stands alone, at 100% scaling.
+/// Default standalone list height and shelf width in logical pixels.
 const ALONE_HIGH: f32 = 600.0;
 const ALONE_WIDE: f32 = 640.0;
-/// Between the list and a split chat after the layout changed, at 100% scaling. More than the
-/// distance at which they snap.
+/// Leave more than the snap tolerance after a layout change to avoid
+/// immediately docking a deliberately detached chat.
 const GAP: f32 = 24.0;
-/// How long the split chat stays up after joining, so the window below can draw it first.
+/// Allow the main window to repaint before hiding the detached chat.
 const HANDOVER: Duration = Duration::from_millis(60);
-/// How long a window needs to come back from filling the screen.
+/// Delay repositioning until the window exits maximized mode.
 const RESTORE: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,7 +32,7 @@ pub enum Which {
     Chat,
 }
 
-/// Where the chat is.
+/// Current host of the conversation pane.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Place {
     Inside,
@@ -41,7 +42,7 @@ pub enum Place {
 
 #[derive(Clone, Copy)]
 pub enum Drag {
-    /// Pressed on the chat's top line inside the window, but not pulled far enough yet.
+    /// A header press remains a candidate for detachment until the drag threshold is crossed.
     Pull { from: (i32, i32) },
     Move {
         which: Which,
@@ -85,12 +86,12 @@ impl App {
         }
     }
 
-    /// The list's part of the joined window in screen pixels.
+    /// Contact list extent in physical pixels within the combined window.
     fn keep(&self) -> i32 {
         (self.main.get_keep() * self.main.window().scale_factor()).round() as i32
     }
 
-    /// The list as it stands in the joined window, whatever size it has now.
+    /// Compute the list bounds from the current combined window geometry.
     fn list_part(&self) -> Rect {
         let now = rect(self.main.window());
         match self.side() {
@@ -105,8 +106,8 @@ impl App {
         }
     }
 
-    /// The strip for a call came or went. A shelf that stands alone has no room for it, so it grows
-    /// upward, away from the chat below it.
+    /// Expand a standalone horizontal list upward when the call strip appears
+    /// to preserve the docking edge of the chat below it.
     pub fn make_room(&self, more: f32) {
         let window = self.main.window();
         if more == 0.0 || self.place == Place::Inside || self.side() != Side::Below {
@@ -158,7 +159,7 @@ impl App {
         self.chat_size = (chat.w as f32 / scale, chat.h as f32 / scale);
         self.place = Place::Outside;
         self.show_talk();
-        // Known before it appears, so it doesn't flash somewhere else.
+        // Position the detached window before showing it to prevent a visible jump.
         let window = self.chat.window();
         window.set_size(PhysicalSize::new(chat.w as u32, chat.h as u32));
         window.set_position(PhysicalPosition::new(chat.x, chat.y));
@@ -211,7 +212,7 @@ impl App {
         let _ = self.chat.hide();
     }
 
-    /// The split chat was resized by hand.
+    /// Record the resized dimensions for the next layout transition.
     pub fn note_chat_size(&mut self) {
         let window = self.chat.window();
         if self.place == Place::Outside && !window.is_maximized() && !window.is_minimized() {
@@ -220,7 +221,7 @@ impl App {
         }
     }
 
-    // ---- dragging
+    // Window dragging
 
     pub fn grab(&mut self, which: Which) {
         if !self.window(which).is_maximized() {
@@ -232,7 +233,6 @@ impl App {
         }
     }
 
-    /// The top line of the chat was pressed, in the window that shows it.
     pub fn grab_talk(&mut self) {
         match self.place {
             Place::Inside if !self.main.window().is_maximized() => {
@@ -267,7 +267,7 @@ impl App {
         }
     }
 
-    /// The window that was pressed keeps getting the pointer, and the split chat follows it.
+    /// Pointer events stay with the pressed window even when a different window moves.
     fn pull_out(&mut self) {
         let Some(Drag::Pull { from }) = self.drag else {
             return;
@@ -294,14 +294,14 @@ impl App {
         window.set_maximized(!window.is_maximized());
     }
 
-    /// `layout` is 1 for the side list and 2 for the shelf on top.
+    /// Layout indices correspond to the vertical list (1) and horizontal shelf (2).
     pub fn show_layout(&mut self, layout: i32) {
         self.main.set_layout(layout);
         for options in self.options() {
             options.set_layout(layout);
         }
         if self.place != Place::Inside {
-            // Alone, a shelf is wide and low, and a list is narrow and high.
+            // Restore the default height for a side list or width for a horizontal shelf.
             let scale = self.main.window().scale_factor();
             let part = self.list_part();
             let alone = match self.side() {
@@ -316,7 +316,7 @@ impl App {
             };
             place(self.main.window(), alone);
             if self.place == Place::Outside && !self.chat.window().is_maximized() {
-                // The list changed its shape, so the chat moves out of its way.
+                // Move the detached chat clear of the new list bounds.
                 let gap = (GAP * scale) as i32;
                 let chat = dock::beside(alone, rect(self.chat.window()), self.side(), gap);
                 let chat = self.screen().map_or(chat, |s| dock::on_screen(chat, s));
@@ -326,14 +326,14 @@ impl App {
     }
 }
 
-/// What Windows does only when asked: round the corners of a window without a system frame, and show
-/// the program's icon for it in the taskbar.
+/// Configure rounded corners for the undecorated Windows frame and load
+/// the embedded application icon for the taskbar.
 #[cfg(windows)]
 pub fn finish(window: &RealWindow) {
     use winit::platform::windows::{CornerPreference, IconExtWindows, WindowExtWindows};
     use winit::window::Icon;
     window.set_corner_preference(CornerPreference::RoundSmall);
-    // `build.rs` put it there. Without a size, Windows would scale the wrong picture.
+    // Request the target size explicitly from the icon group embedded by `build.rs`.
     let icon = |size: f64| {
         let size = (size * window.scale_factor()).round() as u32;
         Icon::from_resource(1, Some(winit::dpi::PhysicalSize::new(size, size))).ok()
@@ -345,7 +345,7 @@ pub fn finish(window: &RealWindow) {
 #[cfg(not(windows))]
 pub fn finish(_: &RealWindow) {}
 
-/// Hears when the program ends, however that came about.
+/// Handle system termination even when no close request reaches the window.
 pub struct Ending;
 
 impl CustomApplicationHandler for Ending {
@@ -355,7 +355,6 @@ impl CustomApplicationHandler for Ending {
     }
 }
 
-/// Follows the pointer and the keyboard focus.
 pub fn listen(window: &slint::Window, which: Which) {
     window.on_winit_window_event(move |window, event| {
         match event {
@@ -397,17 +396,17 @@ pub fn listen(window: &slint::Window, which: Which) {
     });
 }
 
-/// Applies the interface size to both windows. They grow or shrink with it, so everything fits.
+/// Resize both windows proportionally to preserve their logical dimensions.
 pub fn show_scale(app: &mut App) {
-    // My choice comes on top of the display's own scaling.
+    // Combine profile zoom with the display scale exactly once.
     let zoom = f32::from(app.talks.look.now.zoom) / 100.0;
     for which in [Which::Main, Which::Chat] {
         let window = app.window(which);
-        // Slint's own setting for trying other scales. If it is set, it stands for the display.
+        // An explicit Slint scale override replaces the native display scale.
         let forced = std::env::var("SLINT_SCALE_FACTOR").ok();
         let forced = forced.and_then(|v| v.parse::<f32>().ok());
         let real = window.with_winit_window(|w| w.scale_factor() as f32);
-        // Without a real window yet, there is nothing to change.
+        // Defer until the native window exists.
         let Some(display) = forced.or(real) else {
             continue;
         };

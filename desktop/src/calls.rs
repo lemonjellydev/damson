@@ -1,12 +1,14 @@
-//! The one call that can be going on. Nothing here opens the microphone. Core does that, and only
-//! after I called or answered and the friend did the other.
+//! Tracks the call displayed by the desktop and reconciles local actions with
+//! asynchronous worker events. Only the worker starts audio capture, after
+//! both participants have agreed to the call.
 
 use crate::link::{Ask, CallEnd, CallId, CallPhase, CallState, ChatId, Device, Voice};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stage {
     Live(CallPhase),
-    /// Core is ending it because I said so.
+    /// Local cancellation, decline or hangup is pending. Keep the call visible
+    /// until the worker reports the outcome, since capture may still be active.
     Ending,
     Over(CallEnd),
 }
@@ -16,15 +18,16 @@ pub struct Call {
     pub id: CallId,
     pub chat: ChatId,
     pub stage: Stage,
-    /// The buttons that start something take clicks. They appear where I may be about to click
-    /// something else.
+    /// Delay activation when a new control appears under the pointer. A click
+    /// intended for the previous view must not answer or redial a call.
     pub ready: bool,
-    /// What the devices really do, whatever the switches say.
+    /// Last reported device state, independent of the requested mute and deafen settings.
     pub mic: Device,
     pub speaker: Device,
-    /// The microphone takes longer to close than it usually does.
+    /// Show a shutdown notice only if the microphone is still stopping after the grace period.
     pub slow: bool,
-    /// What core has said is in effect, what it was asked for, and what I want.
+    /// Worker-confirmed settings, the in-flight request and the latest local selection.
+    /// Retain all three so rapid toggles cannot produce a false mute indicator.
     now: Voice,
     asked: Option<Voice>,
     wanted: Voice,
@@ -53,12 +56,13 @@ impl Call {
         !matches!(self.stage, Stage::Over(_))
     }
 
-    /// A device can still be on, and only a restart helps. This stays until then.
+    /// A failed device shutdown blocks further calls until the process restarts.
     pub fn stuck(&self) -> bool {
         self.stage == Stage::Over(CallEnd::DeviceStuck)
     }
 
-    /// Never more private than it is, or than it can still become from an order on its way.
+    /// Show mute or deafen only when the worker state, any pending request and
+    /// the latest selection all agree. An outstanding unmute can still take effect.
     pub fn voice(&self) -> Voice {
         let asked = self.asked.unwrap_or(self.wanted);
         let all = |of: fn(&Voice) -> bool| of(&self.now) && of(&asked) && of(&self.wanted);
@@ -68,12 +72,11 @@ impl Call {
         }
     }
 
-    /// Whether the microphone and the sound can be switched.
     pub fn sounding(&self) -> bool {
         self.stage == Stage::Live(CallPhase::Talking)
     }
 
-    /// One order at a time, so it is always clear what the last answer was about.
+    /// Serialize changes so each worker acknowledgment resolves one request.
     fn next(&mut self) -> Option<Ask> {
         if self.asked.is_some() || self.wanted == self.now {
             return None;
@@ -94,12 +97,11 @@ impl Calls {
         self.now.as_ref().filter(|c| c.live())
     }
 
-    /// Whether another call can start.
     pub fn free(&self) -> bool {
         !self.now.is_some_and(|c| c.live() || c.stuck())
     }
 
-    /// The call that a button was drawn for, unless it is over or gone.
+    /// Reject delayed actions from a previous call, including calls with the same peer.
     fn named(&mut self, id: CallId) -> Option<&mut Call> {
         self.now.as_mut().filter(|c| c.id == id && c.live())
     }
@@ -117,8 +119,7 @@ impl Calls {
         Some(Ask::AnswerCall(id))
     }
 
-    /// Cancels, declines or hangs up. The strip stays until core has done it, because the
-    /// microphone can still be open.
+    /// Enter `Ending` immediately to prevent repeated hangup commands.
     pub fn end(&mut self, id: CallId) -> Option<Ask> {
         let call = self.named(id)?;
         let ringing = call.stage == Stage::Live(CallPhase::Ringing);
@@ -129,7 +130,7 @@ impl Calls {
         Some(Ask::EndCall(id))
     }
 
-    /// While I'm deafened, the microphone is off anyway and keeps its own setting.
+    /// Deafen suspends capture without changing the mute preference restored afterward.
     pub fn mute(&mut self, id: CallId) -> Option<Ask> {
         let call = self.named(id).filter(|c| c.sounding())?;
         let voice = call.voice();
@@ -146,12 +147,12 @@ impl Calls {
         call.next()
     }
 
-    /// Closes what is left of a call that is over.
+    /// Dismiss a completed call while retaining any unresolved device warning.
     pub fn close(&mut self, id: CallId) {
         self.now.take_if(|c| c.id == id && !c.live() && !c.stuck());
     }
 
-    /// The buttons have been there for long enough.
+    /// Ignore activation timers from earlier calls or phases.
     pub fn arm(&mut self, id: CallId, stage: Stage) {
         if let Some(call) = self.now.as_mut()
             && (call.id, call.stage) == (id, stage)
@@ -160,12 +161,12 @@ impl Calls {
         }
     }
 
-    /// The newest setting of the switches, once core has answered the one before.
+    /// Submit any changes made while the previous request was in flight.
     pub fn next(&mut self) -> Option<Ask> {
         self.now.as_mut().filter(|c| c.sounding())?.next()
     }
 
-    /// Closing the microphone is only worth a word if it takes a while.
+    /// Show the notice only if capture is still stopping for this call.
     pub fn linger(&mut self, id: CallId) {
         if let Some(call) = self.named(id) {
             call.slow = call.mic == Device::Stopping;
@@ -179,12 +180,13 @@ impl Calls {
         let stage = Stage::Live(state.phase);
         let call = match &mut self.now {
             Some(call) if call.id == state.id => call,
-            // Only core knows which one is going on.
+            // A state update for a different call ID replaces the displayed call.
             now => now.insert(Call::new(state.id, state.chat, stage)),
         };
         call.now = state.voice;
         call.asked.take_if(|asked| *asked == state.voice);
-        // What I ordered is still on its way to core.
+        // A queued ringing event can arrive after the user answers. Neither that
+        // event nor a delayed phase update may undo a local hangup.
         let answered = call.stage == Stage::Live(CallPhase::Connecting);
         let old = answered && state.phase == CallPhase::Ringing;
         if call.stage != Stage::Ending && !old {
@@ -192,7 +194,7 @@ impl Calls {
         }
     }
 
-    /// Only tells what the devices do. It switches nothing and ends nothing.
+    /// Device reports update the indicators independently of call signaling.
     pub fn hear_sound(&mut self, id: CallId, mic: Device, speaker: Device) -> bool {
         let Some(call) = self.named(id) else {
             return false;
@@ -203,7 +205,7 @@ impl Calls {
         news
     }
 
-    /// Core is gone, so nobody can say anymore that a stuck device has been closed after all.
+    /// If the worker exits during a device failure, preserve the restart warning.
     pub fn lose(&mut self) {
         if let Some(call) = &mut self.now
             && [call.mic, call.speaker].contains(&Device::Stuck)
@@ -264,7 +266,7 @@ mod tests {
     fn only_a_settled_button_answers_and_only_once() {
         let mut calls = heard(FIRST, Ringing);
         assert!(calls.answer(FIRST).is_none() && calls.end(FIRST).is_none());
-        // A call that rang before doesn't make this one ready.
+        // A previous call's activation timer cannot enable this call's controls.
         calls.arm(SECOND, Stage::Live(Ringing));
         calls.arm(FIRST, Stage::Over(CallEnd::Missed));
         assert!(calls.answer(FIRST).is_none());
@@ -272,7 +274,7 @@ mod tests {
         assert!(calls.mute(FIRST).is_none() && calls.deafen(FIRST).is_none());
         assert!(calls.answer(FIRST) == Some(Ask::AnswerCall(FIRST)));
         assert!(calls.answer(FIRST).is_none());
-        // Core said this before it got my answer.
+        // Simulate a ringing event queued before the worker received the answer.
         calls.hear(state(FIRST, Ringing, Voice::default()));
         assert_eq!(stage(&calls), Stage::Live(Connecting));
         assert!(calls.answer(FIRST).is_none());
@@ -305,7 +307,7 @@ mod tests {
             calls.close(FIRST);
             assert!(calls.now.is_some());
         }
-        // The same number from the other side is another call.
+        // Incoming and outgoing IDs have separate number spaces.
         let mut calls = heard(CallId::Mine(Ticket(1)), Talking);
         assert!(calls.end(FIRST).is_none());
     }
@@ -317,7 +319,7 @@ mod tests {
             calls.arm(FIRST, Stage::Live(phase));
             assert!(calls.end(FIRST) == Some(Ask::EndCall(FIRST)), "{phase:?}");
             assert!(calls.end(FIRST).is_none());
-            // The friend answers at the same moment.
+            // The remote answer races with local cancellation.
             calls.hear(state(FIRST, Talking, Voice::default()));
             assert_eq!(stage(&calls), Stage::Ending);
             assert!(calls.live().is_some(), "the microphone can still be open");
@@ -343,14 +345,14 @@ mod tests {
         assert_eq!(calls.now, None);
     }
 
-    /// Every order of clicks and answers, up to seven steps. Core does what it is asked in turn.
+    /// Exhaustively interleave toggles and ordered worker responses for up to seven steps.
     #[test]
     fn the_window_never_claims_more_privacy_than_there_is() {
         const STEPS: u32 = 7;
         for mut plan in 0..4_u32.pow(STEPS) {
             let mut calls = heard(FIRST, Talking);
             let (mut real, mut asks) = (Voice::default(), Vec::new());
-            // The two switches as the person sees them.
+            // Model the latest local selections independently of the worker.
             let mut switches = Voice::default();
             for _ in 0..STEPS {
                 let seen = calls.now.unwrap().voice();
@@ -374,7 +376,7 @@ mod tests {
                         calls.hear(state(FIRST, Talking, real));
                         asks.extend(calls.next());
                     }
-                    // Other news says nothing new about the switches.
+                    // An unrelated device report must not acknowledge a pending settings change.
                     _ => {
                         calls.hear(state(FIRST, Talking, real));
                         calls.hear_sound(FIRST, Device::Stuck, Device::Missing);
@@ -391,7 +393,7 @@ mod tests {
                 let ahead = ahead.next().unwrap_or(real);
                 assert!(!seen.muted || (real.muted && ahead.muted));
                 assert!(!seen.deaf || (real.deaf && ahead.deaf));
-                // Switching one off shows at once.
+                // Disabling either privacy control must clear its indicator immediately.
                 assert!(!seen.muted || switches.muted);
                 assert!(!seen.deaf || switches.deaf);
             }
@@ -500,7 +502,7 @@ mod tests {
         let new = calls.now.unwrap();
         assert_eq!((new.mic, new.speaker), (Device::Off, Device::Off));
         assert!(!calls.hear_sound(FIRST, bad, bad));
-        // The same number from the other side.
+        // The same numeric ID in the opposite direction identifies a different call.
         assert!(!calls.hear_sound(CallId::Mine(Ticket(2)), bad, bad));
         assert_eq!(calls.now, Some(new));
     }
@@ -529,7 +531,7 @@ mod tests {
         }
     }
 
-    /// Hanging up myself must not hide that the microphone can still be on.
+    /// Local hangup must preserve a warning about potentially active capture.
     #[test]
     fn a_stuck_device_stays_until_the_program_ends() {
         for (phase, hang_up) in [(Connecting, true), (Talking, false), (Talking, true)] {
@@ -543,7 +545,7 @@ mod tests {
             assert!(calls.hear_end(FIRST, CallEnd::DeviceStuck));
             let stuck = calls.now.unwrap();
             assert!(stuck.stuck() && !stuck.live() && stuck.mic == Device::Stuck);
-            // No button, no late news and no other call takes it away.
+            // Neither dismissal nor subsequent events can clear the restart requirement.
             calls.close(FIRST);
             assert!(!calls.hear_end(FIRST, CallEnd::Mine));
             assert!(!calls.hear_sound(FIRST, Device::Off, Device::Off));

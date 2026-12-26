@@ -1,4 +1,6 @@
-//! Turns what the window knows into what it shows.
+//! Builds Slint rows, labels and action states from the desktop model. Rendering
+//! must preserve the difference between local persistence, remote confirmation
+//! and an unknown outcome, even after a connection closes.
 
 use crate::calls::{Call, Stage};
 use crate::clock::Moment;
@@ -12,10 +14,9 @@ use crate::{CallItem, ChatItem, Hit, Line};
 use chrono::TimeZone;
 use slint::StyledText;
 
-/// A pause of this many seconds gets a new time in the conversation.
+/// Minimum gap in seconds before displaying a new timestamp within a conversation.
 const PAUSE: i64 = 5 * 60;
 
-/// "friend", "removed" or "blocked"
 pub fn bond(chat: &Chat) -> &'static str {
     match chat.bond {
         Bond::Friend => "friend",
@@ -24,7 +25,7 @@ pub fn bond(chat: &Chat) -> &'static str {
     }
 }
 
-/// "play", "online" or "offline"
+/// Hide activity for disconnected, removed and blocked contacts.
 pub fn state(chat: &Chat) -> &'static str {
     match chat.presence {
         _ if chat.bond != Bond::Friend => "offline",
@@ -45,7 +46,6 @@ pub fn doing(chat: &Chat) -> String {
     }
 }
 
-/// Whether they are there, for their card.
 pub fn standing(chat: &Chat) -> &'static str {
     match (chat.bond, chat.presence) {
         (Bond::Removed, _) => "Removed",
@@ -64,7 +64,7 @@ fn duration(minutes: u32) -> String {
     }
 }
 
-/// Stands in for a missing picture.
+/// Fallback avatar when no image is available.
 pub fn initial(name: &str) -> String {
     let first = name.trim().chars().next();
     first
@@ -72,7 +72,6 @@ pub fn initial(name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// A chat as a row of the list.
 fn row(chat: &Chat) -> ChatItem {
     ChatItem {
         id: format!("c{}", chat.id.0).into(),
@@ -90,7 +89,7 @@ fn row(chat: &Chat) -> ChatItem {
     }
 }
 
-/// Everybody I blocked, for the settings.
+/// Filter the contact list for the blocked contacts settings page.
 pub fn blocked(talks: &Talks) -> Vec<ChatItem> {
     let blocked = talks.chats.iter().filter(|c| c.bond == Bond::Blocked);
     let mut blocked: Vec<_> = blocked.map(row).collect();
@@ -98,10 +97,10 @@ pub fn blocked(talks: &Talks) -> Vec<ChatItem> {
     blocked
 }
 
-/// The orders of the list. The first is the one core gives.
+/// The default sort preserves the worker's conversation order.
 pub const ORDERS: [&str; 3] = ["Newest first", "Online first", "By name"];
 
-/// Requests first, then the chats.
+/// Pending requests precede conversations.
 pub fn list(talks: &Talks, find: &str, order: &str) -> Vec<ChatItem> {
     let find = find.trim().to_lowercase();
     let wanted = |name: &str| name.to_lowercase().contains(&find);
@@ -118,7 +117,7 @@ pub fn list(talks: &Talks, find: &str, order: &str) -> Vec<ChatItem> {
     for (item, chat) in chats.iter_mut().zip(&talks.chats) {
         item.unread += i32::from(talks.has_new_offer(chat.id));
     }
-    // Sorting keeps the order of equal rows.
+    // Stable sorting preserves the worker's order for ties.
     if order == ORDERS[1] {
         chats.sort_by_key(|c| c.state == "offline");
     } else if order == ORDERS[2] {
@@ -128,8 +127,8 @@ pub fn list(talks: &Talks, find: &str, order: &str) -> Vec<ChatItem> {
     all.filter(|f| wanted(&f.name)).collect()
 }
 
-/// The conversation as lines, with one for each new day. "Delivered" is marked once, at my newest
-/// message. Whatever isn't delivered is always marked.
+/// Insert separators at local day boundaries. Show a delivery check only
+/// on the latest outgoing row. Earlier unresolved sends retain their status.
 pub fn lines(rows: &[Row], now: i64, zone: &impl TimeZone) -> Vec<Line> {
     let mine = |r: &Row| matches!(r.body, Body::Mine(..) | Body::File { mine: true, .. });
     let newest = rows.iter().rposition(mine);
@@ -197,7 +196,7 @@ pub fn lines(rows: &[Row], now: i64, zone: &impl TimeZone) -> Vec<Line> {
         };
         lines.push(Line {
             kind: "text".into(),
-            // Plain text only: a message must never be read as markup.
+            // Render peer-provided text literally to prevent markup interpretation.
             text: StyledText::from_plain_text(text),
             label: text.as_str().into(),
             clock: at.map(Moment::time).unwrap_or_default().into(),
@@ -211,7 +210,8 @@ pub fn lines(rows: &[Row], now: i64, zone: &impl TimeZone) -> Vec<Line> {
     lines
 }
 
-/// A file in the conversation. In every state it says once what it is.
+/// Transfer state determines the progress, explanation and available controls.
+/// Keep the offered name visible even when the file was saved under another name.
 fn file(mine: bool, name: &FileName, size: u64, state: &FileState) -> Line {
     let whole = bytes(size, size);
     let done = |written: u64| {
@@ -274,7 +274,7 @@ fn file(mine: bool, name: &FileName, size: u64, state: &FileState) -> Line {
     }
 }
 
-/// Stands at the end of the conversation until I answer it.
+/// Pending offers remain separate from durable history rows.
 pub fn offered(offer: &Offer) -> Line {
     let (start, end) = offer.name.shown();
     Line {
@@ -287,13 +287,13 @@ pub fn offered(offer: &Offer) -> Line {
         note: offer.problem.map_or("", file_problem).into(),
         offer: true,
         answered: offer.answered,
-        // Another folder helps with these.
+        // Destination failures that permit retrying in another directory.
         elsewhere: matches!(offer.problem, Some(FileProblem::Folder | FileProblem::Full)),
         ..Default::default()
     }
 }
 
-/// The file above the writing box: its name in two parts, and what there is to know about it.
+/// Split the attachment name for display and prioritize validation errors over size.
 pub fn parcel(parcel: &Parcel) -> (String, String, String) {
     let (start, end) = match &parcel.name {
         Ok(name) => name.shown(),
@@ -307,9 +307,9 @@ pub fn parcel(parcel: &Parcel) -> (String, String, String) {
     (start.into(), end.into(), detail)
 }
 
-/// A size like systems show it, in the unit that fits `whole`.
+/// Choose a single decimal unit from the total so progress and file size use the same scale.
 fn bytes(size: u64, whole: u64) -> String {
-    // From this size on, the smaller unit would be rounded up to 1000.
+    // Switch to MB before rounding would display 1000 KB.
     let (unit, name) = match whole {
         0..1_000 => return format!("{size} {}", if whole == 1 { "byte" } else { "bytes" }),
         1_000..999_500 => (1_000, "KB"),
@@ -324,7 +324,7 @@ fn bytes(size: u64, whole: u64) -> String {
     }
 }
 
-// A file row can outlive the connection that carried it.
+// Describe the interrupted transfer independently of the current connection state.
 fn transfer_outcome(problem: FileProblem) -> &'static str {
     match problem {
         FileProblem::NotConnected => "The connection ended.",
@@ -349,9 +349,9 @@ fn file_problem(problem: FileProblem) -> &'static str {
     }
 }
 
-/// Says who wrote each message, and groups them into runs.
+/// Group consecutive messages by sender within each day.
 pub fn roll(lines: &mut [Line], me: &str, friend: &str, compact: bool) {
-    // Who wrote last, unless a new day came after it.
+    // A day separator or an unreadable row breaks the sender group.
     let mut last = None;
     for (i, line) in lines.iter_mut().enumerate() {
         if line.kind != "text" && line.kind != "file" {
@@ -371,12 +371,11 @@ pub fn roll(lines: &mut [Line], me: &str, friend: &str, compact: bool) {
     }
 }
 
-/// How much of a found message is shown before and after the place where the text begins, in
-/// characters.
+/// Search snippet context on either side of the match start, measured in characters.
 const BEFORE: usize = 24;
 const AFTER: usize = 300;
 
-/// The part of a message around the first match, in one line. `wanted` is in small letters.
+/// Build a single-line snippet around the first match. `wanted` is already lowercase.
 fn part(text: &str, wanted: &str) -> String {
     let place = match_start(text, wanted).unwrap_or(0);
     let near = place <= 2 * BEFORE;
@@ -394,7 +393,6 @@ fn part(text: &str, wanted: &str) -> String {
     part
 }
 
-/// The messages that were found.
 pub fn hits(search: &Search, me: &str, friend: &str, now: i64, zone: &impl TimeZone) -> Vec<Hit> {
     let now = Moment::new(zone, now);
     let wanted = search.text.to_lowercase();
@@ -417,7 +415,6 @@ pub fn hits(search: &Search, me: &str, friend: &str, now: i64, zone: &impl TimeZ
     search.rows.iter().filter_map(hit).collect()
 }
 
-/// What stands above the messages that were found.
 pub fn search_note(search: &Search) -> String {
     match search.state {
         Finding::TooLong => "This text is too long to look for.".into(),
@@ -443,16 +440,15 @@ pub fn search_note(search: &Search) -> String {
     }
 }
 
-/// Damaged messages can't be searched.
+/// Unreadable records can make the result set incomplete.
 const UNREAD: &str = "Some messages couldn't be read.";
 
-/// How long my code still works. `None` once it is over. Both times are in UTC seconds.
+/// Both inputs are Unix seconds. An expired invitation has no remaining lifetime.
 pub fn expires(at: i64, now: i64) -> Option<String> {
     let left = at.saturating_sub(now);
     (left > 0).then(|| format!("Expires in {}:{:02}", left / 60, left % 60))
 }
 
-/// When somebody used my code, if that is known.
 pub fn asked(at: i64, zone: &impl TimeZone) -> String {
     Moment::new(zone, at).map_or("Used your code".into(), |at| {
         format!("Used your code at {}", at.time())
@@ -480,7 +476,7 @@ fn why(problem: Problem) -> &'static str {
     }
 }
 
-/// What stands above the text field when something is wrong, and what one can do about it.
+/// Conversation notice and optional recovery action above the editor.
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct Notice {
     pub headline: &'static str,
@@ -493,7 +489,7 @@ pub const TRY_NOW: &str = "Try Now";
 pub const ADD_FRIEND: &str = "Add Friend";
 pub const UNBLOCK: &str = "Unblock";
 
-/// Whatever needs an answer comes first, then what keeps messages from going out.
+/// Prioritize pending decisions over general connectivity notices.
 pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) -> Notice {
     let say = |headline, detail: &str, action| Notice {
         headline,
@@ -561,7 +557,7 @@ pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) ->
             };
             return say("Your unsent text can't be read", detail, "");
         }
-        // There is nothing else to do here than reading.
+        // Prioritize history errors in read-only conversations.
         Some(Trouble::History(problem)) if chat.bond != Bond::Friend => {
             return say("Messages can't be shown", why(problem), "");
         }
@@ -601,7 +597,7 @@ pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) ->
     }
 }
 
-/// Whether anything can go out right now.
+/// Operations requiring a live session are disabled during contact removal.
 pub fn reachable(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) -> bool {
     let there = connection == Connection::Online && state(chat) != "offline";
     !broken && there && !talk.parting()
@@ -617,7 +613,7 @@ pub fn ready(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) -> 
         && (talk.parcel.is_none() || reachable(broken, connection, chat, talk))
 }
 
-/// The ID that a button on the strip sends back.
+/// Encode both direction and sequence so simultaneous call IDs remain distinct.
 pub fn call_id(id: CallId) -> String {
     match id {
         CallId::Mine(ticket) => format!("m{}", ticket.0),
@@ -625,8 +621,8 @@ pub fn call_id(id: CallId) -> String {
     }
 }
 
-/// A device that isn't closed although it should be, the microphone first. It counts whatever I have
-/// switched off.
+/// Report unresolved shutdown even when mute or deafen is enabled.
+/// A potentially active microphone takes precedence over playback errors.
 fn unclosed(call: &Call) -> Option<&'static str> {
     match (call.mic, call.speaker) {
         (Device::Stuck, _) => Some("Mic may be on"),
@@ -636,14 +632,14 @@ fn unclosed(call: &Call) -> Option<&'static str> {
     }
 }
 
-/// What keeps us from hearing each other. What I switched off myself is no trouble.
+/// Report faults only for audio paths the user has enabled.
 fn trouble(call: &Call) -> Option<&'static str> {
     use Device::{Denied, Missing, Restricted};
     let voice = call.voice();
     let quiet = !voice.deaf && matches!(call.speaker, Denied | Restricted | Missing);
     let mic = match call.mic {
         _ if voice.muted || voice.deaf => None,
-        // Something that I can do comes before what is broken.
+        // Prioritize microphone permission prompts over playback failures.
         #[cfg(any(test, target_os = "macos"))]
         Device::Asking => Some("Mic needs your OK"),
         Denied => Some("No mic access"),
@@ -655,7 +651,7 @@ fn trouble(call: &Call) -> Option<&'static str> {
     mic.or(quiet.then_some("No sound"))
 }
 
-/// The strip for a call. `again` says whether the friend can be called right now.
+/// Derive call controls from the current phase and the contact's redial eligibility.
 pub fn call(call: &Call, chat: &Chat, again: bool) -> CallItem {
     use CallPhase::{Calling, Connecting, Ringing, Talking};
     let (stage, doing) = match call.stage {
@@ -664,7 +660,7 @@ pub fn call(call: &Call, chat: &Chat, again: bool) -> CallItem {
         Stage::Live(Connecting) => ("starting", "Connecting"),
         Stage::Live(Talking) => ("on", "In a call"),
         Stage::Ending => ("ending", "Ending"),
-        // "ending" has no buttons. There is nothing to close and nobody to call before a restart.
+        // Reuse the buttonless ending state until restart so a device warning cannot be dismissed.
         Stage::Over(why) => (
             if call.stuck() { "ending" } else { "over" },
             match why {
@@ -675,7 +671,7 @@ pub fn call(call: &Call, chat: &Chat, again: bool) -> CallItem {
                 CallEnd::Crossed => "You called each other",
                 CallEnd::NotConnected => "Not connected",
                 CallEnd::Lost => "Connection lost",
-                // If it isn't certain that the microphone is closed, it could be that.
+                // Treat an unconfirmed microphone shutdown as potentially active capture.
                 CallEnd::DeviceStuck
                     if call.speaker == Device::Stuck && call.mic == Device::Off =>
                 {
@@ -736,12 +732,12 @@ pub fn profile_problem(problem: ProfileProblem) -> &'static str {
     }
 }
 
-/// Why the look that I chose is gone after a restart.
 pub fn not_saved(problem: ProfileProblem) -> String {
     format!("This look isn't saved. {}", profile_problem(problem))
 }
 
-/// What to know before answering a request. `rival` if somebody else is asking with the same name.
+/// Explain how the request relates to known contacts and competing requests.
+/// A shared display name alone cannot establish identity.
 pub fn advice(known: RequestMatch, name: &str, rival: bool) -> String {
     match known {
         RequestMatch::New | RequestMatch::SameName if rival => format!(
@@ -766,7 +762,7 @@ pub fn advice(known: RequestMatch, name: &str, rival: bool) -> String {
     }
 }
 
-/// Stands in the chat while another friend has the same name and this one isn't verified.
+/// Flag an unverified contact whose display name matches another contact.
 pub fn namesake(name: &str) -> Notice {
     Notice {
         headline: "Two friends have the same name",
@@ -775,7 +771,7 @@ pub fn namesake(name: &str) -> Notice {
     }
 }
 
-/// The question before a friendship ends: a headline, what it means, and the button.
+/// Build the confirmation prompt for removing or blocking a contact.
 pub fn parting(change: &Management, chat: &Chat) -> Option<(String, &'static str, &'static str)> {
     let name = &chat.name;
     match (change, chat.bond) {
@@ -802,7 +798,6 @@ pub fn parting(change: &Management, chat: &Chat) -> Option<(String, &'static str
     }
 }
 
-/// Why a change to a friend didn't work.
 pub fn manage_problem(problem: ManageProblem) -> &'static str {
     match problem {
         ManageProblem::NameNotValid => profile_problem(ProfileProblem::NameNotValid),
@@ -815,7 +810,6 @@ pub fn manage_problem(problem: ManageProblem) -> &'static str {
     }
 }
 
-/// The same with a headline, for a message of its own.
 pub fn unmanaged(change: &Management, problem: ManageProblem, chat: &Chat) -> (String, String) {
     let why = manage_problem(problem);
     if problem == ManageProblem::DurabilityUnknown {
@@ -831,12 +825,10 @@ pub fn unmanaged(change: &Management, problem: ManageProblem, chat: &Chat) -> (S
     }
 }
 
-/// Why there is no code.
 pub fn no_code(problem: Problem) -> String {
     format!("There is no code. {}", why(problem))
 }
 
-/// How the request with somebody's code is doing, if there is one.
 pub fn joining(joining: Joining) -> &'static str {
     match joining {
         Joining::Idle => "",
@@ -866,7 +858,7 @@ pub fn joining(joining: Joining) -> &'static str {
     }
 }
 
-/// When I accepted a request and that made no friend for sure.
+/// Explain why approval did not establish a confirmed friendship.
 pub fn unmade(name: &str, how: Answered) -> String {
     match how {
         Answered::Accepted(_) | Answered::Declined => String::new(),
@@ -882,7 +874,7 @@ pub fn unmade(name: &str, how: Answered) -> String {
     }
 }
 
-/// What came of comparing values with a friend.
+/// Distinguish an actual mismatch from a failure to persist the verification result.
 pub fn compared(compared: Compared, name: &str) -> String {
     match compared {
         Compared::Idle => String::new(),
@@ -906,7 +898,7 @@ pub fn compared(compared: Compared, name: &str) -> String {
     }
 }
 
-/// A code or a value in groups of four, so it can be read out.
+/// Group codes and comparison values for verbal verification.
 pub fn grouped(text: &str) -> String {
     let mut out = String::with_capacity(text.len() * 5 / 4);
     for (i, letter) in text.chars().enumerate() {
@@ -950,7 +942,7 @@ mod tests {
     };
     const DEAF: Voice = Voice { deaf: true, ..OPEN };
 
-    /// A call in which core has confirmed my switches and told about the devices.
+    /// Construct an active call with worker-confirmed settings and device reports.
     fn talking(voice: Voice, mic: Device, speaker: Device) -> Calls {
         let state = |voice| CallState {
             id: CALL,
@@ -991,21 +983,21 @@ mod tests {
             (OPEN, On, Missing, "No sound"),
             (OPEN, On, Denied, "No sound"),
             (OPEN, Missing, Missing, "No mic or sound"),
-            // I can do something about these.
+            // Permission prompts take precedence over a generic device error.
             (OPEN, Asking, Missing, "Mic needs your OK"),
             (OPEN, Denied, Missing, "No mic access"),
-            // What I have switched off is no trouble.
+            // A deliberately disabled path should not trigger a fault notice.
             (MUTED, Asking, On, fine),
             (MUTED, Denied, On, fine),
             (MUTED, Missing, Missing, "No sound"),
             (DEAF, Restricted, Missing, fine),
-            // Unless it can still be on.
+            // A shutdown failure remains visible even when the path is disabled.
             (OPEN, Stuck, Missing, "Mic may be on"),
             (MUTED, Stuck, On, "Mic may be on"),
             (DEAF, Stuck, Stuck, "Mic may be on"),
             (DEAF, Off, Stuck, "Sound may be on"),
             (OPEN, Denied, Stuck, "Sound may be on"),
-            // Most of the time it is closed before anybody could read this.
+            // Avoid flashing a notice for a normal microphone shutdown.
             (MUTED, Stopping, On, fine),
             (DEAF, Off, Stopping, fine),
         ] {
@@ -1045,7 +1037,7 @@ mod tests {
             ((Device::Stuck, Device::Off), mic),
             ((Device::Stuck, Device::Stuck), mic),
             ((Device::Off, Device::Stuck), sound),
-            // Only a closed microphone is certain to be off.
+            // Only a confirmed inactive microphone can suppress this warning.
             ((Device::Stopping, Device::Stuck), mic),
             ((Device::On, Device::Stuck), mic),
             ((Device::Off, Device::Off), mic),
@@ -1062,7 +1054,7 @@ mod tests {
                 assert!(item.silent && !item.again);
             }
         }
-        // Every other end can be closed.
+        // Other terminal states allow dismissal.
         let mut calls = talking(OPEN, Device::Off, Device::Off);
         assert!(calls.hear_end(CALL, CallEnd::Lost));
         assert_eq!(strip(&calls).stage, "over");
@@ -1072,7 +1064,6 @@ mod tests {
         Body::Mine("b".into(), state)
     }
 
-    /// What is said besides the messages themselves.
     fn marks(rows: &[Row]) -> Vec<String> {
         let mut all = vec![];
         for line in lines(rows, NOW, &chrono::Utc) {
@@ -1090,7 +1081,6 @@ mod tests {
         all
     }
 
-    /// The first messages of runs, with the writer and the time.
     fn firsts(rows: &[Row]) -> Vec<(bool, String, String)> {
         let mut lines = lines(rows, NOW, &chrono::Utc);
         roll(&mut lines, "Me", "Alpha", false);
@@ -1265,7 +1255,7 @@ mod tests {
         assert!(say(RequestMatch::SameName).contains("called Alpha"));
         assert!(say(RequestMatch::SameKey).contains("friends with Alpha"));
         assert!(!say(RequestMatch::New).contains("Alpha"));
-        // Only the key of a friend tells two requests with the same name apart.
+        // Use the authenticated key to distinguish requests with identical display names.
         let rival = |known| advice(known, "Alpha", true);
         assert_eq!(rival(RequestMatch::New), rival(RequestMatch::SameName));
         assert_ne!(rival(RequestMatch::New), say(RequestMatch::New));
@@ -1313,7 +1303,7 @@ mod tests {
     #[test]
     fn whoever_is_not_a_friend_can_only_be_read() {
         let mut talks = Talks::default();
-        // Whatever core still says about the connection.
+        // Ignore stale connection state after the friendship ends.
         let friend = chat(1, "Bravo", Presence::Online, Some("Game One"));
         let ended = |id, name: &str, bond| Chat {
             id: ChatId(id),
@@ -1341,12 +1331,11 @@ mod tests {
                 assert_eq!(notice(false, connection, chat, talk).action, action);
                 assert!(!ready(false, connection, chat, talk));
             }
-            // An answer that comes late doesn't hide that.
+            // A delayed response must not hide the warning.
             let why = Some(Problem::DiskFull);
             talks.hear(Tell::NotReceived { chat: chat.id, why });
             let said = notice(false, Connection::Online, chat, talks.talk(chat.id));
             assert_eq!(said.action, action);
-            // Without the messages there is nothing to read.
             let why = Problem::NewerHistory;
             talks.hear(Tell::NoHistory { chat: chat.id, why });
             let said = notice(false, Connection::Online, chat, talks.talk(chat.id));
@@ -1365,14 +1354,14 @@ mod tests {
             assert!(said.contains("disk is full") && said.contains("still reach you"));
         }
         assert!(parting(&Management::Unblock, &friend).is_none());
-        // A code that still works can tell a blocked person that I'm online.
+        // A valid invitation could reveal online presence to a blocked contact.
         for bond in [Bond::Friend, Bond::Removed] {
             let mut chat = friend.clone();
             chat.bond = bond;
             let (_, text, _) = parting(&Management::Block, &chat).unwrap();
             assert!(text.contains("this profile") && !text.contains("online"));
         }
-        // It was made, only nobody knows whether it lasts.
+        // The contact change took effect, but persistence is uncertain.
         for change in [
             Management::Rename("Bravo".into()),
             Management::Remove,
@@ -1533,18 +1522,18 @@ mod tests {
     #[test]
     fn a_found_message_is_shown_around_the_wanted_text() {
         assert_eq!(part("Good\nGAME", "game"), "Good GAME");
-        // Far in, with letters of more than one byte in front of it.
+        // Verify offsets after a long prefix containing multibyte characters.
         let far = "\u{e9}".repeat(100) + " Go \u{c9}t\u{c9} " + &"x".repeat(400);
         let shown = part(&far, "go \u{e9}t\u{e9}");
         let start = "\u{2026}".to_owned() + &"\u{e9}".repeat(BEFORE - 1) + " Go \u{c9}t\u{c9} xxx";
         assert!(shown.starts_with(&start) && shown.ends_with("xx\u{2026}"));
         assert_eq!(shown.chars().count(), BEFORE + AFTER + 2);
-        // Almost the wanted text, over and over, before it is really there.
+        // Exercise repeated partial matches before the first full match.
         let almost = "a".repeat(60_000) + "\u{c9}";
         let shown = part(&almost, &("a".repeat(255) + "\u{e9}"));
         assert_eq!(shown.chars().count(), 1 + BEFORE + 256);
         assert!(shown.ends_with("a\u{c9}"));
-        // Whatever core found it by, there is always something to read.
+        // Without a match, the excerpt starts at the beginning of the message.
         assert_eq!(part("Something else", "missing"), "Something else");
         assert_eq!(part("", "missing"), "");
     }
@@ -1608,7 +1597,6 @@ mod tests {
             search_note(&search),
             "History is busy. Please try your search again."
         );
-        // The other problems read the same everywhere, and so does saving.
         search.state = Finding::Failed(Problem::IncompleteHistory);
         assert_eq!(search_note(&search), why(Problem::IncompleteHistory));
         assert!(why(Problem::StorageBusy).starts_with("Saving takes longer"));
@@ -1750,7 +1738,7 @@ mod tests {
         let [mine, theirs] = [true, false].map(|own| shown(own, FileState::Unconfirmed(None)).note);
         assert!(mine.contains("may have arrived") && theirs.contains("may be in your folder"));
         assert!(shown(true, FileState::Waiting).moving);
-        // Only my newest message carries the mark, whatever it is.
+        // Restrict the delivery check to the newest outgoing row.
         let text = Row {
             id: RowId(8),
             at: None,

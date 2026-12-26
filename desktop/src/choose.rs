@@ -1,14 +1,15 @@
-//! Asks the system for one file or one folder. Damson goes on working meanwhile.
+//! Asynchronous native pickers for a single attachment or download directory.
+//! The caller retains the original chat or offer while the dialog is open.
 
 use std::path::PathBuf;
 
-/// Whether this system can be asked.
+/// Whether this platform supports a native picker.
 pub const READY: bool = cfg!(any(windows, target_os = "macos"));
 
 type Answer = Box<dyn FnOnce(Option<PathBuf>) + Send>;
 
-/// Asks from this window. The answer comes later and once, with nothing if I changed my mind.
-/// Returns false if the question isn't on the screen, and then there is no answer.
+/// A successful launch schedules one callback, with `None` on cancellation.
+/// A failed launch returns `false` without scheduling a callback.
 pub fn ask(
     window: &slint::Window,
     folder: bool,
@@ -26,7 +27,7 @@ mod system {
     use objc2_foundation::NSString;
     use std::cell::Cell;
 
-    /// The panel stands on its own, so it needs no window.
+    /// The standalone panel does not require a parent window.
     pub fn ask(_: &slint::Window, folder: bool, answer: Answer) -> bool {
         let Some(main) = MainThreadMarker::new() else {
             return false;
@@ -42,7 +43,7 @@ mod system {
             panel.setPrompt(Some(&NSString::from_str("Save Here")));
         }
         let (asked, answer) = (panel.clone(), Cell::new(Some(answer)));
-        // The system calls this on the main thread and lets go of it afterwards.
+        // AppKit retains the completion handler until it runs on the main thread.
         let done = RcBlock::new(move |response: NSModalResponse| {
             let url = (response == NSModalResponseOK)
                 .then(|| asked.URL())

@@ -38,7 +38,7 @@ impl Backend for System {
         }
 
         let mut handle = std::ptr::null();
-        // SAFETY: On success we own the returned reference until close.
+        // SAFETY: A successful open transfers ownership of the reference until close.
         match unsafe { damson_queue_open(capture, &mut handle) } {
             0 if !handle.is_null() => Ok(Queue(Some(handle))),
             2 => Err(Device::Stuck),

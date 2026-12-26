@@ -1,63 +1,62 @@
-// What the window shows and the colors it uses.
+// Slint models, callbacks and theme values shared by the main and detached windows.
+// Identifiers in callbacks refer to the item that rendered the control.
 
-// A row of the list: a chat, or somebody who asks to be a friend.
+// Chat list entry for a conversation or an incoming friend request.
 export struct ChatItem {
     id: string,
     name: string,
-    // Stands in for a picture.
+    // Fallback initial when no avatar is available.
     initial: string,
     // "friend", "removed" or "blocked"
     bond: string,
     // "play", "online", "offline", or "asks" for a request
     state: string,
     doing: string,
-    // One or two words for the shelf.
+    // Short activity label for the horizontal contact list.
     brief: string,
     unread: int,
 }
 
 export struct Line {
-    // "text", "file", "day", or "lost" for a damaged one
+    // Row kind is "text", "file", "day" or "lost" for an unreadable record.
     kind: string,
     text: styled-text,
     label: string,
     mine: bool,
     space: length,
-    // "queued", "sending", "delivered" or nothing
+    // Outgoing delivery indicator, "queued", "sending", "delivered" or empty.
     mark: string,
-    // Why it may not have arrived.
+    // Delivery status, transfer interruption reason or file offer error.
     note: string,
-    // The first of a run says who wrote it and when.
+    // Begin a new sender group with a name and timestamp.
     first: bool,
     name: string,
     clock: string,
-    // A file: its name in two parts, of which only the first gets shorter, and its size or state.
+    // Only the first segment of the file name may be truncated.
     id: string,
     file: string,
     file-end: string,
     detail: string,
-    // How much has arrived.
+    // Progress visibility and fraction of the transfer completed.
     bar: bool,
     part: float,
-    // It can be stopped.
+    // Whether cancellation is still available.
     moving: bool,
-    // The friend offers it, I have answered, and whether another folder would help.
+    // Incoming offer state, pending response and destination retry eligibility.
     offer: bool,
     answered: bool,
     elsewhere: bool,
 }
 
-// A message that was found.
 export struct Hit {
     name: string,
     initial: string,
     time: string,
-    // The part around what I was looking for.
+    // Excerpt surrounding the first match.
     part: string,
     whole: string,
 }
 
-// A profile on this computer.
 export struct ProfileItem {
     id: string,
     name: string,
@@ -70,8 +69,8 @@ export global Art {
     pure callback person(size: length, scale: float) -> image;
 }
 
-// Surfaces are flat and neutral. Plum marks the title bar, own messages, what is unread or chosen,
-// and the main button.
+// Reserve the accent color for the title bar, outgoing messages, unread
+// indicators, selections and primary actions.
 export global Skin {
     in property <bool> dark;
     out property <color> edge: #2a1c2c;
@@ -84,17 +83,16 @@ export global Skin {
     out property <color> line: dark ? #4c484e : #c9c6c1;
     out property <color> text: dark ? #eeebef : #1d1a1e;
     out property <color> dim: dark ? #b0aab2 : #5f5a62;
-    // What somebody is playing. Everything else they do is written in the color for details.
+    // Game activity uses a separate color from other status details.
     out property <color> play: dark ? #83cf7b : #26692b;
     public pure function tone(state: string) -> color {
         return state == "play" ? play : state == "asks" ? accent-text : dim;
     }
-    // Around pictures and on status dots: there and not there.
+    // Presence colors for portrait borders and status indicators.
     public pure function sign(state: string) -> color {
         return state == "online" || state == "play" ? (dark ? #5fb957 : #45a045)
             : (dark ? #746f78 : #a19c97);
     }
-    // Under the mouse, and while pressed or switched on.
     out property <color> touch: dark ? #ffffff12 : #0000000d;
     out property <color> press: dark ? #ffffff24 : #0000001c;
     out property <color> pick: accent;
@@ -105,14 +103,14 @@ export global Skin {
     out property <color> button-hover: dark ? #535056 : #edebe7;
     out property <color> field: dark ? #242126 : #ffffff;
     out property <color> problem: dark ? #ff9d66 : #a33a00;
-    // Ending a call, and the line through what is switched off.
+    // Hangup controls and strike-through indicators for disabled audio.
     out property <color> stop: dark ? #ff9a90 : #9c2018;
     out property <color> no: #e0402e;
 }
 
-// A call that waits for an answer, goes on or has just ended.
+// Presentation state of an incoming, active or recently ended call.
 export struct CallItem {
-    // Names this call and no other.
+    // The worker and UI distinguish calls by direction and sequence.
     id: string,
     name: string,
     initial: string,
@@ -120,25 +118,26 @@ export struct CallItem {
     // "calling", "asks", "starting", "on", "ending" or "over"
     stage: string,
     doing: string,
-    // The call is quiet or a device needs attention.
+    // Dim the status text independently of mute and deafen.
     silent: bool,
-    // It has been there long enough to be read before a click.
+    // Answer, decline and redial wait for the control activation delay.
     ready: bool,
-    // The friend can be called right now.
+    // Redial availability depends on the current connection and call state.
     again: bool,
     muted: bool,
-    // Neither do I hear the friend, nor do they hear me.
+    // Deafen suspends microphone capture and playback together.
     deaf: bool,
 }
 
 export global Call {
-    // One or none.
+    // A single-entry model allows each new call to replace the previous controls.
     in property <[CallItem]> now;
-    // The name of a button, for the call it was drawn for.
+    // Dispatch the action with the ID of the call that rendered it.
     callback do(string, string);
 }
 
-// What the chat shows. Both windows carry a copy, so the chat can move between them.
+// Slint globals are window-local. The UI controller synchronizes these properties
+// across the main and detached windows when the conversation changes.
 export global Talk {
     // "talk", "search", "add", "request" or "settings"
     in property <string> page: "add";
@@ -146,78 +145,76 @@ export global Talk {
     in property <string> name;
     in property <string> initial;
     in property <string> state;
-    // Without a friend, a conversation can only be read.
+    // Removed and blocked conversations retain read-only history.
     in property <string> bond: "friend";
     in property <string> doing;
     in property <bool> verified;
     in property <bool> joined;
     in property <[Line]> lines;
-    // Messages as short lines, with the names beside them and without pictures.
+    // Compact layout uses a sender column in place of avatars.
     in property <bool> compact;
     in property <bool> typing;
-    // The end of the conversation is on the screen.
+    // Whether the newest row is visible.
     in-out property <bool> at-end: true;
     callback looked();
-    // Counts up with every press of the right button in this window.
+    // A sequence number distinguishes repeated secondary clicks at the same position.
     in property <int> right-clicks;
     in-out property <string> draft;
-    // The draft was edited: the selection before that, and where the cursor is now.
+    // Editor text, selection before the edit and caret after the edit, using UTF-8 byte offsets.
     callback typed(string, int, int, int);
-    // A text can go out right now.
+    // A text submission can be accepted locally even while the peer is offline.
     in property <bool> ready;
-    // The friend can be called right now.
+    // A call requires a connected peer and a free call slot.
     in property <bool> can-call;
-    // Stands in the empty text field.
     in property <string> hint;
-    // What is wrong: a headline, an explanation, and a button that helps.
+    // Conversation notice and optional recovery action.
     in property <string> problem;
     in property <string> problem-note;
     in property <string> problem-action;
     callback help(string);
-    // There are older messages, and whether they are on their way.
+    // Distinguish available history from a page request already in flight.
     in property <bool> more;
     in property <bool> loading;
-    // How many lines were added above, and a count of how often that happened.
+    // Prepend count and generation used to preserve scroll position across history loads.
     in property <int> above;
     in property <int> grown;
-    // Counts up when the list should go to the newest message.
+    // Increment to request scrolling even when the last row has not changed.
     in property <int> newest;
     callback older();
     callback submit();
-    // The file above the writing box, like in a line.
+    // Local attachment staged in the editor before an offer is sent.
     in property <bool> parcel;
     in property <string> parcel-file;
     in property <string> parcel-end;
     in property <string> parcel-detail;
     in property <bool> parcel-wrong;
     in property <bool> parcel-sending;
-    // It can go out right now.
+    // File transfers require a live connection.
     in property <bool> parcel-ready;
     callback detach();
-    // The system can be asked for a file or a folder.
+    // Availability of the native file and directory pickers.
     in property <bool> can-choose;
     callback choose(string);
-    // Files are held over the chat: what happens if they are dropped.
+    // Drop feedback for the active drag target.
     in property <string> dropping;
-    // "Save", "Save In…", "Decline" or "Stop", for a file in this chat.
+    // The action must match "Save", "Save In…", "Decline" or "Stop" exactly.
+    // Pass the chat ID first and the offer ID last, except "Stop" takes a row ID.
     callback file(string, string, string);
-    // There is a chat to go back to.
     in property <bool> can-go-back;
     callback back();
     callback split-or-join();
     callback grab();
-    // "Call", or an entry of the friend's menu.
     callback do(string);
     out property <string> title: page == "add" ? "Add Friend" : page == "settings" ? "Settings" : page == "search" ? "Search" : name;
 }
 
-// Looking for messages in the open chat.
+// Search state for the selected conversation.
 export global Lookup {
-    // What I'm looking for. It stays when the chat changes its window.
+    // Preserve the current query when docking or detaching the conversation.
     in-out property <string> text;
-    // The newest first.
+    // Results are ordered newest first.
     in property <[Hit]> hits;
-    // Counts up with every new result.
+    // Result generation distinguishes consecutive searches with identical matches.
     in property <int> times;
     in property <string> note;
     in property <bool> failed;
@@ -225,27 +222,25 @@ export global Lookup {
     callback typed(string);
 }
 
-// Adding friends.
+// Invitation lifecycle and incoming friend requests.
 export global Invite {
-    // My code in groups, and as it is copied.
+    // Formatted invitation for display and the ungrouped value for copying.
     in property <string> shown;
     in property <string> code;
     in property <string> expires;
-    // A code is being made.
     in property <bool> creating;
-    // Why there is no code, or who used my last one.
+    // Invitation creation failure or outcome of the last invitation.
     in property <string> news;
     in property <bool> alarming;
-    // How my request with a friend's code is doing. It has no answer yet, I called it off, or it
-    // failed.
+    // Progress and outcome of the outgoing request submitted with a peer's code.
     in property <string> progress;
     in property <bool> waiting;
     in property <bool> stopping;
     in property <bool> failed;
-    // When the person who asks used my code, and whether my answer is on its way.
+    // Incoming request time and local response status.
     in property <string> asked;
     in property <bool> answering;
-    // What to know before the answer, and whether somebody else has the same name.
+    // Identifying details and display-name collision warning.
     in property <string> advice;
     in property <bool> doubtful;
     callback create();
@@ -255,22 +250,22 @@ export global Invite {
     callback answer(bool);
 }
 
-// The version and the terms of use.
+// Application version and license information.
 export global About {
     in property <string> version;
-    // Paragraphs of the license, and of the notes on software and fonts by others.
+    // License paragraphs and third-party software and font notices.
     in property <[string]> license;
     in property <[string]> others;
 }
 
-// The settings and what they are now.
+// Appearance settings for the active profile.
 export global Options {
     // 1 for the side list, 2 for the shelf on top
     in property <int> layout: 1;
     in property <int> zoom: 100;
-    // The part that is open, a place in `names`.
+    // Index of the selected settings section in `names`.
     in property <int> part;
-    // Why the look isn't saved.
+    // Failure to persist the current appearance.
     in property <string> problem;
     callback choose(string, int);
     in property <[ChatItem]> blocked;
@@ -278,30 +273,27 @@ export global Options {
     out property <[string]> names: ["Appearance", "Privacy", "About"];
 }
 
-// The profile that is open.
 export global Mine {
     in property <string> name;
     in property <string> initial;
     // "Online" or "Offline"
     in property <string> standing: "Offline";
-    // An entry of my menu.
     callback do(string);
 }
 
-// The menu that is open. "-" is a line. A picked entry goes to whoever opened it.
+// A hyphen denotes a separator. Route the selected entry back to the originating control.
 export global Menu {
     in-out property <bool> open;
     in-out property <length> x;
     in-out property <length> y;
     in-out property <string> from;
     in-out property <[string]> entries;
-    // The entry that is marked.
     in-out property <string> on;
-    // What the menu is about, for whoever opened it.
+    // Retain the action target while the menu is open.
     in-out property <string> about;
     in-out property <string> picked;
     in-out property <int> times;
-    // What one can do with somebody in the list, the same wherever the menu opens.
+    // Contact actions shared across the list and profile card.
     public pure function friend(bond: string, state: string) -> [string] {
         return bond == "blocked" ? ["Profile", "-", "Unblock"]
             : bond == "removed" ? ["Profile", "-", "Block…"]
@@ -313,20 +305,19 @@ export global Menu {
     }
 }
 
-// Choosing a profile after the start.
+// Local profile selection before a worker opens the profile.
 export global Start {
     in property <bool> open: true;
-    // The profiles are known.
+    // Distinguish a completed scan with no profiles from a pending scan.
     in property <bool> known;
     in property <[ProfileItem]> profiles;
-    // One of them is being opened.
     in property <bool> busy;
     in property <string> problem;
     callback pick(string);
     callback create(string);
 }
 
-// The friend on the card, which opens where I clicked.
+// Contact details for the card anchored at the selected control.
 export global Person {
     in-out property <bool> open;
     in-out property <length> x;
@@ -338,7 +329,7 @@ export global Person {
     in property <string> message;
     in property <string> doing;
     in property <bool> verified;
-    // Comparing values: mine in groups, and what came of it.
+    // Grouped local verification value and result of comparing the peer's value.
     in-out property <bool> comparing;
     in property <string> shown;
     in property <string> outcome;
@@ -346,9 +337,9 @@ export global Person {
     // "friend", "removed" or "blocked"
     in property <string> bond;
     in property <bool> can-call;
-    // What they call themselves.
+    // Peer-supplied name before applying a local alias.
     in property <string> given;
-    // Entering a nickname: whether it is being saved, and why it isn't.
+    // Alias editor state, including pending and failed saves.
     in-out property <bool> naming;
     in property <bool> saving;
     in property <string> problem;
@@ -361,7 +352,6 @@ export global Person {
     public function show(who: string, x: length, y: length) { self.x = x; self.y = y; self.look(who); }
 }
 
-// The name of the button under the mouse.
 export global Tip {
     in-out property <string> text;
     in-out property <length> x;
@@ -369,7 +359,7 @@ export global Tip {
     public function show(text: string, x: length, y: length) { self.text = text; self.x = x; self.y = y; }
 }
 
-// Asks before something that can't be undone.
+// Confirmation dialog shared by contact changes and application shutdown.
 export global Question {
     in-out property <bool> open;
     in property <string> headline;

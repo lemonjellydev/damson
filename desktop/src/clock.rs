@@ -1,28 +1,27 @@
-//! Dates and times as people read them.
+//! Converts UTC message timestamps to local calendar labels. Elapsed time
+//! uses UTC so a time zone transition cannot change the measured interval.
 
 use chrono::{DateTime, Datelike, NaiveDateTime, TimeZone};
 use std::ops::Range;
 
-/// The years 1970 to 9999. A time outside of them comes from damaged data or a broken clock.
+/// Accepted Unix timestamps span calendar years 1970 through 9999 in UTC.
 const POSSIBLE: Range<i64> = 0..253_402_300_800;
 
-/// UTC seconds.
+/// Seconds since the Unix epoch.
 pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// A time that can be shown and compared with others.
 #[derive(Clone, Copy)]
 pub struct Moment {
     utc: i64,
-    /// What the clock on the wall shows then.
     local: NaiveDateTime,
 }
 
 impl Moment {
-    /// `at` is in UTC seconds. An impossible time is as good as an unknown one.
+    /// Return `None` for timestamps outside the supported display range.
     pub fn new(zone: &impl TimeZone, at: i64) -> Option<Self> {
-        // Further out, the change to local time could leave chrono's range.
+        // Bound the timestamp before applying a potentially overflowing local offset.
         let utc = DateTime::from_timestamp(at, 0).filter(|_| POSSIBLE.contains(&at))?;
         Some(Self {
             utc: at,
@@ -86,7 +85,7 @@ mod tests {
         assert_eq!(day(&Utc, NOW - 3 * DAY), "Monday");
         assert_eq!(day(&Utc, NOW - 7 * DAY), "December 17");
         assert_eq!(day(&Utc, NOW - 365 * DAY), "December 24, 2025");
-        // A clock that was wrong, or that is wrong now.
+        // Out-of-range timestamps must not produce misleading labels.
         assert_eq!(day(&Utc, NOW + 2 * DAY), "December 26");
         assert_eq!(at(&Utc, NOW).day(None), "December 24, 2026");
     }
@@ -96,7 +95,7 @@ mod tests {
         let east = hours(5);
         assert_eq!(at(&Utc, NOW).time(), "8:50 PM");
         assert_eq!(at(&east, NOW).time(), "1:50 AM");
-        // Two hours earlier is still today in one place and yesterday in the other.
+        // The same UTC interval can cross midnight in only one of the two zones.
         assert_eq!(day(&Utc, NOW - 2 * 3600), "Today");
         assert_eq!(day(&east, NOW - 2 * 3600), "Yesterday");
     }
@@ -123,7 +122,7 @@ mod tests {
             assert!(!first.is_same_day(last));
             assert!(!last.day(Some(first)).is_empty() && !first.time().is_empty());
         }
-        // The computer's own time zone comes from its files.
+        // Use the system time zone for the desktop display.
         for then in outside.into_iter().chain(farthest) {
             assert!(Moment::new(&chrono::Local, then).is_none());
         }

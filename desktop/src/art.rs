@@ -1,15 +1,14 @@
-//! Pictures, made for the exact number of screen pixels so nothing is blurred.
+//! Rasterizes desktop icons at the target physical size to avoid scaling artifacts.
 
 use image::{ImageFormat, RgbaImage, imageops};
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
-/// The logo reduced to `size` screen pixels, from the largest picture in the icon file.
+/// Resample the largest icon entry to `size` physical pixels.
 pub fn logo(size: u32) -> Image {
     let icon = include_bytes!("../logo/damson.ico");
     shown(icon, ImageFormat::Ico, size)
 }
 
-/// A person with a plus, for adding a friend.
 pub fn person(size: u32) -> Image {
     let person = include_bytes!("../art/person.png");
     shown(person, ImageFormat::Png, size)
@@ -27,7 +26,7 @@ fn pixels(file: &[u8], format: ImageFormat, size: u32) -> Option<RgbaImage> {
     Some(reduce(source.into_rgba8(), size))
 }
 
-/// Reduces with the colours weighted by their opacity, so cut-out edges get no dark rim.
+/// Weight color channels by alpha to avoid dark fringes along transparent edges.
 fn reduce(mut source: RgbaImage, size: u32) -> RgbaImage {
     for p in source.pixels_mut() {
         let a = u16::from(p.0[3]);

@@ -1,7 +1,6 @@
-//! Evens out how the friend's sound arrives, so the speaker can take a block every 20 ms.
-//!
-//! It waits for `START` blocks before it plays. A late block makes the delay grow by itself.
-//! When there has been more than needed for a while, two blocks are faded into one to catch up.
+//! Buffers incoming audio for playback in 20 ms blocks. After an underrun,
+//! rebuild the startup buffer. If the queue stays above that target, crossfade
+//! two blocks into one to reduce latency without an abrupt sample boundary.
 use damson_core::voice::{SAMPLES, Samples};
 use std::{
     collections::VecDeque,
@@ -10,18 +9,19 @@ use std::{
 
 const BLOCK: Duration = Duration::from_millis(20);
 
-/// Blocks to wait for before it plays, also after it ran dry.
+/// Target buffer depth at startup and after an underrun.
 const START: usize = 2;
-/// Blocks it holds. The oldest go first.
+/// At capacity, evict the oldest block to bound playback latency.
 const LIMIT: usize = 10;
 pub(super) const MAX_AGE: Duration = Duration::from_millis(BLOCK.as_millis() as u64 * LIMIT as u64);
-/// How long one block has to be too much before it catches up. With more of them it is quicker.
+/// Observation period for one surplus block. A larger sustained surplus
+/// shortens the interval before the next crossfade.
 const CALM: Duration = Duration::from_secs(20);
 
 pub(super) struct Playback {
     queue: VecDeque<(Instant, Samples)>,
     playing: bool,
-    /// The fewest blocks left after taking one, since `checked`.
+    /// Minimum queue depth immediately after a read since `checked`.
     low: usize,
     checked: Instant,
 }
@@ -48,8 +48,8 @@ impl Playback {
         self.pull_timed(now).map(|p| p.1)
     }
     pub(super) fn pull_timed(&mut self, now: Instant) -> Option<(Instant, Samples)> {
-        // A speaker can stall even when reception continues. Drop stale
-        // samples and rebuffer rather than playing a fragment of old speech.
+        // A stalled output device may resume after the playback deadline.
+        // Discard stale samples and rebuild the buffer before resuming.
         while self
             .queue
             .front()
@@ -60,7 +60,7 @@ impl Playback {
         }
         if !self.playing {
             let (since, _) = self.queue.front()?;
-            // The time also plays the last blocks of a friend who mutes.
+            // Bound the wait for a partial buffer when the peer stops sending, for example on mute.
             if self.queue.len() < START && now.duration_since(*since) < BLOCK * START as u32 {
                 return None;
             }
@@ -72,7 +72,7 @@ impl Playback {
             return None;
         };
         self.low = self.low.min(self.queue.len());
-        // Without these there would still have been enough the whole time.
+        // Only collapse blocks that remained surplus throughout the observation period.
         let spare = (self.low + 1).saturating_sub(START);
         if spare > 0
             && now.duration_since(self.checked) >= CALM / spare as u32
@@ -81,7 +81,7 @@ impl Playback {
             fade(&mut data, &next);
             self.restart(now);
         }
-        // Old lows don't count forever.
+        // Expire the low-water mark so a past underrun cannot prevent future catch-up.
         if now.duration_since(self.checked) >= CALM {
             self.restart(now);
         }
@@ -99,7 +99,7 @@ impl Playback {
     }
 }
 
-/// Starts as `data` and ends as `next`.
+/// Blend from the first sample of `data` to the last sample of `next` in place.
 fn fade(data: &mut Samples, next: &Samples) {
     const LAST: i32 = SAMPLES as i32 - 1;
     for (i, (a, b)) in (0..).zip(data.iter_mut().zip(next.iter())) {
@@ -114,7 +114,7 @@ mod tests {
     fn data(n: i16) -> Samples {
         Box::new([n; SAMPLES])
     }
-    /// One block arrives and one is taken every 20 ms, from block `first` on.
+    /// Simulate steady playback with one arrival per 20 ms read.
     fn steady(p: &mut Playback, zero: Instant, first: u32, count: u32) -> Vec<Option<Samples>> {
         (first..first + count)
             .map(|n| {
@@ -161,7 +161,7 @@ mod tests {
         assert_eq!(p.queue.len(), START - 1);
         let faded = |d: &&Samples| d[0] != d[SAMPLES - 1];
         assert_eq!(heard.iter().flatten().filter(faded).count(), LIMIT - START);
-        // Every block continues where the one before stopped.
+        // Consecutive sample values reveal any discontinuity between blocks.
         let mut next = 0;
         for d in heard.iter().flatten() {
             assert_eq!(d[0], next);
@@ -200,7 +200,7 @@ mod tests {
         steady(&mut p, zero, 0, 5);
         p.clear();
         assert!(p.pull(zero + BLOCK * 6).is_none());
-        // It waits for a second block again.
+        // An underrun restores the startup threshold.
         steady(&mut p, zero, 6, 3);
         p.clear();
         p.push(zero + BLOCK * 9, data(9));

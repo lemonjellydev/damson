@@ -15,10 +15,10 @@ damson-core = { path = "..", default-features = false, features = ["encrypted-hi
 damson-transport = { path = "../transport" }
 aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys"] }
 zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
-# `unstable-winit-030` gives access to the real window, for splitting, corners and stacking.
+# Native window access supports detaching the chat, frame styling and stacking order.
 slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "accessibility", "compat-1-2", "renderer-software", "unstable-winit-030"] }
 image = { version = "=0.25.10", default-features = false, features = ["ico"] }
-# The computer's time zone. Slint uses the same package.
+# Convert stored UTC timestamps using the local time zone.
 chrono = { version = "=0.4.46", default-features = false, features = ["clock"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -63,8 +63,8 @@ windows-sys = { version = "=0.61.2", default-features = false, features = [
 slint-build = "=1.19.1"
 
 [lints.rust]
-# Slint's generated code needs an exception for itself, so this can't be `forbid`.
+# Use deny so generated Slint bindings can override the lint within their own scope.
 unsafe_code = "deny"
 
-# A package of its own, with its own lockfile.
+# Resolve desktop dependencies separately from the messaging library.
 [workspace]

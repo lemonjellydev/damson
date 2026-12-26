@@ -1,19 +1,18 @@
-// Small parts used everywhere: text, buttons, fields and the title bar.
+// Shared Slint controls for both desktop windows.
 import { Art, Menu, Question, Skin, Tip } from "shared.slint";
 
 export component Label inherits Text {
-    // Bold text of 12 px loses the dots on its i.
+    // At 12 px the bold face loses the dot above a lowercase i.
     font-size: root.font-weight > 500 ? 13px : 12px;
     color: Skin.text;
     vertical-alignment: center;
 }
 
-// Stands for a person. The frame shows whether they are there.
+// Avatar with an optional presence border.
 export component Portrait inherits Rectangle {
     in property <string> initial;
     in property <string> state;
     in property <length> rim: root.plain ? 0px : 2px;
-    // Without the frame.
     in property <bool> plain;
     in property <int> unread;
     border-radius: 4px;
@@ -121,7 +120,6 @@ export component ThinBar inherits Rectangle {
     in property <length> content;
     in property <length> view;
     in property <length> offset;
-    // Only shows while it is used.
     in property <bool> quiet;
     callback scroll-to(length);
     private property <length> track: max(1px, root.height - thumb.height);
@@ -152,7 +150,7 @@ export component ThinBar inherits Rectangle {
 export component TextButton inherits Rectangle {
     in property <string> label;
     in property <bool> enabled: true;
-    // The chosen one of several, or the main button of a page.
+    // Highlight the selected option or primary action.
     in property <bool> on;
     callback clicked();
     width: text.preferred-width + 22px;
@@ -187,7 +185,6 @@ export component TextButton inherits Rectangle {
 export component Glyph inherits Rectangle {
     in property <string> kind;
     in property <color> ink;
-    // Switched off.
     in property <bool> struck;
     width: 16px;
     height: 16px;
@@ -228,12 +225,11 @@ export component Glyph inherits Rectangle {
     if root.struck: Path { width: root.width; height: root.height; viewbox-width: 16; viewbox-height: 16; commands: "M2 14L14 2"; stroke: Skin.no; stroke-width: 2px; stroke-line-cap: round; }
 }
 
-// The search field above the list.
 export component Field inherits Rectangle {
     in-out property <string> text <=> find.text;
     in property <string> hint: "Find a chat";
     callback search(string);
-    // Writing goes on behind the text that is there.
+    // Move the caret to the end of the existing query when restoring focus.
     public function write() { find.focus(); find.set-selection-offsets(2147483647, 2147483647); }
     height: 28px;
     border-radius: 4px;
@@ -257,7 +253,6 @@ export component Field inherits Rectangle {
     }
 }
 
-// Takes the chat out of the window, or puts it back.
 export component SplitButton inherits Rectangle {
     in property <bool> joined;
     callback clicked();
@@ -288,7 +283,7 @@ export component SplitButton inherits Rectangle {
     }
 }
 
-// A drawn symbol to press. Its name shows while the mouse is on it.
+// Icon button with a hover label.
 export component GlyphButton inherits Rectangle {
     in property <string> glyph;
     in property <string> label;
@@ -325,23 +320,21 @@ export component GlyphButton inherits Rectangle {
     }
     if scope.has-focus: Rectangle { border-width: 1px; border-color: Skin.accent; border-radius: 4px; }
     if root.glyph != "add": Glyph { x: round((parent.width - 16px) / 2px) * 1px; y: round((parent.height - 16px) / 2px) * 1px; kind: root.glyph; struck: root.struck; ink: root.faded ? root.ink.transparentize(0.55) : area.has-hover || root.on ? Skin.text : root.ink; }
-    // This one is painted.
+    // The add-contact icon uses a rasterized image at the current display scale.
     if root.glyph == "add": Image { x: 3px; y: 3px; width: 22px; height: 22px; source: Art.person(self.width, Art.scale); image-fit: fill; image-rendering: pixelated; }
 }
 
-// The mark for a status.
 export component Dot inherits Rectangle {
     in property <bool> on;
     width: 9px;
     height: 9px;
     border-radius: 4.5px;
-    // Not there is a ring, so it differs in more than its color.
+    // Use a hollow ring for offline status so presence remains legible without color.
     border-width: root.on ? 0px : 2px;
     border-color: Skin.sign(root.on ? "online" : "offline");
     background: root.on ? Skin.sign("online") : transparent;
 }
 
-// A line of text to fill in.
 export component Line1 inherits Rectangle {
     in-out property <string> text <=> input.text;
     in property <string> hint;
@@ -417,7 +410,7 @@ export component MenuLayer inherits Rectangle {
         }
         ThinBar { x: parent.width - 9px; y: 3px; height: parent.height - 6px; content: list.preferred-height; view: parent.height; offset: -flick.content-y; scroll-to(to) => { flick.content-y = -to; } }
     }
-    // Nothing that is typed gets behind a question.
+    // Keep keyboard input inside the modal prompt.
     if Question.open: FocusScope {
         init => { self.focus(); }
         key-pressed(event) => {

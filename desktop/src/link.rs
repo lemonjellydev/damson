@@ -1,9 +1,9 @@
-//! What the window and the messaging core say to each other. No toolkit types, and no peer or
-//! message IDs: chats, messages and requests are named by numbers that mean nothing outside the
-//! running program.
+//! Defines the command and event boundary between the UI and the profile worker.
+//! The protocol uses process-local handles for chats, messages and requests.
+//! Slint types and persistent peer and message identifiers stay on their respective sides.
 //!
-//! Types that hold message texts, invitation codes or comparison values have no `Debug`, so none of
-//! them ends up in an error message or a log by accident.
+//! Payloads containing messages, invitation codes or verification values omit
+//! `Debug` to avoid exposing their contents through routine diagnostic output.
 
 pub use damson_core::file::FileName;
 
@@ -38,7 +38,7 @@ pub enum FileState {
     Waiting,
     /// Bytes written on the receiving side.
     Transferring(u64),
-    /// No cancellation once the sender has sent the end marker.
+    /// Cancellation is no longer available once the sender emits the end marker.
     Finishing,
     /// The new local name if a collision required a numbered copy.
     Saved(Option<String>),
@@ -46,11 +46,11 @@ pub enum FileState {
     Unconfirmed(Option<FileProblem>),
 }
 
-/// Names a profile on this computer.
+/// Local profile handle.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ProfileId(pub u64);
 
-/// Names a conversation.
+/// Conversation handle scoped to the open profile.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ChatId(pub u64);
 
@@ -58,96 +58,97 @@ pub struct ChatId(pub u64);
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RowId(pub u64);
 
-/// Chosen by the window to recognize the answer to a text it submitted.
+/// Correlates a UI command with its asynchronous result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Ticket(pub u64);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RequestId(pub u64);
 
-/// Names one call for as long as the program runs, so no order can reach a later one.
+/// Distinguishes concurrent signaling and late events across successive calls.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CallId {
-    /// I called, with this ticket.
+    /// Outgoing call identified by the UI's submission ticket.
     Mine(Ticket),
-    /// The friend called. Core counts these.
+    /// Incoming call identified by the worker's sequence number.
     Theirs(u64),
 }
 
-/// My two switches in a call. The microphone is open only while both are off, so switching `deaf`
-/// off brings back what `muted` says.
+/// Capture requires both flags to be clear. Deafen preserves the mute
+/// preference so restoring playback cannot implicitly unmute the microphone.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Voice {
     pub muted: bool,
-    /// Silences the friend and my microphone.
+    /// Suppress both capture and playback.
     pub deaf: bool,
 }
 
-/// There is no audio in either direction before `Connecting`.
+/// Signaling phase, independent of OS device availability.
+/// Ringing and dialing never authorize microphone capture.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CallPhase {
-    /// I called. The friend hasn't answered.
+    /// Outgoing call awaiting the peer's answer.
     Calling,
-    /// The friend called. I haven't answered.
+    /// Incoming call awaiting local consent.
     Ringing,
-    /// Both of us agreed.
+    /// Both participants have agreed. Session activation is still pending.
     Connecting,
     Talking,
 }
 
-/// A call as it is right now.
+/// Worker snapshot for a specific call and conversation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CallState {
     pub id: CallId,
     pub chat: ChatId,
     pub phase: CallPhase,
-    /// What is in effect, not what was asked for.
+    /// Settings applied by the worker. Newer UI changes may still be pending.
     pub voice: Voice,
 }
 
-/// What the microphone or the speaker really does in a call, whatever the switches say.
+/// Device status reported separately from the requested call settings.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Device {
-    /// Closed, and the system has confirmed it.
+    /// Inactive, including devices that were never opened.
     #[default]
     Off,
-    /// The system is asking me about the microphone. The friend can't hear me yet.
+    /// Awaiting OS microphone permission. Capture remains disabled.
     #[cfg(any(test, target_os = "macos"))]
     Asking,
     Opening,
-    /// It runs, and the system has come back for sound since. That doesn't mean that anybody hears
-    /// something.
+    /// The stream has started and processed a callback. This does not
+    /// establish that a remote participant received audible sound.
     On,
-    /// The system doesn't let Damson use it. I can change that in its settings.
+    /// The OS denied access. The user may be able to grant permission in settings.
     Denied,
-    /// The system doesn't let Damson use it, and I can't change that.
+    /// System policy restricts access.
     Restricted,
-    /// There is none, or it is busy or broken.
+    /// No usable device is available.
     Missing,
-    /// No sound passes anymore, but the system hasn't confirmed yet that it is closed.
+    /// The local audio path is closed while device shutdown is pending.
     Stopping,
-    /// Closing it failed or took too long, so it can still be on.
+    /// Shutdown failed or exceeded its deadline. The device may still be active.
     Stuck,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CallEnd {
-    /// I ended it, also by going offline, by removing or blocking the friend, or by quitting.
+    /// Local hangup, switch to offline mode, contact removal, block or application shutdown.
     Mine,
-    /// The friend hung up.
+    /// The peer ended an active call.
     Theirs,
-    /// The friend stopped calling before I answered.
+    /// The incoming call ended before the local user answered.
     Missed,
-    /// The friend declined or is in another call. They don't tell me which.
+    /// The protocol does not distinguish rejection from a busy peer.
     Declined,
     NoAnswer,
-    /// We called each other at the same time.
+    /// Both peers initiated calls concurrently.
     Crossed,
     NotConnected,
-    /// The connection broke.
+    /// The connection or call liveness check failed.
     Lost,
-    /// A device couldn't be closed. The last `Tell::Sound` says which one. There is no other call
-    /// before a restart.
+    /// The last `Tell::Sound` identifies the device whose shutdown could not
+    /// be confirmed. Further calls require a restart.
     DeviceStuck,
 }
 
@@ -157,18 +158,18 @@ pub struct Profile {
     pub name: String,
 }
 
-/// Why a profile wasn't created or opened.
+/// Failures during local profile creation or loading.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProfileProblem {
-    /// Another running Damson has it open.
+    /// Another process holds the profile lock.
     InUse,
     NameNotValid,
     DiskFull,
     StorageUnavailable,
     KeysUnavailable,
-    /// An older version of the program saved the messages, and this one can't read them.
+    /// The history format is too old for this reader.
     OlderHistory,
-    /// A newer version of the program saved the messages.
+    /// The history format requires a newer reader.
     NewerHistory,
     IncompleteHistory,
 }
@@ -208,7 +209,7 @@ impl Default for Appearance {
     }
 }
 
-/// My own connection. A friend's is their `Presence`.
+/// Availability of the local profile. Each remote contact has a separate `Presence`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Connection {
     Offline,
@@ -218,7 +219,7 @@ pub enum Connection {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Presence {
     Online,
-    /// The connection broke and core is trying to restore it.
+    /// Connection lost. The worker is attempting to reconnect.
     Reconnecting,
     Offline,
 }
@@ -261,12 +262,12 @@ pub struct Chat {
     pub id: ChatId,
     /// Display name on this computer.
     pub name: String,
-    /// Original name, before any local nickname.
+    /// Peer-supplied display name before applying a local alias.
     pub given: String,
     pub bond: Bond,
     pub presence: Presence,
     pub playing: Option<Playing>,
-    /// What the friend wrote about themselves. May be empty.
+    /// Optional status text supplied by the peer.
     pub status: String,
     pub verified: bool,
     pub typing: bool,
@@ -278,10 +279,10 @@ pub enum Delivery {
     /// Saved locally and awaiting a new send attempt.
     Queued,
     Sending,
-    /// The message may have arrived.
+    /// No durable matching receipt is available. The recipient may have saved the message.
     Unconfirmed,
     Delivered,
-    /// The saved confirmation belongs to something else. Counts as unconfirmed.
+    /// The stored receipt does not match this message. Never display it as delivered.
     Mismatched,
 }
 
@@ -295,19 +296,19 @@ pub enum Body {
         size: u64,
         state: FileState,
     },
-    /// The record is damaged. Only its place is known.
+    /// Preserve the row position when the stored content cannot be decoded.
     Unreadable,
 }
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct Row {
     pub id: RowId,
-    /// When this computer saved it, in UTC seconds. Only for display, never for the order.
+    /// Local persistence time in Unix seconds, or `None` if unrecorded. Row IDs determine order.
     pub at: Option<i64>,
     pub body: Body,
 }
 
-/// Whether the window knows this file better than the disk, which keeps how it ended but not why.
+/// Retain live transfer details when a history reload provides only the stored outcome.
 fn says_more(known: &Row, row: &Row) -> bool {
     use FileState::{Saved, Stopped, Unconfirmed};
     let (Body::File { state: old, .. }, Body::File { state: new, .. }) = (&known.body, &row.body)
@@ -356,7 +357,7 @@ pub fn match_start(text: &str, lowercase_query: &str) -> Option<usize> {
     })
 }
 
-/// Why a text wasn't sent or messages can't be shown.
+/// Message submission, storage and retrieval errors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Problem {
     NotConnected,
@@ -367,30 +368,31 @@ pub enum Problem {
     StorageBusy,
     StorageUnavailable,
     KeysUnavailable,
-    /// An older version of the program saved the messages, and this one can't read them.
+    /// The history format is too old for this reader.
     OlderHistory,
-    /// A newer version of the program saved the messages.
+    /// The history format requires a newer reader.
     NewerHistory,
     IncompleteHistory,
-    /// The saved message is damaged. It is neither sent again nor confirmed.
+    /// A damaged stored message must not be retried or acknowledged.
     DamagedRecord,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CodeProblem {
-    /// Rejected before contacting anyone.
+    /// Validation failed before any network request.
     NotValid,
-    /// Unreachable, expired, revoked or used. The cause is unknown.
+    /// The code expired, was revoked or used, or the inviter became unreachable.
+    /// Contact can also be lost after the inviter receives the request.
     NotFound,
     NotConnected,
     Blocked,
     Stopped,
     Declined,
-    /// It isn't known whether both sides saved the friendship.
+    /// The worker could not confirm that both profiles saved the friendship.
     Uncertain,
 }
 
-/// What became of my answer to a request.
+/// Outcome of responding to an incoming friend request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Answered {
     /// Both sides saved the friendship.
@@ -398,14 +400,14 @@ pub enum Answered {
     Declined,
     /// The request ended or changed before approval could start.
     Gone,
-    /// It isn't known whether both sides saved the friendship.
+    /// Persistence on both devices could not be confirmed.
     Uncertain,
 }
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct Invitation {
     pub code: String,
-    /// In UTC seconds.
+    /// Expiration time in Unix seconds.
     pub expires: i64,
 }
 
@@ -438,7 +440,7 @@ pub fn same_name(left: &str, right: &str) -> bool {
     label(left) == label(right)
 }
 
-/// A matching display name never proves who is asking.
+/// A display-name match alone cannot authenticate a requester.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RequestMatch {
     New,
@@ -448,7 +450,7 @@ pub enum RequestMatch {
     Returning,
 }
 
-/// Somebody used my invitation and waits for my answer.
+/// Incoming request awaiting a local decision.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Request {
     pub id: RequestId,
@@ -457,21 +459,21 @@ pub struct Request {
     pub at: i64,
 }
 
-/// A draft edited before the window learned the outcome of this send.
+/// Alternate draft state for an edit made while a send is pending.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Sending {
     pub ticket: Ticket,
-    /// What remains if the submitted part was saved as a message.
+    /// Remainder to store if the submitted text was committed.
     pub rest: String,
 }
 
-/// From the window to core. Nothing here waits for an answer.
+/// Asynchronous UI commands. The worker reports outcomes through `Tell`.
 #[derive(Clone, Eq, PartialEq)]
 pub enum Ask {
-    /// Creates a profile with this name and opens it. 1 to 32 characters after trimming spaces,
-    /// without control characters or direction overrides.
+    /// Create and open a profile. The trimmed name must contain 1 to 32
+    /// characters and exclude control characters and direction overrides.
     CreateProfile(String),
-    /// One profile for as long as the program runs. Opening it also goes online.
+    /// Open one profile for this process and bring it online.
     OpenProfile(ProfileId),
     SetAppearance {
         ticket: Ticket,
@@ -484,7 +486,7 @@ pub enum Ask {
         ticket: Ticket,
         change: Management,
     },
-    /// Try this friend again now.
+    /// Retry the connection to this contact immediately.
     Reconnect(ChatId),
     /// One search at a time across all chats. Empty text cancels it.
     Search {
@@ -492,12 +494,12 @@ pub enum Ask {
         ticket: Ticket,
         text: String,
     },
-    /// The newest page.
+    /// Load the most recent page of the conversation.
     Open(ChatId),
-    /// The page before the oldest one that was handed out.
+    /// Fetch the page preceding the oldest row already returned.
     Older(ChatId),
-    /// Everything up to this message was on the screen in a focused window. Only for the local
-    /// count of unread messages.
+    /// Advance the local read position through the last row visible in the
+    /// focused conversation. This does not send a read receipt to the peer.
     Seen {
         chat: ChatId,
         through: RowId,
@@ -541,39 +543,39 @@ pub enum Ask {
         request: RequestId,
         accept: bool,
     },
-    /// Calls this friend. The call is `CallId::Mine(ticket)` from here on.
+    /// Start an outgoing call identified by `CallId::Mine(ticket)`.
     Call {
         chat: ChatId,
         ticket: Ticket,
     },
-    /// Only while it rings. An order with a call that is over changes nothing.
+    /// Accept only the named call while it is still ringing.
     AnswerCall(CallId),
-    /// Cancels, declines or hangs up, in every phase.
+    /// Cancel, decline or hang up according to the current phase.
     EndCall(CallId),
     SetVoice {
         call: CallId,
         voice: Voice,
     },
-    /// Asks for my value, which the friend enters on their side.
+    /// Request the local value for comparison by the peer.
     Compare(ChatId),
-    /// The value that the friend read out, without spaces. It differs from mine.
+    /// Compare the peer's normalized value against the expected remote value.
     Verify {
         chat: ChatId,
         value: String,
     },
-    /// Save, disconnect and say `Stopped`.
+    /// Persist pending changes, disconnect and emit `Tell::Stopped`.
     Shutdown,
 }
 
-/// From core to the window.
+/// Worker events consumed by the UI in delivery order.
 #[derive(Clone, Eq, PartialEq)]
 pub enum Tell {
-    /// The profiles on this computer, once after the start and whenever they change.
+    /// Initial profile list and subsequent changes.
     Profiles(Vec<Profile>),
-    /// Once before Opened. The profile picker uses the initial window defaults.
+    /// Apply the profile's appearance before `Opened`. The picker uses application defaults.
     Appearance(Appearance),
     Opened(Profile),
-    /// Loaded drafts arrive after Opened and before the first Chats.
+    /// Restore saved drafts between `Opened` and the first `Chats` event.
     Draft {
         chat: ChatId,
         text: String,
@@ -591,19 +593,19 @@ pub enum Tell {
         ticket: Ticket,
         result: Result<(), ProfileProblem>,
     },
-    /// Nothing is open. The person can try again or choose another one.
+    /// No profile was opened. The picker remains available for another attempt.
     NotOpened(ProfileProblem),
     Connection(Connection),
-    /// In the order they are shown: the newest message on top, then chats without messages. Core
-    /// orders them, because a computer's clock can jump.
+    /// Newest message first, with empty chats last. Preserve the worker's row order
+    /// so wall-clock changes cannot reorder conversations.
     Chats(Vec<Chat>),
-    /// On success the updated list has already been sent.
+    /// Successful changes follow the updated contact list.
     Managed {
         chat: ChatId,
         ticket: Ticket,
         result: Result<(), ManageProblem>,
     },
-    /// `older` says whether it belongs above the rows that are already there.
+    /// Prepend rows when `older` is set.
     Page {
         chat: ChatId,
         rows: Vec<Row>,
@@ -629,19 +631,19 @@ pub enum Tell {
         chat: ChatId,
         row: Row,
     },
-    /// The text is saved. The draft can go.
+    /// The outgoing text is stored locally. Clear only the submitted draft span.
     Saved {
         chat: ChatId,
         ticket: Ticket,
     },
-    /// Nothing was saved or sent. The draft stays.
+    /// No message was saved or sent. Preserve the draft for editing or retry.
     Refused {
         chat: ChatId,
         ticket: Ticket,
         why: Problem,
     },
-    /// It isn't known yet whether the text was saved. `Saved` or `Refused` follows. Until then the
-    /// draft stays and nothing else can be sent in this chat.
+    /// The write outcome is uncertain. Retain the draft and block further
+    /// text submissions in this chat until `Saved` or `Refused` resolves it.
     Checking {
         chat: ChatId,
         ticket: Ticket,
@@ -650,17 +652,17 @@ pub enum Tell {
         chat: ChatId,
         why: Problem,
     },
-    /// A failure reading pending texts stops delivery in order. None clears it.
+    /// Pause the outbox on read failure to preserve send order. `None` clears the pause.
     OutboxPaused {
         chat: ChatId,
         why: Option<Problem>,
     },
-    /// A message of this friend couldn't be saved and wasn't confirmed to them. `None` clears it.
+    /// Incoming persistence failed, so no receipt was sent. `None` clears the warning.
     NotReceived {
         chat: ChatId,
         why: Option<Problem>,
     },
-    /// A durable outgoing file row preceded this event.
+    /// The outgoing file row was committed before this event.
     FileSent {
         chat: ChatId,
         ticket: Ticket,
@@ -676,7 +678,7 @@ pub enum Tell {
         name: FileName,
         size: u64,
     },
-    /// A recoverable failure. Keep the offer open.
+    /// A recoverable destination error leaves the offer available for another attempt.
     FileNotSaved {
         chat: ChatId,
         offer: OfferId,
@@ -702,32 +704,33 @@ pub enum Tell {
         ticket: Ticket,
         result: Result<ChatId, CodeProblem>,
     },
-    /// After every change to a call, and after every `SetVoice` for it.
+    /// Emitted on a call state change and after each `SetVoice` for that call.
     Call(CallState),
-    /// After every change to a device, until the call has ended.
+    /// Device status changes are scoped to the current call.
     Sound {
         call: CallId,
         mic: Device,
         speaker: Device,
     },
-    /// Once for each call, also if it never started. Nothing about it follows. After a call with
-    /// sound it waits until the devices are closed.
+    /// Final event emitted once per call attempt, including failed starts. Hangup and
+    /// device shutdown share a two-second deadline. Keep the restart warning visible
+    /// if a device failed to stop.
     CallEnded {
         call: CallId,
         why: CallEnd,
     },
-    /// My value for this friend.
+    /// Local verification value scoped to the selected friendship.
     Comparison {
         chat: ChatId,
         value: String,
     },
-    /// Whether the friend's value was right. If not, they no longer count as verified. An error says
-    /// nothing about the value, only that the result couldn't be saved.
+    /// A mismatch or a failed write clears verification, even for a previously verified
+    /// contact. Report a failed write separately so it cannot be mistaken for a mismatch.
     Verification {
         chat: ChatId,
         result: Result<bool, Problem>,
     },
-    /// Everything is closed. The program can end.
+    /// Worker shutdown completed. The event loop may exit.
     Stopped,
 }
 

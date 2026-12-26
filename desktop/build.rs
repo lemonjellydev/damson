@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }
-    // The same widgets on every system.
+    // Use the same widget style on all supported platforms.
     let config = slint_build::CompilerConfiguration::new().with_style("fluent".into());
     slint_build::compile_with_config("ui/windows.slint", config)?;
     if env::var_os("CARGO_CFG_WINDOWS").is_some() {
@@ -49,8 +49,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Turns an icon file into a compiled resource file, which Microsoft's linker and LLD put into the
-/// program. Explorer and `windows.rs` find the icon there under the number 1.
+/// Emit a Windows resource file for the MSVC and LLD linkers. Explorer
+/// and the window initialization code both use icon group 1.
 fn resources(ico: &[u8]) -> Option<Vec<u8>> {
     const ICON: u16 = 3;
     const ICON_GROUP: u16 = 14;
@@ -67,7 +67,7 @@ fn resources(ico: &[u8]) -> Option<Vec<u8>> {
         let (parts, _) = about.as_chunks::<4>();
         let [size, start] = [parts[2], parts[3]].map(|part| u32::from_le_bytes(part) as usize);
         out.extend(entry(ICON, number, ico.get(start..)?.get(..size)?));
-        // The group lists the pictures by number instead of by their place in the file.
+        // A group resource references individual images by ID, whereas ICO uses byte offsets.
         group.extend(&about[..12]);
         group.extend(number.to_le_bytes());
     }
@@ -77,12 +77,12 @@ fn resources(ico: &[u8]) -> Option<Vec<u8>> {
 
 fn entry(kind: u16, number: u16, data: &[u8]) -> Vec<u8> {
     const HEADER: u32 = 32;
-    // Movable and discardable, as resource compilers set it. Current systems ignore it.
+    // Match the movable and discardable flags emitted by Windows resource compilers.
     let flags: u16 = if kind == 0 { 0 } else { 0x1010 };
     let mut out = Vec::new();
     out.extend((data.len() as u32).to_le_bytes());
     out.extend(HEADER.to_le_bytes());
-    // 0xFFFF says that a number follows instead of a name.
+    // Prefix integer resource IDs with 0xFFFF to distinguish them from string names.
     for part in [0xFFFF, kind, 0xFFFF, number] {
         out.extend(part.to_le_bytes());
     }

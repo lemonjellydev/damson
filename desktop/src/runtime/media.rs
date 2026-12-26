@@ -1,3 +1,6 @@
+//! Coordinates a call across the authenticated session, UI and device threads.
+//! Match local actions by call ID and network events by session token. Close
+//! the audio gate before waiting on a peer or driver during local hangup.
 use super::devices::Devices;
 use super::{Bond, CallEnd, CallId, CallPhase, CallState, ChatId, Tell, Ticket, Voice, Worker};
 use crate::link::Device;
@@ -159,8 +162,8 @@ impl Worker<'_> {
         };
         let chat = m.state.chat.0 as usize;
         let token = m.token;
-        // Shut both data paths first. Notify the peer before waiting for
-        // the drivers so its microphone can close independently of ours.
+        // Close both local audio paths first. Send hangup before waiting for device
+        // shutdown so a stalled local driver cannot delay remote microphone shutdown.
         let until = deadline();
         self.out.audio.close();
         let failed = self.talks[chat]

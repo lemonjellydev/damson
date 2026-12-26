@@ -350,8 +350,8 @@ impl Transfers {
         Ok(())
     }
 
-    // Count from the first reply. A slow offer followed by a fast one can
-    // otherwise fit more offers into the receiver's window than our own.
+    // Start the rate limit at the first response. Variable delivery times can
+    // compress widely spaced sends into a single burst at the receiver.
     fn count_offer(&mut self) {
         if std::mem::take(&mut self.awaiting_reply) {
             self.sent_offers.push_back(Instant::now());

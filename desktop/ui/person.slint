@@ -1,9 +1,9 @@
-// A card about a friend. It opens beside whatever was clicked, in every part of the window.
+// Anchors a contact card to the originating control in either window.
 import { Menu, Mine, Person, Question, Skin } from "shared.slint";
 import { GlyphButton, Label, Line1, Portrait, TextButton } from "parts.slint";
 import { Paragraph } from "head.slint";
 
-// Each of us has a value and enters the one of the other.
+// Display the local comparison value and accept the peer's value for verification.
 component Compare inherits VerticalLayout {
     spacing: 8px;
     Rectangle { height: 1px; background: Skin.line; }
@@ -20,7 +20,7 @@ component Compare inherits VerticalLayout {
     }
 }
 
-// My own name for them.
+// Local alias for this contact.
 component Nickname inherits VerticalLayout {
     spacing: 8px;
     Rectangle { height: 1px; background: Skin.line; }
@@ -56,7 +56,7 @@ component Card inherits Rectangle {
     border-radius: 8px;
     accessible-role: groupbox;
     accessible-label: Person.name;
-    // Clicks on the card stay here.
+    // Consume clicks inside the card so they cannot activate the underlying conversation.
     TouchArea { }
     all := VerticalLayout {
         padding: 16px;
@@ -106,7 +106,7 @@ export component PersonLayer inherits Rectangle {
             if event.text == Key.Escape { Person.open = false; return accept; }
             reject
         }
-        // Escape still closes the card after a field or a question had the keyboard.
+        // Preserve Escape handling after focus moves to an input or confirmation dialog.
         private property <bool> plain: card.plain;
         changed plain => { if self.plain { self.focus(); } }
         private property <bool> asking: Question.open;

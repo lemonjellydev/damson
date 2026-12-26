@@ -1,5 +1,5 @@
 //! Carry a fresh, protected listener pin on the connected stream.
-//! A route tells us where to try, never which profile to trust.
+//! The saved identity authenticates the peer independently of the connection route.
 use super::{InvitationKey, Link, RequesterTrust, connect_with, fingerprint, refused};
 use crate::stream::Wire;
 use crate::tls::{Identity, Role, TimedSocket};
@@ -207,7 +207,7 @@ mod tests {
                 });
                 let mut challenge = [7; 32];
                 if caller {
-                    // A listener whose certificate isn't the one in its offer.
+                    // Simulate a listener presenting a certificate that differs from the offer.
                     other.read_exact(&mut challenge)?;
                     let aad = context(north.public_key(), south.public_key(), &challenge);
                     let mut pin = InvitationKey::generate()?.pin;

@@ -1,5 +1,6 @@
-//! What the window knows: my profile, chats, loaded rows, drafts and requests. No toolkit in here, so
-//! the rules about drafts and late answers can be tested on their own.
+//! Maintains the desktop's in-memory conversation state independently of Slint.
+//! Commands carry tickets so delayed worker responses can be matched to the
+//! original draft, search or request after the user switches conversations.
 
 use crate::calls::Calls;
 use crate::link::{
@@ -12,69 +13,70 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-/// What is wrong in a conversation.
+/// Conversation errors that can remain visible across worker updates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Trouble {
     Sending(Problem),
     Outbox(Problem),
-    /// A message of the friend couldn't be saved.
+    /// The worker failed to persist an incoming message.
     Receiving(Problem),
-    /// My unsent text is only in the window.
+    /// The latest draft exists only in the editor.
     Keeping(Problem),
     History(Problem),
-    /// The text that I hadn't sent the last time can't be read.
+    /// The stored draft could not be read.
     Lost(Problem),
 }
 
-/// Where comparing values with a friend stands.
+/// Outcome of comparing a contact's verification value.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Compared {
     #[default]
     Idle,
-    /// What I entered doesn't have the length of a value.
+    /// The normalized input has the wrong length or contains a non-hexadecimal character.
     Incomplete,
-    /// I entered my own value instead of the friend's.
+    /// The user entered the local verification value instead of the peer's.
     Own,
     Waiting,
     Different,
-    /// The result couldn't be saved, so nothing is known about the value.
+    /// Persistence failed. The comparison result is unknown.
     NotSaved(Problem),
 }
 
-/// A text that core is saving right now.
+/// Tracks a submitted draft until the worker resolves the local write.
 struct Saving {
     ticket: Ticket,
-    /// Where it stands in the draft, until any part of it is edited.
+    /// Byte range to remove on success. Editing that range invalidates it.
     place: Option<Range<usize>>,
-    /// Core doesn't know yet whether it was saved.
+    /// The worker is reconciling an uncertain write.
     checking: bool,
 }
 
-/// What core has of a draft, so that it is still there after a restart.
+/// Tracks the draft expected on disk after pending commands complete.
+/// A concurrent send can commit or fail before the draft write runs.
 #[derive(Default)]
 struct Kept {
-    /// What core holds once it has done everything it was asked.
+    /// Last draft loaded or submitted for storage. It may lag behind the editor.
     text: String,
-    /// What it holds instead if the text that is being sent gets saved as a message.
+    /// Remaining draft if the submitted text was committed as a message.
     rest: String,
-    /// The order that core hasn't answered.
+    /// Outstanding draft write.
     asked: Option<Ticket>,
-    /// There is a newer text than in that order.
+    /// Another save was requested while a draft write was outstanding.
     due: bool,
-    /// The last order failed, so core can hold something older.
+    /// A failed write may leave an older draft on disk.
     failed: Option<Problem>,
-    /// What core had from the last time can't be read.
+    /// Loading the previously saved draft failed.
     lost: Option<Problem>,
 }
 
-/// My file above the writing box. It goes out with the next thing I send in this chat.
+/// A local attachment staged for the next explicit send in this chat.
 pub struct Parcel {
     path: PathBuf,
-    /// Its name as it is, if it can't be sent like that.
+    /// Keep a displayable name for invalid paths without treating it as a valid transfer name.
     pub name: Result<FileName, String>,
-    /// `None` until the disk has answered.
+    /// Pending until the asynchronous metadata check completes.
     pub size: Option<u64>,
-    /// Core is taking it.
+    /// Identifies the pending file submission.
     ticket: Option<Ticket>,
     pub problem: Option<FileProblem>,
 }
@@ -98,12 +100,12 @@ impl Parcel {
         self.ticket.is_some()
     }
 
-    /// Waiting for another file is nothing to worry about.
+    /// A busy transfer rejects the submission but allows a retry with the same file.
     pub fn wrong(&self) -> bool {
         self.problem.is_some_and(|why| why != FileProblem::Busy)
     }
 
-    /// Trying again helps with everything that isn't about the file itself.
+    /// Allow retries for transient errors. Invalid files require a new selection.
     pub fn ready(&self) -> bool {
         use FileProblem::{Elsewhere, InvalidName, NotAFile, TooLarge};
         !self.sending()
@@ -114,12 +116,12 @@ impl Parcel {
     }
 }
 
-/// A file that the friend wants to send. Nothing of it arrives before I save it.
+/// Incoming file metadata awaiting consent. The transfer requires an explicit save action.
 pub struct Offer {
     pub id: OfferId,
     pub name: FileName,
     pub size: u64,
-    /// Core has my answer.
+    /// Prevent duplicate responses while the worker handles the first one.
     pub answered: bool,
     pub problem: Option<FileProblem>,
     seen: bool,
@@ -130,26 +132,26 @@ pub struct Talk {
     pub rows: Vec<Row>,
     draft: String,
     kept: Kept,
-    /// There are older rows that aren't loaded.
+    /// Earlier history is available for pagination.
     pub more: bool,
     pub loading: bool,
     saving: Option<Saving>,
-    /// Why the last text wasn't sent.
+    /// Failure of the most recent text submission.
     refused: Option<Problem>,
     not_received: Option<Problem>,
     pub paused: Option<Problem>,
-    /// Why messages can't be shown.
+    /// Error loading the conversation history.
     no_history: Option<Problem>,
-    /// My value, which the friend enters on their side. Empty until core sends it.
+    /// Local verification value for this friendship. Empty until supplied by the worker.
     pub value: String,
     pub compared: Compared,
-    /// What core is changing about this friend right now.
+    /// At most one contact change may be pending per chat.
     managing: Option<(Ticket, Management)>,
-    /// The last change that didn't work.
+    /// Retain the failed action so the UI can report it in context.
     pub unmanaged: Option<(Management, ManageProblem)>,
     pub parcel: Option<Parcel>,
     pub offer: Option<Offer>,
-    /// The newest row that was reported as seen.
+    /// Highest row reported as seen.
     seen: Option<RowId>,
     open: bool,
 }
@@ -171,13 +173,13 @@ impl Talk {
         self.managing.is_some()
     }
 
-    /// Core is about to end the friendship, so nothing may be sent behind that.
+    /// Stop accepting sends as soon as removal or blocking is requested.
     pub fn parting(&self) -> bool {
         let change = self.managing.as_ref().map(|(_, change)| change);
         matches!(change, Some(Management::Remove | Management::Block))
     }
 
-    /// The friendship is over. What belonged to its connection doesn't matter anymore.
+    /// Discard connection-specific state when the friendship ends. Retain the local history.
     fn part(&mut self) {
         (self.refused, self.not_received) = (None, None);
         self.paused = None;
@@ -186,7 +188,7 @@ impl Talk {
         self.value.clear();
     }
 
-    /// A refused text comes first, because it needs an answer.
+    /// Prioritize a rejected send so the user can resolve the pending text.
     pub fn trouble(&self) -> Option<Trouble> {
         let refused = self.refused.map(Trouble::Sending);
         refused
@@ -195,7 +197,7 @@ impl Talk {
             .or(self.stored_trouble())
     }
 
-    /// The trouble that has nothing to do with a connection.
+    /// Storage errors that remain relevant while disconnected.
     pub fn stored_trouble(&self) -> Option<Trouble> {
         let keeping = self.kept.failed.map(Trouble::Keeping);
         keeping
@@ -203,7 +205,7 @@ impl Talk {
             .or(self.kept.lost.map(Trouble::Lost))
     }
 
-    /// The draft without the text that core is saving as a message right now.
+    /// Remove only the still-unmodified span of the pending message from a copy of the draft.
     fn rest(&self) -> String {
         let mut rest = self.draft.clone();
         if let Some(place) = self.saving.as_ref().and_then(|s| s.place.clone()) {
@@ -212,15 +214,15 @@ impl Talk {
         rest
     }
 
-    /// Whether core has the draft, or will have it once it has done what it was asked.
+    /// Check whether the latest draft covers both send outcomes. Its write may still be pending.
     fn is_kept(&self) -> bool {
         self.kept.failed.is_none()
             && self.kept.text == worth(&self.draft)
             && (self.saving.is_none() || self.kept.rest == worth(&self.rest()))
     }
 
-    /// Whether text could be lost if the program ended now. The text that is being sent counts too,
-    /// because core can still refuse it.
+    /// Warn on quit if a nonempty draft could be lost. A pending send is covered
+    /// when the saved draft accounts for either outcome.
     fn unsaved(&self) -> bool {
         let kept = self.is_kept() && self.kept.asked.is_none();
         !kept && !worth(&self.draft).is_empty()
@@ -230,7 +232,6 @@ impl Talk {
         &self.draft
     }
 
-    /// Replaces the whole draft.
     pub fn write(&mut self, draft: String) {
         if self.draft != draft {
             self.draft = draft;
@@ -240,9 +241,9 @@ impl Talk {
         }
     }
 
-    /// The draft was edited in the text field. `selected` is the selection before that, or just the
-    /// cursor, and `cursor` is where the cursor is now. Without them "go" that was replaced by
-    /// "good" looks like "go" with "od" typed after it.
+    /// The pre-edit selection and post-edit cursor are UTF-8 byte offsets.
+    /// Replacing "go" with "good" and appending "od" produce identical text,
+    /// but only the append preserves the original submitted span.
     pub fn edit(&mut self, draft: String, selected: Range<usize>, cursor: usize) {
         if let Some(saving) = &mut self.saving {
             let place = saving.place.take();
@@ -261,19 +262,19 @@ impl Talk {
         self.draft = draft;
     }
 
-    /// Ends saving if `ticket` is the text that is being saved.
+    /// A late completion must not clear a newer submission.
     fn settle(&mut self, ticket: Ticket) -> Option<Saving> {
         self.saving.take_if(|s| s.ticket == ticket)
     }
 }
 
-/// Spaces and empty lines alone aren't worth keeping.
+/// Normalize whitespace-only drafts to the empty draft used for deletion.
 fn worth(draft: &str) -> &str {
     if draft.trim().is_empty() { "" } else { draft }
 }
 
-/// Which part of `old` an edit replaced, and how long the new part is. `None` if that isn't certain,
-/// for example after some kinds of undo.
+/// Return the replaced byte range and the inserted byte count. If the
+/// cursor cannot explain the edit, preserve the entire draft.
 fn replaced(
     old: &str,
     new: &str,
@@ -281,7 +282,7 @@ fn replaced(
     cursor: usize,
 ) -> Option<(Range<usize>, usize)> {
     let gone = if selected.is_empty() && new.len() < old.len() {
-        // Deleted without a selection. The cursor is where the deleted part was.
+        // With no selection, a deletion leaves the caret at the start of the removed range.
         cursor..cursor + (old.len() - new.len())
     } else {
         selected
@@ -291,22 +292,22 @@ fn replaced(
     (new.starts_with(before) && new.ends_with(after)).then_some((gone, came))
 }
 
-/// The state of a request I send with somebody's code.
+/// State of an outgoing invitation request.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Joining {
     #[default]
     Idle,
-    /// Core is looking for whoever made the code.
+    /// Locating the inviter.
     Looking(Ticket),
-    /// The request has arrived and waits for an answer.
+    /// The inviter received the request. Approval is still pending.
     Asked(Ticket),
-    /// I called it off. It can have been accepted already, so only core's answer ends it.
+    /// Cancellation may race with approval. Wait for the worker's final result.
     Stopping(Ticket),
     Failed(CodeProblem),
 }
 
 impl Joining {
-    /// The request that core hasn't finished.
+    /// Identify the active request so a late reply cannot resolve a later attempt.
     pub fn ticket(self) -> Option<Ticket> {
         match self {
             Self::Looking(ticket) | Self::Asked(ticket) | Self::Stopping(ticket) => Some(ticket),
@@ -315,12 +316,12 @@ impl Joining {
     }
 }
 
-/// The profile that is open, or the choice of one.
+/// Local profile selection and opening state.
 pub struct Me {
-    /// `None` until core has looked for them.
+    /// `None` distinguishes a pending profile scan from an empty result.
     pub profiles: Option<Vec<Profile>>,
     pub opened: Option<Profile>,
-    /// Core is creating or opening one.
+    /// A profile operation is in progress.
     pub busy: bool,
     pub problem: Option<ProfileProblem>,
     pub connection: Connection,
@@ -360,41 +361,41 @@ impl Me {
     }
 }
 
-/// How the window looks. A choice shows at once and is saved behind it, one at a time.
+/// Apply appearance changes immediately and serialize writes to the profile.
 #[derive(Default)]
 pub struct Look {
     pub now: Appearance,
-    /// What the profile holds, or what core was last asked to save in it.
+    /// The persisted appearance or the latest one submitted for persistence.
     asked: Appearance,
     saving: Option<Ticket>,
-    /// Why the last choice isn't saved.
+    /// Error saving the selected appearance.
     pub problem: Option<ProfileProblem>,
 }
 
-/// Where looking for messages stands.
+/// State of a conversation history search.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Finding {
     #[default]
     Idle,
-    /// Core doesn't look for a text this long.
+    /// Reject queries exceeding the worker's input limit.
     TooLong,
     Waiting,
     Done,
     Failed(Problem),
 }
 
-/// Looking for messages in one chat.
+/// Search results belong to a single chat and query generation.
 #[derive(Default)]
 pub struct Search {
     pub chat: Option<ChatId>,
     pub text: String,
     ticket: Option<Ticket>,
     pub state: Finding,
-    /// The newest first.
+    /// Results in reverse chronological order.
     pub rows: Vec<Row>,
-    /// There are more than these.
+    /// The result limit truncated the matches.
     pub more: bool,
-    /// Some messages couldn't be read, so they weren't searched.
+    /// Unreadable records were excluded from the search.
     pub incomplete: bool,
 }
 
@@ -406,17 +407,17 @@ pub fn too_long(text: &str) -> bool {
 }
 
 impl Search {
-    /// Whether this answers what core was asked last. No other answer counts after that.
+    /// Accept a response only once and only for the current chat and search ticket.
     fn settle(&mut self, chat: ChatId, ticket: Ticket) -> bool {
         self.chat == Some(chat) && self.ticket.take_if(|t| *t == ticket).is_some()
     }
 }
 
-/// How long a value for comparing is, in characters.
+/// Verification value length in characters.
 const VALUE: usize = 64;
 
-/// A code or a value without the spaces that make it easier to read. Anything else that doesn't
-/// belong there stays, so that it is refused.
+/// Strip display spacing from codes and verification values. Preserve
+/// unexpected characters so validation can reject malformed input.
 fn bare(text: &str) -> String {
     let letters = text.chars().filter(|c| !c.is_whitespace());
     letters.map(|c| c.to_ascii_lowercase()).collect()
@@ -430,44 +431,44 @@ pub struct Talks {
     pub chats: Vec<Chat>,
     talks: HashMap<ChatId, Talk>,
     pub invitation: Option<Invitation>,
-    /// Core is making a code.
+    /// Invitation generation is pending.
     pub inviting: bool,
-    /// Why there is no code.
+    /// Failure from the most recent invitation attempt.
     pub no_invitation: Option<Problem>,
     pub requests: Vec<Request>,
-    /// Requests that I answered, until core says what became of it.
+    /// Retain answered requests until their outcomes arrive, even if the list changes.
     answering: Vec<Request>,
-    /// The request that I accepted last, if that made no friend for sure.
+    /// Retain the request details when the worker cannot confirm the outcome.
     pub unmade: Option<(Request, Answered)>,
     pub joining: Joining,
     pub calls: Calls,
     tickets: u64,
 }
 
-/// What a message from core changed, so only that is drawn again.
+/// Changes produced by one worker event. The UI refreshes only affected models.
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct Change {
-    /// My profile or my connection.
+    /// Local profile or connection state changed.
     pub me: bool,
-    /// How the window looks, or whether that is saved.
+    /// Appearance or persistence status changed.
     pub look: bool,
     pub chats: bool,
     pub talk: Option<ChatId>,
-    /// Older rows came in above the others.
+    /// Older rows were prepended. Preserve the current scroll anchor.
     pub older: bool,
-    /// A friend offers a file, or an offer has ended.
+    /// An incoming offer was added or resolved.
     pub offers: bool,
-    /// My text or file was saved, so the conversation goes to its end.
+    /// Scroll to the newest row after a local submission succeeds.
     pub sent: bool,
-    /// Core has answered an order to keep the draft of this chat.
+    /// Chat whose draft write completed.
     pub kept: Option<ChatId>,
-    /// A change to this friend didn't work.
+    /// Contact change that requires an error notice.
     pub unmanaged: Option<ChatId>,
     pub search: bool,
     pub invite: bool,
     pub joined: Option<ChatId>,
     pub call: bool,
-    /// Core has closed everything.
+    /// Worker shutdown completed.
     pub stopped: bool,
 }
 
@@ -480,7 +481,7 @@ impl Talks {
         self.talks.entry(id).or_default()
     }
 
-    /// Changes how the window looks. Choosing the same again retries what wasn't saved.
+    /// Reapplying a selection retries a failed save without changing the displayed theme.
     pub fn choose_look(&mut self, value: Appearance) -> Option<Ask> {
         let again = self.look.problem.take().is_some();
         self.look.now = value;
@@ -491,7 +492,7 @@ impl Talks {
         }
     }
 
-    /// The newest choice, unless core is still busy with the one before.
+    /// Coalesce appearance changes while a save is in flight.
     pub fn next_look(&mut self) -> Option<Ask> {
         if self.look.saving.is_some() {
             return None;
@@ -499,7 +500,7 @@ impl Talks {
         self.last_look()
     }
 
-    /// The newest choice, right before the program ends. Nobody waits for the one before anymore.
+    /// Queue the final appearance before shutdown without waiting for an earlier acknowledgment.
     pub fn last_look(&mut self) -> Option<Ask> {
         if self.look.now == self.look.asked {
             return None;
@@ -524,7 +525,7 @@ impl Talks {
         Some(Ask::Older(id))
     }
 
-    /// Looks for messages that contain this text. The newest search ends the ones before it.
+    /// A new query supersedes the previous search in the worker.
     pub fn search(&mut self, chat: ChatId, text: &str) -> Option<Ask> {
         let text = text.trim();
         let search = &self.search;
@@ -540,7 +541,7 @@ impl Talks {
             self.search.state = Finding::TooLong;
             return end;
         }
-        // Core drops the one before by itself.
+        // A replacement query implicitly cancels the previous search.
         self.tickets += 1;
         let ticket = Ticket(self.tickets);
         self.search = Search {
@@ -554,7 +555,7 @@ impl Talks {
         Some(Ask::Search { chat, ticket, text })
     }
 
-    /// Forgets the search. Core only has to know about it while it is still looking.
+    /// Clear local results and cancel the search only if a job is still pending.
     pub fn end_search(&mut self) -> Option<Ask> {
         let search = std::mem::take(&mut self.search);
         let chat = search.chat.filter(|_| search.ticket.is_some())?;
@@ -563,13 +564,13 @@ impl Talks {
         Some(Ask::Search { chat, ticket, text })
     }
 
-    /// Whether anything can go to this friend, now or later.
     fn over(&mut self, id: ChatId) -> bool {
         let over = |chat: &Chat| chat.bond != Bond::Friend;
         self.chat(id).is_some_and(over) || self.talk(id).parting()
     }
 
-    /// One text at a time. The draft stays until core says it is saved.
+    /// Allow one pending editor submission per chat. Keep its text editable until the local
+    /// write succeeds, independently of messages already queued for delivery.
     pub fn submit(&mut self, id: ChatId) -> Option<Ask> {
         if self.over(id) {
             return None;
@@ -587,14 +588,13 @@ impl Talks {
             place: Some(0..text.len()),
             checking: false,
         });
-        // Core drops the draft together with saving the message.
+        // The worker updates the draft and stores the message in the same transaction.
         talk.kept.rest.clear();
         let chat = id;
         Some(Ask::Send { chat, ticket, text })
     }
 
-    /// Puts a file above the writing box of this chat, in place of the one before. Nothing goes out
-    /// until I send it there.
+    /// Replace the staged attachment without initiating a transfer.
     pub fn attach(&mut self, id: ChatId, path: PathBuf) -> bool {
         let known = self.chat(id).is_some();
         if !known || self.over(id) {
@@ -608,7 +608,7 @@ impl Talks {
         true
     }
 
-    /// The disk has answered. By then, another file can be in its place.
+    /// Apply the metadata only if the selected path still matches the request.
     pub fn measured(&mut self, id: ChatId, path: &Path, size: Result<u64, FileProblem>) {
         let parcel = self.talk(id).parcel.as_mut();
         if let Some(parcel) = parcel.filter(|p| p.path == path) {
@@ -621,7 +621,7 @@ impl Talks {
         self.talk(id).parcel.take_if(|p| !p.sending());
     }
 
-    /// The file stays above the writing box until core has offered it.
+    /// Retain the attachment until the worker reports the local submission result.
     pub fn submit_file(&mut self, id: ChatId) -> Option<Ask> {
         if self.over(id) {
             return None;
@@ -635,7 +635,7 @@ impl Talks {
         Some(Ask::SendFile { chat, ticket, path })
     }
 
-    /// Only an offer that is still open gets an answer, and only one at a time.
+    /// Accept a single response for the matching active offer.
     pub fn answer_file(&mut self, chat: ChatId, id: OfferId, answer: FileAnswer) -> Option<Ask> {
         let offer = self.open_offer(chat, id)?;
         (offer.answered, offer.problem) = (true, None);
@@ -646,7 +646,6 @@ impl Talks {
         })
     }
 
-    /// There is no folder to save it in.
     pub fn no_folder(&mut self, chat: ChatId, id: OfferId) {
         if let Some(offer) = self.open_offer(chat, id) {
             offer.problem = Some(FileProblem::Folder);
@@ -658,7 +657,7 @@ impl Talks {
         offer.filter(|o| o.id == id && !o.answered)
     }
 
-    /// An offer has no row, so it is marked in the list until I have seen it.
+    /// Offers have no history row yet. Track visibility separately for the chat list.
     pub fn has_new_offer(&self, id: ChatId) -> bool {
         let offer = self.talks.get(&id).and_then(|t| t.offer.as_ref());
         offer.is_some_and(|o| !o.seen)
@@ -669,7 +668,7 @@ impl Talks {
         offer.is_some_and(|o| !std::mem::replace(&mut o.seen, true))
     }
 
-    /// The end of a conversation is on the screen in a focused window.
+    /// Record the latest visible row when the focused conversation reaches the bottom.
     pub fn seen(&mut self, id: ChatId) -> Option<Ask> {
         let talk = self.talk(id);
         let through = talk.rows.last()?.id;
@@ -707,19 +706,19 @@ impl Talks {
         Some(Ask::Invite)
     }
 
-    /// Whether another friend has the same name. A name never proves who somebody is.
+    /// Flag duplicate display names without treating them as proof of identity.
     pub fn has_namesake(&self, chat: &Chat) -> bool {
         let friends = self.chats.iter().filter(|c| c.bond == Bond::Friend);
         let mut others = friends.filter(|c| c.id != chat.id);
         others.any(|c| same_name(&c.name, &chat.name))
     }
 
-    /// Changes something about a friend, one thing at a time. `None` if there is nothing to do.
+    /// Serialize contact changes and skip operations that would leave the contact unchanged.
     pub fn manage(&mut self, id: ChatId, change: Management) -> Option<Ask> {
         let chat = self.chat(id)?;
         let change = match (change, chat.bond) {
             (Management::Rename(name), Bond::Friend) => {
-                // Their own name isn't a nickname, so it can still change later.
+                // Remove a redundant alias so future peer name changes remain visible.
                 let name = Some(name.trim()).filter(|name| *name != chat.given);
                 let name = name.unwrap_or_default();
                 let now = Some(chat.name.as_str()).filter(|now| *now != chat.given);
@@ -748,7 +747,7 @@ impl Talks {
         })
     }
 
-    /// Core sends my value for this friend. One from an earlier friendship is over.
+    /// Clear the previous comparison and retrieve the stored value for this friendship.
     pub fn compare(&mut self, chat: ChatId) -> Option<Ask> {
         if self.chat(chat)?.bond != Bond::Friend {
             return None;
@@ -759,13 +758,11 @@ impl Talks {
         Some(Ask::Compare(chat))
     }
 
-    /// Whether somebody else is asking with the same name right now.
     pub fn has_rival(&self, request: &Request) -> bool {
         let mut others = self.requests.iter().filter(|r| r.id != request.id);
         others.any(|r| same_name(&r.name, &request.name))
     }
 
-    /// Core is acting on my answer to this request.
     pub fn answering(&self, id: RequestId) -> bool {
         self.answering.iter().any(|r| r.id == id)
     }
@@ -783,7 +780,7 @@ impl Talks {
         })
     }
 
-    /// One call at a time, and only with somebody who is there.
+    /// Require an available call slot and a connected friend.
     pub fn can_call(&self, id: ChatId) -> bool {
         let there = |c: &Chat| c.bond == Bond::Friend && c.presence == Presence::Online;
         self.me.connection == Connection::Online
@@ -802,7 +799,7 @@ impl Talks {
         Some(Ask::Call { chat, ticket })
     }
 
-    /// Compares what the friend read out to me.
+    /// Validate the peer's verification value before requesting a comparison.
     pub fn verify(&mut self, chat: ChatId, value: &str) -> Option<Ask> {
         let value = bare(value);
         let talk = self.talk(chat);
@@ -819,8 +816,8 @@ impl Talks {
         (talk.compared == Compared::Waiting).then_some(Ask::Verify { chat, value })
     }
 
-    /// Hands core every draft that it doesn't have. It keeps one at a time for a chat. Only the
-    /// `last` ones, right before the program ends, don't wait for that.
+    /// Serialize draft writes per chat. During shutdown enqueue the final
+    /// snapshot immediately because the UI may receive no further callbacks.
     pub fn keep_drafts(&mut self, last: bool) -> Vec<Ask> {
         let mut chats: Vec<_> = self.talks.keys().copied().collect();
         chats.sort_unstable_by_key(|chat| chat.0);
@@ -828,7 +825,7 @@ impl Talks {
         chats.into_iter().filter_map(keep).collect()
     }
 
-    /// The text that was written while core kept an older one.
+    /// Submit edits accumulated while the previous draft was being saved.
     pub fn keep_next(&mut self, chat: ChatId) -> Option<Ask> {
         if !self.talk(chat).kept.due {
             return None;
@@ -848,7 +845,8 @@ impl Talks {
             return None;
         }
         let text = worth(&talk.draft).to_owned();
-        // Only core knows how sending ends when it gets here, so it needs both.
+        // Only the worker can resolve a concurrent send. Provide both the full
+        // draft and the remainder keyed to that submission's ticket.
         let sending = talk.saving.as_ref().map(|saving| Sending {
             ticket: saving.ticket,
             rest: worth(&talk.rest()).into(),
@@ -866,20 +864,19 @@ impl Talks {
         })
     }
 
-    /// Core hasn't answered yet whether it has all drafts.
     pub fn keeping(&self) -> bool {
         self.talks.values().any(|talk| talk.kept.asked.is_some())
     }
 
-    /// The names of the chats with text that is neither sent nor kept.
+    /// List chats whose unsaved text needs a warning before exit.
     pub fn unsaved(&self) -> Vec<&str> {
         let unsaved = |c: &&Chat| self.talks.get(&c.id).is_some_and(Talk::unsaved);
         let names = self.chats.iter().filter(unsaved);
         names.map(|c| c.name.as_str()).collect()
     }
 
-    /// Core has ended. What it was doing gets no answer anymore, so those drafts are unsent again.
-    /// The orders to keep them stay unanswered, so they don't count as kept.
+    /// Once the worker thread exits, it cannot acknowledge pending writes. Keep unresolved
+    /// submissions in the editor and retain unsaved draft warnings.
     pub fn lose_core(&mut self) {
         (self.me.connection, self.me.busy) = (Connection::Offline, false);
         for talk in self.talks.values_mut() {
@@ -915,7 +912,7 @@ impl Talks {
             }
             Tell::AppearanceSaved { ticket, result } => {
                 if self.look.saving.take_if(|t| *t == ticket).is_some() {
-                    // A newer choice is saved next, so only that one's result matters.
+                    // A superseded save cannot settle the latest selection.
                     let newest = self.look.now == self.look.asked;
                     self.look.problem = result.err().filter(|_| newest);
                     change.look = true;
@@ -950,7 +947,6 @@ impl Talks {
                         talk.unmanaged = Some((asked, why));
                         change.unmanaged = Some(chat);
                     }
-                    // The names beside the messages that were found.
                     change.search = self.search.chat == Some(chat);
                 }
             }
@@ -969,15 +965,15 @@ impl Talks {
                 } else if !talk.open {
                     (talk.open, talk.more) = (true, more);
                 }
-                // Some of them can be there already: a recovered row, or a conversation that was
-                // opened again.
+                // Merge by row identity. Reopened chats and recovered writes may
+                // already have populated part of the page.
                 for row in rows {
                     put(&mut talk.rows, row);
                 }
             }
             Tell::Row { chat, row } => {
                 let talk = self.talk(chat);
-                // An unopened conversation gets this row with its first page.
+                // Defer unloaded conversations to their initial history page.
                 if talk.open {
                     put(&mut talk.rows, row);
                     change.talk = Some(chat);
@@ -986,7 +982,7 @@ impl Talks {
             Tell::Saved { chat, ticket } => {
                 let talk = self.talk(chat);
                 if let Some(saved) = talk.settle(ticket) {
-                    // Whatever was typed since then stays exactly as it is.
+                    // Remove the submitted span only if later edits left it intact.
                     if let Some(place) = saved.place {
                         talk.draft.replace_range(place, "");
                     }
@@ -1113,7 +1109,7 @@ impl Talks {
                 }
             }
             Tell::Invitation(invitation) => {
-                // Without a code, it is only the last one that has ended.
+                // Expiry of the previous invitation does not finish a pending replacement.
                 self.inviting &= invitation.is_none();
                 self.no_invitation = None;
                 self.invitation = invitation;
@@ -1125,7 +1121,7 @@ impl Talks {
             }
             Tell::Requests(requests) => {
                 let known = |r: &Request| self.requests.iter().any(|old| old.id == r.id);
-                // Whoever was too late has probably just asked again.
+                // Clear a stale expiry notice only when a new request ID appears.
                 if matches!(self.unmade, Some((_, Answered::Gone))) && !requests.iter().all(known) {
                     self.unmade = None;
                 }
@@ -1230,7 +1226,7 @@ mod tests {
         }
     }
 
-    /// Replaces the selected part of the draft like the text field does.
+    /// Simulate an editor replacement at a byte selection.
     fn put_in(talks: &mut Talks, selected: Range<usize>, text: &str) {
         let talk = talks.talk(FRIEND);
         let mut draft = talk.draft().to_owned();
@@ -1239,7 +1235,7 @@ mod tests {
         talk.edit(draft, selected, cursor);
     }
 
-    /// Backspace: `length` bytes before the cursor go.
+    /// Delete `length` bytes immediately before the caret.
     fn erase(talks: &mut Talks, cursor: usize, length: usize) {
         let talk = talks.talk(FRIEND);
         let (mut draft, start) = (talk.draft().to_owned(), cursor - length);
@@ -1247,14 +1243,14 @@ mod tests {
         talk.edit(draft, cursor..cursor, start);
     }
 
-    /// What is left of the draft when `text` was submitted, edited and then saved.
+    /// Compute the remaining draft after edits and a successful send acknowledgment.
     fn left_after(text: &str, edits: impl FnOnce(&mut Talks)) -> String {
         let (mut talks, chat) = (opened(0..1), FRIEND);
         let ticket = submit(&mut talks, text);
         edits(&mut talks);
         assert!(talks.hear(Tell::Saved { chat, ticket }).sent);
         let left = talks.talk(FRIEND).draft().to_owned();
-        // The same answer again changes nothing.
+        // Duplicate acknowledgments are idempotent.
         assert!(!talks.hear(Tell::Saved { chat, ticket }).sent);
         assert_eq!(talks.talk(FRIEND).draft(), left);
         left
@@ -1277,7 +1273,7 @@ mod tests {
 
     #[test]
     fn a_rewritten_text_is_never_cut() {
-        // Everything selected and replaced at once, or cleared and typed again.
+        // Replacing the complete selection invalidates the previously submitted range.
         assert_eq!(
             left_after("go", |t| put_in(t, 0..2, "good game")),
             "good game"
@@ -1289,14 +1285,14 @@ mod tests {
             }
         };
         assert_eq!(left_after("go", again), "good game");
-        // Backspace into the text, and typing in the middle of it.
+        // Exercise edits inside the submitted range.
         let shorter = |t: &mut Talks| {
             erase(t, 2, 1);
             put_in(t, 1..1, "ood");
         };
         assert_eq!(left_after("go", shorter), "good");
         assert_eq!(left_after("go", |t| put_in(t, 1..1, "o")), "goo");
-        // A selection that reaches from newer text into it.
+        // The selection crosses from newly typed text into the submitted range.
         let across = |t: &mut Talks| {
             put_in(t, 2..2, " on");
             put_in(t, 1..3, "");
@@ -1308,7 +1304,7 @@ mod tests {
 
     #[test]
     fn an_unclear_edit_keeps_the_whole_draft() {
-        // An undo that doesn't fit the cursor, and places inside of a letter or outside of the text.
+        // Cover inconsistent undo positions and invalid UTF-8 byte boundaries.
         let odd = |t: &mut Talks| t.talk(FRIEND).edit("x go".into(), 2..2, 0);
         assert_eq!(left_after("go", odd), "x go");
         let inside = |t: &mut Talks| t.talk(FRIEND).edit("é!".into(), 1..1, 1);
@@ -1350,7 +1346,7 @@ mod tests {
             talks.hear(page(older));
             assert_eq!(talks.talk(FRIEND).trouble(), None);
         }
-        // Neither error hides or ends the other.
+        // Recovery of one error must leave the other visible.
         let ticket = submit(&mut talks, "first");
         let why = full;
         talks.hear(Tell::Refused { chat, ticket, why });
@@ -1388,7 +1384,7 @@ mod tests {
     #[test]
     fn an_older_page_never_doubles_a_row_that_is_already_there() {
         let (mut talks, chat) = (opened(50..53), FRIEND);
-        // A recovered row can be older than the page that is loaded.
+        // A recovered write can precede the loaded page.
         let row_48 = row(48, Delivery::Unconfirmed);
         talks.hear(Tell::Row { chat, row: row_48 });
         assert!(talks.older(FRIEND).is_some());
@@ -1494,7 +1490,7 @@ mod tests {
         assert!(talks.me.create("  ").is_none());
         assert!(talks.me.create(" Alpha ") == Some(Ask::CreateProfile("Alpha".into())));
         assert!(talks.me.open(me.id).is_none(), "one at a time");
-        // The list can change before the new profile is open.
+        // The profile list can change during an asynchronous open.
         talks.hear(Tell::Profiles(vec![me.clone()]));
         assert!(talks.me.busy);
         talks.hear(Tell::NotOpened(ProfileProblem::InUse));
@@ -1527,7 +1523,7 @@ mod tests {
         assert!(talks.answer(first.id, true) == Some(accept));
         assert!(talks.answer(first.id, false).is_none(), "one answer each");
         assert!(talks.answer(second.id, true).is_some());
-        // The request can be gone before its result is known.
+        // A request may leave the list before its outcome arrives.
         talks.hear(Tell::Requests(vec![]));
         let answered = |request, how| Tell::Answered { request, how };
         let change = talks.hear(answered(first.id, Answered::Uncertain));
@@ -1557,7 +1553,7 @@ mod tests {
                 request: RequestId(1),
                 how,
             });
-            // One that was there before isn't a new try.
+            // Existing request IDs do not indicate a retry.
             talks.hear(Tell::Requests(vec![ask(2)]));
             assert_eq!(talks.unmade, Some((ask(1), how)));
             talks.hear(Tell::Requests(vec![ask(2), ask(3)]));
@@ -1591,7 +1587,7 @@ mod tests {
         let result = Err(CodeProblem::Uncertain);
         assert!(talks.hear(Tell::Joined { ticket, result }).invite);
         assert_eq!(talks.joining, Joining::Failed(CodeProblem::Uncertain));
-        // What nobody can see isn't hidden from core, which refuses it.
+        // Preserve zero-width characters for rejection by the invitation parser.
         assert_eq!(join(&mut talks, "5f\u{200b}").1, "5f\u{200b}");
     }
 
@@ -1618,7 +1614,7 @@ mod tests {
             result.ok()
         );
         assert_eq!(talks.joining, Joining::Idle);
-        // It has its answer, so nothing changes that anymore.
+        // A resolved request ignores subsequent responses.
         let result = Err(CodeProblem::Declined);
         for late in [Tell::Asked { ticket }, Tell::Joined { ticket, result }] {
             assert_eq!(talks.hear(late), Change::default());
@@ -1654,7 +1650,7 @@ mod tests {
                 assert!(talks.stop_joining() == Some(Ask::StopJoining { ticket }));
                 assert!(talks.stop_joining().is_none(), "once is enough");
                 assert!(talks.join("6a").is_none(), "not before the end");
-                // On its way before core heard of stopping.
+                // Simulate a result queued before the cancellation reached the worker.
                 talks.hear(Tell::Asked { ticket });
                 talks.hear(Tell::Joined {
                     ticket: old,
@@ -1698,7 +1694,7 @@ mod tests {
         talks.hear(answer(Ok(false)));
         assert_eq!(talks.talk(chat).compared, Compared::Different);
         assert!(talks.verify(chat, &theirs).is_some());
-        // A full disk must not look like a wrong value.
+        // A persistence error must not be reported as a verification mismatch.
         let why = Problem::DiskFull;
         talks.hear(answer(Err(why)));
         assert_eq!(talks.talk(chat).compared, Compared::NotSaved(why));
@@ -1714,7 +1710,7 @@ mod tests {
         talks.hear(Tell::NotReceived { chat, why: full });
         let trouble = Some(Trouble::Receiving(Problem::DiskFull));
         assert_eq!(talks.talk(FRIEND).trouble(), trouble);
-        // A page doesn't mean that anything can be saved again.
+        // A successful history read does not establish that writes have recovered.
         talks.hear(Tell::Page {
             chat,
             rows: Vec::new(),
@@ -1814,13 +1810,13 @@ mod tests {
             let failed = talks.hear(answer(ticket, Err(why)));
             assert_eq!(failed.unmanaged, Some(FRIEND));
             assert!(talks.talk(FRIEND).unmanaged == Some((change.clone(), why)));
-            // Still friends, so it can be sent or tried again.
+            // A failed contact change leaves the friendship usable.
             manages(talks.manage(FRIEND, change.clone()), change);
             assert!(talks.talk(FRIEND).unmanaged.is_none());
             talks.lose_core();
             assert!(talks.submit(FRIEND).is_some());
         }
-        // A new name keeps nobody from writing.
+        // Renaming a contact must not block sends.
         let mut talks = with(Bond::Friend);
         assert!(talks.manage(FRIEND, Rename("Bravo".into())).is_some());
         submit(&mut talks, "text");
@@ -1842,7 +1838,7 @@ mod tests {
             talks.hear(Tell::Chats(vec![Chat { bond, ..friend() }]));
             assert_eq!(talks.talk(chat).draft(), "text");
             assert_eq!(ids(&mut talks), [0]);
-            // Nothing of the connection is left.
+            // Clear state tied to the previous connection.
             assert_eq!(talks.talk(chat).trouble(), None);
             assert_eq!(talks.talk(chat).compared, Compared::Idle);
             assert!(talks.talk(chat).value.is_empty());
@@ -1894,7 +1890,6 @@ mod tests {
     };
     const LARGE: Appearance = Appearance { zoom: 150, ..DARK };
 
-    /// With an open profile that holds this look.
     fn looking(value: Appearance) -> Talks {
         let mut talks = Talks::default();
         assert!(talks.hear(Tell::Appearance(value)).look);
@@ -1905,7 +1900,6 @@ mod tests {
         talks
     }
 
-    /// The ticket of an order to save exactly this look.
     fn saves(ask: Option<Ask>, wanted: Appearance) -> Ticket {
         match ask {
             Some(Ask::SetAppearance { ticket, value }) if value == wanted => ticket,
@@ -1941,7 +1935,7 @@ mod tests {
         assert!(talks.next_look().is_none(), "one at a time");
         assert!(answer(&mut talks, second, Ok(())));
         assert!(talks.next_look().is_none() && talks.look.now == LARGE);
-        // Back at what is being saved already, there is nothing left to do.
+        // Reverting to the pending selection requires no additional write.
         let third = saves(talks.choose_look(DARK), DARK);
         assert!(talks.choose_look(PLAIN).is_none() && talks.choose_look(DARK).is_none());
         answer(&mut talks, third, Ok(()));
@@ -1973,14 +1967,14 @@ mod tests {
         assert!(talks.next_look().is_none(), "never again on its own");
         let again = saves(talks.choose_look(DARK), DARK);
         assert_eq!(talks.look.problem, None);
-        // The result of an older choice says nothing about a newer one.
+        // Ignore stale save results after the selection changes.
         assert!(talks.choose_look(LARGE).is_none());
         answer(&mut talks, again, Err(ProfileProblem::DiskFull));
         assert_eq!(talks.look.problem, None);
         let newest = saves(talks.next_look(), LARGE);
         answer(&mut talks, newest, Ok(()));
         assert_eq!(talks.look.problem, None);
-        // The profile still holds the first look, so going back to it is a change like any other.
+        // Returning to the original appearance still requires a write after an intervening save.
         saves(talks.choose_look(PLAIN), PLAIN);
     }
 
@@ -2003,7 +1997,6 @@ mod tests {
         assert!(talks.look.now == DARK);
     }
 
-    /// The ticket of an order to look for exactly this text.
     fn looks_for(ask: Option<Ask>, wanted: &str) -> Ticket {
         match ask {
             Some(Ask::Search { chat, ticket, text }) if text == wanted => {
@@ -2038,7 +2031,7 @@ mod tests {
         assert_eq!(talks.search.state, Finding::Done);
         assert_eq!(talks.search.rows.len(), 2);
         assert!(!finds(&mut talks, second, &[]), "answered already");
-        // What fits one text never stands under another.
+        // Clear prior results immediately when the query changes.
         let third = looks_for(talks.search(FRIEND, "good g"), "good g");
         assert!(talks.search.rows.is_empty());
         assert!(finds(&mut talks, third, &[]) && talks.search.rows.is_empty());
@@ -2067,7 +2060,7 @@ mod tests {
         let ask = talks.search(other, "go");
         assert!(matches!(ask, Some(Ask::Search { chat, .. }) if chat == other));
         assert!(talks.search.rows.is_empty() && talks.search.chat == Some(other));
-        // An answer with the right ticket but the wrong chat settles nothing.
+        // A matching ticket alone cannot authorize results for another chat.
         let ticket = talks.search.ticket.unwrap();
         assert!(!finds(&mut talks, ticket, &[1]) && talks.search.rows.is_empty());
         let (chat, why) = (FRIEND, Problem::StorageBusy);
@@ -2083,7 +2076,7 @@ mod tests {
         };
         assert!(talks.hear(tell).search && talks.search.rows.len() == 1);
         assert!(talks.search.incomplete);
-        // The next search starts without what was missing in this one.
+        // An incomplete result must not affect the next query.
         looks_for(talks.search(FRIEND, "go"), "go");
         assert!(!talks.search.incomplete);
     }
@@ -2093,7 +2086,7 @@ mod tests {
         let mut talks = Talks::default();
         let longest = "é".repeat(crate::link::MAX_QUERY_CHARS);
         let running = looks_for(talks.search(FRIEND, &longest), &longest);
-        // One more ends what core is doing, and is never sent.
+        // Crossing the query limit cancels the active search without submitting the oversized text.
         looks_for(talks.search(FRIEND, &format!("{longest}é")), "");
         assert_eq!(talks.search.state, Finding::TooLong);
         assert!(!finds(&mut talks, running, &[1]));
@@ -2109,7 +2102,6 @@ mod tests {
         assert_ne!(looks_for(talks.search(FRIEND, "go"), "go"), failed);
     }
 
-    /// The ticket and the texts of the only order to keep a draft.
     fn kept(mut asks: Vec<Ask>) -> (Ticket, String, Option<String>) {
         assert_eq!(asks.len(), 1);
         match asks.pop() {
@@ -2153,14 +2145,14 @@ mod tests {
         assert!(!answer_kept(&mut talks, first, Ok(())), "answered already");
         let (second, text, _) = kept(talks.keep_next(FRIEND).into_iter().collect());
         assert_eq!(text, "good");
-        // Right before the end, nobody waits for the one before.
+        // Queue the final draft even when a previous save is pending.
         put_in(&mut talks, 4..4, " game");
         let (third, text, _) = kept(talks.keep_drafts(true));
         assert_eq!(text, "good game");
         assert!(!answer_kept(&mut talks, second, Ok(())));
         assert!(answer_kept(&mut talks, third, Ok(())) && !talks.keeping());
         assert!(talks.unsaved().is_empty() && talks.keep_drafts(true).is_empty());
-        // Empty lines are worth as much as no text at all.
+        // Whitespace-only drafts are equivalent to an empty editor.
         put_in(&mut talks, 0..9, "\n ");
         assert_eq!(kept(talks.keep_drafts(false)).1, "");
     }
@@ -2217,7 +2209,7 @@ mod tests {
         assert_eq!(talks.talk(FRIEND).trouble(), None);
     }
 
-    /// Core as far as drafts go: it does everything in order, and answers later.
+    /// Model FIFO draft writes independently of when the UI receives their acknowledgments.
     #[derive(Default)]
     struct Core {
         draft: String,
@@ -2260,7 +2252,7 @@ mod tests {
             }
         }
 
-        /// The window hears up to `count` answers and does what the program does then.
+        /// Deliver up to `count` queued acknowledgments and process the resulting UI commands.
         fn answer(&mut self, talks: &mut Talks, count: usize) {
             for _ in 0..count {
                 let Some(tell) = self.tells.pop_front() else {
@@ -2272,12 +2264,12 @@ mod tests {
         }
     }
 
-    /// Every order of keeping, sending, writing on, late answers and the end. The next time shows
-    /// what wasn't sent: never a sent text again, and never less than what was typed.
+    /// Vary the order of edits, sends, saves, delayed responses and shutdown.
+    /// Reopening must preserve unsent edits without restoring committed text.
     #[test]
     fn a_restart_brings_back_exactly_what_was_not_sent() {
         let mut runs = 0;
-        // Each bit is something that happens or doesn't.
+        // Each bit selects an optional step in the sequence.
         for case in 0..32_u32 {
             let does = |bit: u32| case & (1 << bit) != 0;
             for heard in 0..36 {
@@ -2352,18 +2344,17 @@ mod tests {
         let mut talks = two_friends();
         assert!(!talks.attach(ChatId(3), "/a/notes.txt".into()));
         assert!(talks.attach(FRIEND, "/a/notes.txt".into()));
-        // The other chat has nothing to send.
         assert!(talks.submit_file(OTHER).is_none());
         let Some(Ask::SendFile { chat, ticket, path }) = talks.submit_file(FRIEND) else {
             panic!("not sent");
         };
         assert!(chat == FRIEND && path == Path::new("/a/notes.txt"));
-        // Until core has answered, it is neither sent twice nor replaced nor taken out.
+        // Keep the pending attachment visible and prevent replacement or duplicate submission.
         assert!(talks.submit_file(FRIEND).is_none());
         assert!(!talks.attach(FRIEND, "/b/other.txt".into()));
         talks.detach(FRIEND);
         assert!(talks.talk(FRIEND).parcel.is_some());
-        // An answer to something else changes nothing.
+        // Ignore a response for a different ticket.
         let late = Ticket(ticket.0 + 1);
         assert_eq!(
             talks.hear(Tell::FileSent { chat, ticket: late }),
@@ -2401,7 +2392,7 @@ mod tests {
         }
         for why in [FileProblem::TooLarge, FileProblem::NotAFile] {
             assert!(talks.attach(FRIEND, "/a/b.txt".into()));
-            // The answer about a file that was there before.
+            // Ignore metadata for a replaced attachment.
             talks.measured(FRIEND, Path::new("/"), Err(why));
             assert!(talks.talk(FRIEND).parcel.as_ref().unwrap().ready());
             talks.measured(FRIEND, Path::new("/a/b.txt"), Err(why));
@@ -2417,7 +2408,7 @@ mod tests {
         let first = offer(&mut talks, FRIEND, 1);
         let save = || FileAnswer::Save("/folder".into());
         assert!(talks.answer_file(OTHER, first, save()).is_none());
-        // It ended while I was looking for a folder, and another one came.
+        // A different offer arrived while the folder picker was open.
         talks.hear(Tell::FileGone {
             chat: FRIEND,
             offer: first,
@@ -2440,7 +2431,7 @@ mod tests {
         assert!(
             matches!(ask, Some(Ask::AnswerFile { chat, offer, .. }) if chat == FRIEND && offer == second)
         );
-        // One answer, unless the folder didn't work.
+        // Allow another response only after a failed destination selection.
         assert!(
             talks
                 .answer_file(FRIEND, second, FileAnswer::Decline)
@@ -2491,7 +2482,7 @@ mod tests {
             assert!(talk.offer.is_none());
             assert!(talk.parcel.as_ref().is_some_and(|p| !p.sending()));
         }
-        // While core is ending the friendship, nothing goes out anymore.
+        // A pending removal prevents additional submissions.
         let mut talks = two_friends();
         talks.attach(FRIEND, "/a/notes.txt".into());
         assert!(talks.manage(FRIEND, Block).is_some());
@@ -2515,7 +2506,7 @@ mod tests {
                 FileState::Unconfirmed(None),
                 FileState::Unconfirmed(why),
             ),
-            // The end of a file always counts more than how far it was.
+            // Terminal transfer status takes precedence over delayed progress events.
             (
                 FileState::Finishing,
                 FileState::Saved(None),
@@ -2594,13 +2585,13 @@ mod tests {
         let (call, why) = (CallId::Mine(ticket), CallEnd::NoAnswer);
         assert!(talks.hear(Tell::CallEnded { call, why }).call);
         assert!(!talks.hear(Tell::CallEnded { call, why }).call);
-        // Every call has a number of its own.
+        // Call IDs distinguish repeated attempts with the same peer.
         assert!(
             matches!(talks.call(FRIEND), Some(Ask::Call { ticket: next, .. }) if next != ticket)
         );
         talks.lose_core();
         assert_eq!(talks.calls.now, None);
-        // A device that can't be closed ends calling altogether.
+        // An unresolved device shutdown disables further calls.
         talks.hear(Tell::Connection(Connection::Online));
         let Some(Ask::Call { ticket, .. }) = talks.call(FRIEND) else {
             panic!("they are there")

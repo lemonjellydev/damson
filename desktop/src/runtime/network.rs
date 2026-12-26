@@ -123,8 +123,8 @@ impl Offer {
                 self.invitation.dismiss(id);
             }
         }
-        // Receiving can end an earlier request by the same person. Drop it
-        // before anyone sees both and takes them for two people.
+        // A replacement request supersedes the earlier one from the same identity.
+        // Remove the stale entry before publishing the refreshed list to the UI.
         let pending = self.invitation.pending();
         let count = self.requests.len();
         self.requests.retain(|(_, id)| pending.contains(id));

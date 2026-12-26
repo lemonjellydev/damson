@@ -74,7 +74,7 @@ impl Pair {
         Self { a, b, source, out }
     }
 
-    /// `a` offers a new file of this size, and `b` sees it.
+    /// Send a file offer from `a` and wait until `b` observes it.
     fn offer(&mut self, name: &str, size: usize) {
         let path = self.source.0.join(name);
         fs::write(&path, vec![42; size]).unwrap();
@@ -82,14 +82,14 @@ impl Pair {
         self.drive(|_, b| b.files.incoming.is_some());
     }
 
-    /// The same, and `b` has taken it and has a part of it.
+    /// Accept the offer and advance until the receiver has a partial file.
     fn start(&mut self, name: &str) {
         self.offer(name, 1_000_000);
         self.b.accept(&self.out.0);
         self.drive(|a, _| a.files.upload.as_ref().unwrap().written > 0);
     }
 
-    /// Everything has arrived at `b`, which hasn't answered yet.
+    /// Deliver all bytes but withhold the receiver's final confirmation.
     fn finish(&mut self) {
         self.drive(|_, b| {
             let download = b.files.download.as_ref();
@@ -133,7 +133,7 @@ fn one_outgoing_slot_stays_busy_until_stop_is_acknowledged() {
     for path in &paths {
         fs::write(path, b"x").unwrap();
     }
-    // While the first is being opened, while it is offered, and until its stop is confirmed.
+    // Reject overlapping sends during open, offer and cancellation.
     p.a.send(&paths[0]);
     p.a.send(&paths[1]);
     assert_eq!(p.a.refused(), Some(FileProblem::Busy));
@@ -181,7 +181,7 @@ fn stop_only_ends_the_file_that_it_belongs_to() {
 
 #[test]
 fn failed_history_commit_leaves_the_file_unconfirmed() {
-    // The stored file has another size, so its record can't be changed.
+    // An inconsistent file size prevents updating the stored transfer record.
     let mut p = Pair::new();
     p.start("file");
     p.finish();
@@ -233,7 +233,7 @@ fn a_minute_without_any_progress_ends_the_connection() {
     p.b.files.download.as_mut().unwrap().receipt.active = long_ago();
     assert!(!p.b.poll());
 
-    // The other side never confirms a stop.
+    // Simulate a peer that never acknowledges cancellation.
     for mine in [true, false] {
         let mut p = Pair::new();
         p.start("file");
@@ -299,7 +299,7 @@ fn symlinks_and_relative_paths_are_rejected() {
     let (path, link) = (p.source.0.join("file"), p.source.0.join("link"));
     fs::write(&path, b"x").unwrap();
     std::os::unix::fs::symlink(&path, &link).unwrap();
-    // Tests run in the folder of the package.
+    // Paths in this test are relative to the package root.
     for (path, why) in [
         (link.as_path(), FileProblem::NotAFile),
         (Path::new("./Cargo.toml"), FileProblem::Elsewhere),
@@ -330,7 +330,7 @@ fn saving_waits_until_the_last_preparation_is_gone() {
         )
     };
     assert!(p.b.events.try_iter().any(busy));
-    // The question is still there, so a second click works.
+    // A recoverable destination error leaves the same offer actionable.
     p.drive(|_, b| b.files.discarding.is_none());
     p.b.accept(&p.out.0);
     p.drive(all_done);
@@ -381,7 +381,7 @@ fn a_late_offer_is_not_held_against_a_friend() {
     p.a.send(&p.source.0.join("file"));
     p.drive(all_done);
     assert_eq!(p.a.refused(), Some(FileProblem::Busy));
-    // Once both windows advance the existing connection still works.
+    // Both workers can reuse the connection after advancing their state.
     p.b.files.offers[0] = sent;
     p.a.files.sent_offers[0] = sent;
     p.offer("file", 1);

@@ -558,8 +558,8 @@ impl Opened {
     pub fn set_appearance(&mut self, value: Appearance) -> Result<()> {
         let previous = self.book.appearance;
         self.book.appearance = value.normalized();
-        // A failed sync can follow replacement. Always perform a requested
-        // save, even when the value matches our last confirmed settings.
+        // A failed directory sync can follow a successful replacement. Reapply
+        // the requested settings even if they match the last confirmed state.
         if let Err(e) = self.save() {
             self.book.appearance = previous;
             return Err(e);
@@ -1643,7 +1643,7 @@ mod tests {
         let code = offer.code().unwrap();
         let until = Instant::now() + Duration::from_secs(8);
         let mut next = 0;
-        // Every list that the window would get while this profile asks.
+        // Record each request list published while the local request is pending.
         let mut ask = |offer: &mut Offer, profile: &Identity| -> (Waiting, Vec<Vec<Request>>) {
             let code = Code::parse(&code).unwrap();
             let mut opening = code.begin_request(profile, until).unwrap();
@@ -1669,7 +1669,7 @@ mod tests {
         assert_eq!(both[0].name, both[1].name);
         let second = both[1].id;
 
-        // The first request is still open on both sides when the same person asks again.
+        // Submit a replacement request while the original is pending at both endpoints.
         assert!(!stale.ready());
         let (mut live, shown) = ask(&mut offer, &friend);
         let now = offer.requests();
@@ -1678,13 +1678,13 @@ mod tests {
         let third = now[1].id;
         assert!(third != first && third != second);
         assert!(now.iter().all(|r| r.known == RequestMatch::New));
-        // The window must never see the earlier request next to the one that replaced it.
+        // Publish the replacement without briefly displaying duplicate requests.
         assert_eq!(
             shown.iter().map(|l| ids(l)).collect::<Vec<_>>(),
             [ids(&now)]
         );
 
-        // An answer to the earlier request must not reach either of the others.
+        // A stale response must not apply to either active request.
         for accept in [true, false] {
             assert!(matches!(offer.answer(first, accept), Err(Answered::Gone)));
         }

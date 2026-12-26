@@ -1,8 +1,8 @@
-//! Names of files that a friend offers.
-//!
-//! Reject ambiguous names instead of changing a path or extension.
+//! Validates the single file name carried by a transfer offer. Both endpoints
+//! reject ambiguous names before display or storage. The receiver chooses the
+//! directory and resolves any local name collisions.
 
-/// A portable suggestion for one file name. The destination can still refuse it.
+/// Portable file name subject to additional restrictions on the destination filesystem.
 ///
 /// Avoid logging this value, even in errors.
 #[derive(Clone, PartialEq, Eq)]
@@ -11,8 +11,8 @@ pub struct FileName(String);
 #[derive(Debug, PartialEq, Eq)]
 pub struct Unsuitable;
 
-/// The longest name in bytes. Windows counts UTF-16 units instead, and a name
-/// never has more of those than bytes.
+/// Limit the final name to 255 UTF-8 bytes. For valid Unicode this also
+/// bounds the number of UTF-16 code units used on Windows.
 const LONGEST: usize = 255;
 const LAST_COPY: u16 = 999;
 const LAST_NUMBER: &str = " (999)";
@@ -20,7 +20,7 @@ const LAST_NUMBER: &str = " (999)";
 const SHOWN_ENDING: usize = 20;
 
 impl FileName {
-    /// Leaves room for the number of a copy.
+    /// Reserve space for the longest collision suffix before accepting a name.
     pub const MAX_BYTES: usize = LONGEST - LAST_NUMBER.len();
 
     /// Validate both outgoing and incoming names before offering a transfer.
@@ -37,7 +37,7 @@ impl FileName {
             // Windows removes dots and spaces from the end.
             && !name.ends_with(|c: char| c == '.' || c.is_whitespace())
             && !name.chars().any(forbidden)
-            // The ending would look like a different one.
+            // Invisible characters in the suffix can disguise the apparent extension.
             && !ending.chars().any(invisible)
             && !reserved(name);
         suitable.then(|| Self(name.to_owned())).ok_or(Unsuitable)
@@ -47,10 +47,9 @@ impl FileName {
         &self.0
     }
 
-    /// The name in two parts. Shorten only the first one, and draw the second
-    /// as a text of its own, so that letters written from right to left can't
-    /// move into it. It reaches to the end of the name and tells what kind of
-    /// file it is.
+    /// Return a truncatable prefix and the visible tail of the extension.
+    /// Render these in separate text runs so bidirectional layout cannot
+    /// move characters from the prefix into the displayed suffix.
     pub fn shown(&self) -> (&str, &str) {
         let (_, ending) = split(&self.0);
         let hidden = ending.chars().count().saturating_sub(SHOWN_ENDING);
@@ -58,8 +57,8 @@ impl FileName {
         self.0.split_at(self.0.len() - bytes)
     }
 
-    /// The name itself, then "name (2)" and so on. Use the first one that is
-    /// free and never replace a file. What follows the last dot stays the same.
+    /// Try the original name first, then insert a number before the last
+    /// extension. Callers must reserve each candidate without overwriting existing files.
     pub fn candidates(&self) -> impl Iterator<Item = String> + '_ {
         let (start, ending) = split(&self.0);
         let copies = (2..=LAST_COPY).map(move |n| format!("{start} ({n}){ending}"));
@@ -67,23 +66,23 @@ impl FileName {
     }
 }
 
-/// The ending includes its dot.
+/// Split at the final dot, retaining the dot in the suffix.
 fn split(name: &str) -> (&str, &str) {
     name.split_at(name.rfind('.').unwrap_or(name.len()))
 }
 
 fn forbidden(c: char) -> bool {
     c.is_control()
-        // Paths, drives and alternate streams, and what Windows doesn't allow.
+        // Reject path components, drive letters, alternate streams and reserved filename characters.
         || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
-        // Line breaks, and marks that change the direction of the text.
+        // Reject explicit line separators and bidirectional controls.
         || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        // Reserved by Unicode. They never stand for a character.
+        // Unicode noncharacters are reserved for internal use.
         || matches!(c, '\u{fdd0}'..='\u{fdef}')
         || u32::from(c) & 0xfffe == 0xfffe
 }
 
-/// Some of these belong to ordinary names, for example in Persian or emoji.
+/// Some format characters are valid in a name stem, including Persian text and emoji sequences.
 fn invisible(c: char) -> bool {
     matches!(c,
         '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
@@ -93,8 +92,8 @@ fn invisible(c: char) -> bool {
         | '\u{e0000}'..='\u{e0fff}')
 }
 
-/// Windows opens a device instead of a file for these, with any ending.
-/// It also reads `desktop.ini` to decide how the folder looks.
+/// Windows reserves device names even with an extension. Explorer also
+/// interprets `desktop.ini` as folder configuration.
 fn reserved(name: &str) -> bool {
     let device = name.split('.').next().unwrap_or(name);
     let device = device.trim_end_matches(' ').to_ascii_uppercase();
@@ -230,7 +229,7 @@ mod tests {
             refused(&format!("photo.{c}jpg"));
             refused(&format!("photo.jp{c}g"));
             refused(&format!("photo.jpg{c}"));
-            // Nothing to see in front of the ending, or at all.
+            // Require visible content before the extension.
             refused(&format!("{c}.jpg"));
             refused(&c.to_string());
             refused(&format!("{c} {c}"));

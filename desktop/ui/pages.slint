@@ -1,4 +1,4 @@
-// The pages that open in place of the conversation, and the start page.
+// Profile selection and secondary pages hosted in the conversation pane.
 import { ListView } from "std-widgets.slint";
 import { About, Art, Hit, Invite, Lookup, Menu, Mine, Options, Skin, Start, Talk } from "shared.slint";
 import { Field, Glyph, Label, Line1, Portrait, TextButton, ThinBar } from "parts.slint";
@@ -10,7 +10,6 @@ component Title inherits Label {
     font-weight: 700;
 }
 
-// A page that scrolls when it doesn't fit.
 component Sheet inherits Rectangle {
     in property <length> tall;
     in property <length> most: 440px;
@@ -33,7 +32,7 @@ component Sheet inherits Rectangle {
 }
 
 export component AddPage inherits Rectangle {
-    // Codes only work while both sides are online.
+    // Both participants must remain online to complete pairing.
     private property <bool> online: Mine.standing == "Online";
     Head { title: "Add Friend"; can-go-back: Talk.can-go-back; }
     Well { y: 48px; height: parent.height - 48px;
@@ -92,7 +91,7 @@ export component AddPage inherits Rectangle {
             }
         }
     }
-    // Text goes to the clipboard through a field that nobody sees.
+    // Use a hidden text field for native clipboard operations.
     copied := TextInput { visible: false; width: 1px; height: 1px; }
     }
 }
@@ -117,14 +116,13 @@ export component RequestPage inherits Rectangle {
     } }
 }
 
-// ---- search
+// Conversation search
 
-// A found message. A click shows all of it.
 component Found inherits Rectangle {
     in property <Hit> hit;
     in property <bool> open;
     callback clicked();
-    // Two lines, until a click shows the rest.
+    // Collapse long results to two lines until expanded.
     height: 31px + (root.open ? whole.preferred-height : min(31px, brief.preferred-height));
     border-radius: 5px;
     background: over.has-hover || root.open ? Skin.touch : transparent;
@@ -150,7 +148,7 @@ component Found inherits Rectangle {
 export component SearchPage inherits Rectangle {
     private property <bool> joined: Talk.joined;
     changed joined => { what.write(); }
-    // The message that is shown completely, or -1.
+    // Index of the expanded result, or -1 when all results are collapsed.
     private property <int> open: -1;
     private property <int> results: Lookup.times;
     changed results => { root.open = -1; list.content-y = 0px; }
@@ -158,7 +156,7 @@ export component SearchPage inherits Rectangle {
     changed picked => {
         if Menu.from == "found" { copied.text = Menu.about; copied.select-all(); copied.copy(); copied.text = ""; }
     }
-    // Text goes to the clipboard through a field that nobody sees.
+    // Use a hidden text field for native clipboard operations.
     copied := TextInput { visible: false; width: 1px; height: 1px; }
     Head { title: "Search"; under: Talk.name; can-go-back: true; }
     Well { y: 48px; height: parent.height - 48px;
@@ -196,7 +194,7 @@ export component SearchPage inherits Rectangle {
     }
 }
 
-// ---- settings
+// Settings
 
 component Thumb inherits Rectangle {
     in property <string> label;
@@ -230,10 +228,9 @@ component Thumb inherits Rectangle {
 
 component Bar inherits Rectangle { height: 5px; border-radius: 2.5px; background: Skin.line; }
 
-// Stands for a picture of a person.
 component Face inherits Rectangle { height: self.width; border-radius: 2px; background: Skin.dim.mix(Skin.line, 0.45); }
 
-// A window in small: the chats and the page beside or below them.
+// Preview the relative positions of the contact list and conversation.
 component Mini inherits Rectangle {
     in property <bool> top;
     background: Skin.side;
@@ -367,12 +364,11 @@ component AboutPart inherits Rectangle {
     }
 }
 
-// The parts of the settings.
 export component Parts inherits Rectangle {
     in property <bool> bare;
-    // Behind the chosen one. It has to differ from what the list stands on.
+    // Use a contrasting background to distinguish the selected section.
     in property <color> chosen: Skin.page;
-    // In the order of the names.
+    // Keep section indices aligned with the names model.
     private property <[string]> symbols: ["brush", "lock", "about"];
     clip: true;
     for name[part] in Options.names: Rectangle {
@@ -390,7 +386,7 @@ export component Parts inherits Rectangle {
 }
 
 export component SettingsPage inherits Rectangle {
-    // The parts are in the list's place, unless there is none.
+    // Use the contact list area for navigation when available.
     private property <bool> beside: Talk.joined && Options.layout == 1;
     private property <length> side: root.beside ? 0px : root.width < 440px ? 52px : 156px;
     Head { title: Options.names[Options.part]; can-go-back: true; }
@@ -411,9 +407,8 @@ export component SettingsPage inherits Rectangle {
     }
 }
 
-// ---- the start
+// Profile selection
 
-// Who uses Damson: a profile on this computer, or a new one.
 export component StartPage inherits Rectangle {
     private property <bool> some: Start.profiles.length > 0;
     background: Skin.page;

@@ -1,11 +1,11 @@
-// The chat side of the window: a conversation, or one of the pages.
+// Renders conversation history, transfer actions and the draft editor.
+// Scroll and focus state belong to the window hosting the conversation.
 import { ListView } from "std-widgets.slint";
 import { Line, Lookup, Menu, Mine, Person, Question, Skin, Talk, Tip } from "shared.slint";
 import { Glyph, GlyphButton, Label, Portrait, TextButton, ThinBar } from "parts.slint";
 import { Head, Well } from "head.slint";
 import { AddPage, RequestPage, SearchPage, SettingsPage } from "pages.slint";
 
-// A small sign beside a message. Its name shows while the mouse is on it.
 component Mark inherits Rectangle {
     in property <string> kind;
     in property <string> label;
@@ -20,7 +20,7 @@ component Mark inherits Rectangle {
     Glyph { width: root.size; height: root.size; kind: root.kind; ink: Skin.dim; }
 }
 
-// The name of a file. It gets shorter in the middle, so its end always shows what kind it is.
+// Elide the middle of long file names to keep the extension visible.
 component FileName inherits Rectangle {
     in property <string> start;
     in property <string> end;
@@ -29,7 +29,6 @@ component FileName inherits Rectangle {
     last := Label { x: first.width; width: min(self.preferred-width, root.width); height: 17px; text: root.end; font-weight: 700; }
 }
 
-// A file, with how far it is while it is on its way.
 component FileCard inherits Rectangle {
     in property <Line> line;
     private property <length> buttons: line.offer ? save.width + 42px : line.moving ? 42px : 12px;
@@ -57,15 +56,15 @@ component FileCard inherits Rectangle {
     }
 }
 
-// A message. The first of a run says who wrote it and when. In the compact look the names stand in a
-// column of their own beside the text, and there are no pictures of people.
+// Only the first message in a run shows sender and time. Compact mode
+// reserves a sender column instead of an avatar.
 component Post inherits Rectangle {
     in property <Line> line;
     callback menu(length, length);
     private property <bool> compact: Talk.compact;
     private property <length> names: root.width < 440px ? 66px : 84px;
     private property <length> left: root.compact ? root.names + 14px : 66px;
-    // Room at the right edge for the time and the marks.
+    // Reserve trailing space for timestamps and delivery indicators.
     private property <length> edge: root.compact ? 78px : 40px;
     private property <length> room: root.width - root.left - root.edge;
     private property <length> top: line.space + (line.first && !root.compact ? 21px : 0px);
@@ -74,7 +73,7 @@ component Post inherits Rectangle {
     height: root.top + root.body + (root.file ? 4px : 1px) + (line.note != "" ? 18px : 0px);
     accessible-role: list-item;
     accessible-label: line.name + ": " + line.label + (line.detail != "" ? ", " + line.detail : "") + (line.mark != "" ? ", " + line.mark : "") + (line.note != "" && line.mark != "queued" ? ", " + line.note : "");
-    // The text keeps a right click for itself, so the window reports it.
+    // Forward the window's secondary click because selectable text consumes the pointer event.
     private property <int> right-clicks: Talk.right-clicks;
     changed right-clicks => { if over.has-hover { root.menu(over.absolute-position.x + over.mouse-x, over.absolute-position.y + over.mouse-y); } }
     over := TouchArea {
@@ -83,7 +82,6 @@ component Post inherits Rectangle {
         if line.first && !root.compact: Label { x: root.left; y: line.space; height: 19px; width: min(self.preferred-width, root.room); text: line.name; font-size: 14px; font-weight: 700; color: line.mine ? Skin.accent-text : Skin.text; overflow: elide; }
         if line.first && !root.compact: Label { x: root.left + min(name.preferred-width, root.room) + 9px; y: line.space + 2px; height: 17px; text: line.clock; font-size: 11px; color: Skin.dim; }
         name := Label { visible: false; text: line.name; font-size: 14px; font-weight: 700; }
-        // The picture and the name of the friend open their profile.
         if line.first && !line.mine: who := TouchArea {
             x: root.compact ? 6px : 16px; y: root.compact ? root.top : line.space;
             width: root.compact ? root.names : 50px + min(name.preferred-width, root.room); height: root.compact ? 18px : 19px;
@@ -100,7 +98,7 @@ component Post inherits Rectangle {
             height: self.preferred-height;
             text: line.text;
             selectable: true;
-            // At 14 px some letters of the typeface get heavier than others.
+            // Avoid uneven stroke weights in this typeface at 14 px.
             default-font-size: 13px;
             default-color: line.mark == "sending" || line.mark == "queued" ? Skin.dim : Skin.text;
         }
@@ -114,9 +112,9 @@ component ChatPane inherits Rectangle {
     init => { Talk.at-end = true; }
     private property <bool> notice: Talk.problem != "";
     private property <int> grown: Talk.grown;
-    // The list keeps its place when lines come in above, except at its very top. There, the line
-    // that was first is brought back to the top edge. A row stops at the top edge only if it
-    // comes from above the view, so the list first goes far below its end.
+    // Preserve the scroll anchor when prepending history. At the top edge,
+    // scroll past the previous first row before aligning it again. Slint
+    // aligns a row to the top only when bringing it into view from above.
     changed grown => {
         if -log.content-y < 2px && Talk.above > 0 {
             log.content-y = -4 * (log.content-height + log.visible-height);
@@ -138,13 +136,13 @@ component ChatPane inherits Rectangle {
         }
     }
     public function write() { input.focus(); root.to-end(); }
-    // Writing goes on behind the text that is there.
+    // Restore the caret after the current draft.
     function to-end() { input.set-selection-offsets(2147483647, 2147483647); }
     private property <string> whose: Talk.id;
     changed whose => { root.to-end(); }
     private property <bool> joined: Talk.joined;
     changed joined => { root.to-end(); }
-    // Writing goes on once the card is closed.
+    // Restore editor focus once both the contact card and confirmation dialog are closed.
     private property <bool> looking: Person.open;
     changed looking => { if !root.looking && !root.asking { input.focus(); } }
     private property <bool> asking: Question.open;
@@ -152,14 +150,14 @@ component ChatPane inherits Rectangle {
     private property <length> writer: max(22px, min(110px, input.preferred-height + 4px));
     private property <length> tray: Talk.parcel ? 62px : 0px;
     private property <length> foot: root.writer + 20px + root.tray;
-    // Without a friend there is nothing to write, but a text that was never sent stays readable.
+    // Keep unsent drafts readable after removal or blocking disables editing.
     private property <bool> closed: Talk.bond != "friend";
-    // An input method only hears whether it can write when the field gets the keyboard.
+    // Refocus the editor so the input method picks up changes to read-only state.
     changed closed => { if input.has-focus { input.clear-focus(); input.focus(); } }
     private property <bool> empty: root.closed && Talk.draft == "";
-    // What is below the notice.
+    // Space reserved below the conversation notice.
     private property <length> rest: root.empty ? 12px : root.foot + 36px;
-    // The message or file that a menu is about.
+    // Bind menu actions to the original chat and row across selection changes.
     private property <string> aim;
     private property <string> aim-chat;
     private property <string> aim-id;
@@ -174,7 +172,7 @@ component ChatPane inherits Rectangle {
         if Menu.from == "message" && Menu.picked != "Copy" && Menu.picked != "Copy Name" { Talk.file(root.aim-chat, Menu.picked, root.aim-id); }
         else if Menu.from == "message" { clipboard.text = root.aim; clipboard.select-all(); clipboard.copy(); clipboard.text = ""; }
     }
-    // Text goes to the clipboard through a field that nobody sees.
+    // Use a hidden text field for native clipboard operations.
     clipboard := TextInput { visible: false; width: 1px; height: 1px; }
 
     Head {
@@ -249,7 +247,6 @@ component ChatPane inherits Rectangle {
                 border-radius: 4px;
                 wait := Label { width: parent.width; y: 3px; height: 15px; horizontal-alignment: center; text: "Loading older messages"; color: Skin.dim; }
             }
-            // Far from the end, one press leads back.
             if !root.following: Rectangle {
                 x: round((parent.width - self.width) / 2px) * 1px; y: parent.height - 34px;
                 width: back.preferred-width + 24px; height: 26px;
@@ -261,7 +258,7 @@ component ChatPane inherits Rectangle {
             }
         }
 
-        // Beside the writing box, so it doesn't look like a message.
+        // Keep the typing indicator outside the scrolling message history.
         if Talk.typing: Rectangle {
             x: 24px; y: parent.height - root.foot - 31px; width: parent.width - 48px; height: 15px;
             Glyph { x: 0px; y: 0px; kind: "more"; ink: Skin.dim; }
@@ -283,8 +280,8 @@ component ChatPane inherits Rectangle {
             help := TextButton { visible: Talk.problem-action != ""; x: parent.width - self.width - 8px; y: 8px; label: Talk.problem-action; clicked => { Talk.help(Talk.problem-action); } }
         }
 
-        // Where I write. With nothing to show it is below the window, because a field that is
-        // not visible loses the keyboard, and the next chat needs it.
+        // Move an empty, disabled editor offscreen. Hiding it would drop keyboard
+        // focus before the user switches to a writable conversation.
         Rectangle {
             x: 12px; y: root.empty ? parent.height + 2px : parent.height - root.foot - 12px;
             width: parent.width - 24px; height: root.foot;
@@ -310,7 +307,7 @@ component ChatPane inherits Rectangle {
                     }
                 }
             }
-            // It stays here until I send it.
+            // Retain the staged attachment until an explicit send or removal.
             if Talk.parcel: Rectangle {
                 x: 10px; y: 9px; width: min(290px, parent.width - 20px); height: 52px;
                 border-radius: 5px; border-width: 1px; border-color: Skin.line; background: Skin.page;
@@ -342,8 +339,8 @@ component ChatPane inherits Rectangle {
                     wrap: word-wrap;
                     accessible-role: text-input;
                     accessible-label: "Message";
-                    // The selection before the next edit. Keys can follow each other faster than the
-                    // changes are reported, so each key looks at it as well.
+                    // Record the selection before editing. Consecutive key events can arrive
+                    // before the editor reports a change, so refresh it on each key as well.
                     private property <int> from;
                     private property <int> to;
                     function remember() {
@@ -366,7 +363,7 @@ component ChatPane inherits Rectangle {
                             if Talk.ready || Talk.parcel-ready { Talk.submit(); }
                             return accept;
                         }
-                        // Command on a Mac.
+                        // The primary shortcut modifier maps to Command on macOS.
                         if event.modifiers.control && event.text == "f" { Lookup.begin(); return accept; }
                         reject
                     }
@@ -387,7 +384,6 @@ component ChatPane inherits Rectangle {
     }
 }
 
-// The chat side of the window: a conversation or one of the pages.
 export component Pane inherits Rectangle {
     if Talk.page == "talk": ChatPane { init => { self.write(); } }
     if Talk.page == "search": SearchPage { }

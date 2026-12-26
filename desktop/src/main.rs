@@ -1,4 +1,4 @@
-//! Damson's desktop window. `runtime` does the work behind it on its own thread.
+//! Initializes the Slint event loop and binds both windows to a single profile worker.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
@@ -28,7 +28,8 @@ fn connect_art(art: Art) {
     art.on_person(move |size, scale| art::person(pixels(size, scale)));
 }
 
-/// Called on core's thread after each message. If the window is busy, it is told again.
+/// Schedule event delivery on the UI thread. Retry after a reentrant callback
+/// releases its borrow so the final worker event cannot be stranded.
 fn wake() {
     let _ = slint::invoke_from_event_loop(|| {
         let busy = APP.with(|app| app.try_borrow_mut().is_err());
@@ -105,7 +106,7 @@ fn connect_person(person: Person, window: Which) {
     });
 }
 
-/// Both windows have the same title bar, so they share its connections.
+/// Share title bar callbacks between the main and detached windows.
 macro_rules! connect_band {
     ($window:expr, $which:expr) => {
         $window.on_grab(|| with_app(|app| app.grab($which)));
@@ -118,7 +119,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let selector = slint::BackendSelector::new()
         .backend_name("winit".into())
         .with_winit_custom_application_handler(Ending)
-        // Sharp text only exists in the drawing done by the processor.
+        // Keep small text rendering consistent across both windows.
         .renderer_name("software".into());
     selector.select()?;
     let (main, chat) = (MainWindow::new()?, ChatWindow::new()?);
@@ -217,7 +218,7 @@ fn main() {
 #[cfg(not(windows))]
 fn main() {
     if let Err(error) = run() {
-        // The reason can name files of this computer, so only development builds show it.
+        // Startup errors can contain local paths. Restrict detailed diagnostics to debug builds.
         if cfg!(debug_assertions) {
             eprintln!("{error}");
         }

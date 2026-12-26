@@ -1,5 +1,6 @@
-//! A send and the next edit can cross in the window. Only the worker
-//! knows whether to keep the submitted part when it saves the edit.
+//! Reconciles draft edits with pending sends. The worker uses the result
+//! of the local message write to decide whether to retain the submitted
+//! span when persisting a subsequent edit.
 use super::{Worker, delivery::problem};
 use crate::link::{ChatId, Problem, Sending, Tell, Ticket};
 use damson_core::MAX_TEXT_BYTES;
@@ -95,8 +96,8 @@ impl Worker<'_> {
             }
             let chat = ChatId(i as u64);
             self.recheck_send(chat);
-            // If storage still cannot tell us whether the send committed,
-            // prefer a possible duplicate draft to dropping unsent text.
+            // If the commit outcome is still unknown, keep the full draft.
+            // Restoring a duplicate is preferable to discarding unsent edits.
             if let Some(check) = self.talks[i].checking.take() {
                 self.settle_draft(chat, check.draft, false);
             }

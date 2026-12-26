@@ -1,4 +1,5 @@
-// The list of chats in its two layouts, and the two windows.
+// Hosts the contact list and conversation in either a combined or detached layout.
+// Both windows consume the same chat and call models.
 import "../fonts/Scada-Regular.ttf";
 import "../fonts/Scada-Bold.ttf";
 import { About, Art, Call, CallItem, ChatItem, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, Skin, Start, Talk, Tip } from "shared.slint";
@@ -29,7 +30,7 @@ component Pick inherits Rectangle {
     }
 }
 
-// Everybody in one column. Offline friends are rows like all others.
+// Include offline contacts so their local history remains accessible.
 component Column inherits Rectangle {
     in property <[ChatItem]> chats;
     in property <int> selected;
@@ -37,10 +38,10 @@ component Column inherits Rectangle {
     in property <bool> searching;
     callback pick(string);
     private property <length> row-height: 50px;
-    // Only the rows on the screen exist, however long the list is.
+    // Instantiate only visible rows to bound layout work for long lists.
     private property <int> top: max(0, floor(-flick.content-y / root.row-height) - 1);
     clip: true;
-    // Keeps the chosen friend in view when the arrow keys move past the edge.
+    // Keep keyboard navigation aligned with the visible selection.
     changed selected => {
         if root.selected >= 0 {
             if root.selected * root.row-height + flick.content-y < 0px {
@@ -62,7 +63,7 @@ component Column inherits Rectangle {
                 item: root.chats[self.i];
                 selected: self.i == root.selected;
                 pick => { root.pick(row.item.id); }
-                // The chosen chat runs into its page.
+                // Visually connect the selected row to the conversation pane.
                 Rectangle {
                     background: row.selected ? Skin.page : row.hover ? Skin.touch : transparent;
                 }
@@ -87,7 +88,6 @@ component Column inherits Rectangle {
                 }
             }
         }
-        // Out of the way until the mouse is over the list.
         ThinBar {
             quiet: !over.has-hover;
             x: parent.width - self.width; height: parent.height;
@@ -97,10 +97,9 @@ component Column inherits Rectangle {
     }
 }
 
-// Me, with my connection and the settings.
+// Local profile, connection status and settings entry point.
 component Me inherits Rectangle {
     in property <bool> narrow;
-    // The menu opens above.
     in property <bool> above;
     callback settings();
     height: root.narrow ? 84px : 50px;
@@ -125,7 +124,6 @@ component Me inherits Rectangle {
     }
 }
 
-// Finding a chat, their order, and adding a friend.
 component Finder inherits HorizontalLayout {
     in property <string> order;
     in property <[string]> orders;
@@ -138,8 +136,8 @@ component Finder inherits HorizontalLayout {
     GlyphButton { glyph: "add"; label: "Add Friend"; on: Talk.page == "add"; clicked => { root.add(); } }
 }
 
-// The call, whatever chat or page is open. Each call has a strip of its own, so a button that is held
-// down never acts on the next one.
+// Keep the call accessible across page changes. Replacing the call also replaces
+// its controls so a pointer release cannot activate a different call.
 component CallStrip inherits Rectangle {
     in property <CallItem> call;
     in property <bool> narrow;
@@ -149,7 +147,7 @@ component CallStrip inherits Rectangle {
     visit := TouchArea {
         x: 3px; y: 3px; width: root.narrow ? parent.width - 6px : start.x - 6px; height: root.narrow ? 40px : 42px;
         clicked => { root.do("Show"); }
-        // A narrow strip has no room for words.
+        // Expose the hidden name and call status in a tooltip on narrow windows.
         changed has-hover => {
             if self.has-hover && root.narrow { Tip.show(self.accessible-label, root.absolute-position.x + root.width / 2, root.absolute-position.y - 26px); }
             else if Tip.text == self.accessible-label { Tip.text = ""; }
@@ -162,7 +160,6 @@ component CallStrip inherits Rectangle {
     Portrait { x: root.narrow ? round((parent.width - 36px) / 2px) * 1px : 11px; y: 6px; width: 36px; height: 36px; initial: call.initial; state: call.state; }
     if !root.narrow: Label { x: 57px; y: 7px; height: 19px; width: start.x - 61px; text: call.name; color: Skin.text; font-size: 15px; font-weight: 700; overflow: elide; }
     if !root.narrow: Label { x: 57px; y: 25px; height: 14px; width: start.x - 61px; text: call.doing; font-size: 11px; color: call.silent ? Skin.dim : Skin.play; overflow: elide; }
-    // What starts or changes something, and after it what ends the call.
     start := HorizontalLayout {
         x: !root.narrow ? stop.x - self.width : root.two-rows ? round((parent.width - self.width) / 2px) * 1px : stop.x - self.width;
         y: root.narrow ? 46px : 10px;
@@ -182,17 +179,17 @@ component CallStrip inherits Rectangle {
     }
 }
 
-// Friends stand on a shelf above the conversation.
+// Alternate horizontal layout for the contact list.
 component Shelf inherits Rectangle {
     in property <[ChatItem]> chats;
     in property <int> selected;
     in property <bool> searching;
     callback pick(string);
-    // Always whole friends, so nobody is cut off at the edge.
+    // Round the visible count down to avoid clipping partial avatars.
     private property <int> fits: max(1, floor((root.width - 12px) / 88px));
     private property <length> place: root.chats.length <= root.fits ? 88px : floor((root.width - 12px) / root.fits / 1px) * 1px;
     private property <length> hidden: max(0px, (root.chats.length - root.fits) * root.place);
-    // Where the wheel has got to between two friends.
+    // Accumulate fractional wheel input until it advances a complete item.
     private property <length> wanted;
     private property <int> first: max(0, floor(-flick.content-x / root.place) - 1);
     clip: true;
@@ -208,7 +205,7 @@ component Shelf inherits Rectangle {
         }
     }
     if root.chats.length == 0: Label { x: 21px; y: 14px; height: 16px; text: root.searching ? "Nothing found" : "No friends yet"; color: Skin.dim; }
-    // An ordinary mouse wheel moves the shelf sideways.
+    // Map vertical wheel input to horizontal navigation.
     over := TouchArea {
         scroll-event(event) => {
             root.show(root.wanted - event.delta-x - event.delta-y);
@@ -239,7 +236,6 @@ component Shelf inherits Rectangle {
             }
         }
     }
-    // Always there when there are more friends than fit.
     if root.hidden > 0px: Rectangle {
         x: 6px - flick.content-x / flick.content-width * flick.width; y: parent.height - 4px;
         width: flick.width * flick.width / flick.content-width; height: 3px;
@@ -250,20 +246,19 @@ component Shelf inherits Rectangle {
 
 export component MainWindow inherits Window {
     in property <[ChatItem]> chats;
-    // Position in `chats`, or -1.
+    // Index in the shared chat model, or -1 for no selection.
     in property <int> selected: -1;
-    // 1 for the side list, 2 for the shelf on top
+    // Layout IDs are shared with the Rust window placement code.
     in property <int> layout: 1;
     in property <string> order;
     in property <[string]> orders;
     in property <bool> searching;
-    // Core is saving and disconnecting before the program ends.
+    // Keep input disabled while the worker saves state and disconnects.
     in property <bool> closing;
     callback add();
     callback settings();
-    // Room for the friends, including the frame. The window keeps this much when the chat splits off.
+    // Extent retained by the contact list after detaching the conversation, including the frame.
     out property <length> keep: root.layout == 2 ? 133px + root.call : root.wide;
-    // Height of the strip for a call.
     out property <length> call: Call.now.length == 0 ? 0px : !root.narrow || root.layout == 2 ? 48px : Call.now[0].stage == "on" ? 108px : 80px;
     private property <length> block: root.width < 600px ? 190px : 250px;
     callback sort(string);
@@ -278,7 +273,7 @@ export component MainWindow inherits Window {
     private property <bool> narrow: root.joined && root.width < 560px;
     private property <length> wide: 246px;
     private property <length> side: !root.joined ? root.width - 2px : root.narrow ? 60px : root.wide - 1px;
-    // The parts of the settings take the place of the chats.
+    // Settings navigation replaces the contact list while settings are open.
     private property <bool> parts: root.joined && Talk.page == "settings";
     callback pick(string);
     callback search(string);
@@ -288,7 +283,7 @@ export component MainWindow inherits Window {
     callback maximize();
     callback shut();
 
-    // Tells several open profiles apart in the taskbar.
+    // Include the profile name to distinguish running instances in the taskbar.
     title: Mine.name == "" ? "Damson" : Mine.name + " - Damson";
     no-frame: true;
     resize-border-width: 5px;
@@ -371,7 +366,7 @@ export component MainWindow inherits Window {
     }
     PersonLayer { }
     MenuLayer { }
-    // Nothing can be changed anymore.
+    // Prevent new commands during shutdown.
     if root.closing: TouchArea {
         Rectangle { background: #0a050c80; }
         Rectangle {

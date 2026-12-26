@@ -1,4 +1,5 @@
-//! One window that splits in two and joins again. Plain numbers in screen pixels, no toolkit.
+//! Geometry for splitting, snapping and rejoining chat windows. Rectangles use
+//! physical screen pixels. Scale the interaction thresholds for each display.
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Rect {
@@ -26,19 +27,19 @@ impl Rect {
     }
 }
 
-/// Where the chat sits, seen from the list.
+/// Docking edge relative to the contact list.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Side {
     Right,
     Below,
 }
 
-/// How close the edges must come before the windows snap, at 100% scaling.
+/// Snap tolerance in logical pixels.
 pub const REACH: f32 = 16.0;
-/// How far the chat must be pulled before it comes loose, at 100% scaling.
+/// Drag threshold in logical pixels before detaching the chat.
 pub const PULL: f32 = 12.0;
 
-/// Cuts the joined window in two. The list keeps `keep` pixels.
+/// Split the window while reserving `keep` physical pixels for the contact list.
 pub fn split(joined: Rect, keep: i32, side: Side) -> (Rect, Rect) {
     let Rect { x, y, w, h } = joined;
     match side {
@@ -67,7 +68,7 @@ pub fn split(joined: Rect, keep: i32, side: Side) -> (Rect, Rect) {
     }
 }
 
-/// The one window that takes the place of both. The list stays where it is.
+/// Rejoin the windows without moving the contact list.
 pub fn join(list: Rect, chat: Rect, side: Side) -> Rect {
     match side {
         Side::Right => Rect {
@@ -81,7 +82,7 @@ pub fn join(list: Rect, chat: Rect, side: Side) -> Rect {
     }
 }
 
-/// The chat at its place beside the list, `gap` pixels away.
+/// Position the chat beside the list with a gap in physical pixels.
 pub fn beside(list: Rect, chat: Rect, side: Side, gap: i32) -> Rect {
     let (x, y) = match side {
         Side::Right => (list.right() + gap, list.y),
@@ -90,7 +91,7 @@ pub fn beside(list: Rect, chat: Rect, side: Side, gap: i32) -> Rect {
     Rect { x, y, ..chat }
 }
 
-/// Moves a window just far enough to be on the screen. Its top left corner matters most.
+/// Clamp the window to the screen, keeping its title bar reachable even if oversized.
 pub fn on_screen(window: Rect, screen: Rect) -> Rect {
     Rect {
         x: window.x.min(screen.right() - window.w).max(screen.x),
@@ -99,7 +100,8 @@ pub fn on_screen(window: Rect, screen: Rect) -> Rect {
     }
 }
 
-/// How far the chat is from its place beside the list, if that is close enough to snap.
+/// Return the translation to the docking position. Allow more offset along
+/// the shared edge than across it so slightly misaligned windows can snap.
 pub fn snap(list: Rect, chat: Rect, side: Side, scale: f32) -> Option<(i32, i32)> {
     let reach = (REACH * scale) as i32;
     let (dx, dy) = match side {
@@ -113,7 +115,6 @@ pub fn snap(list: Rect, chat: Rect, side: Side, scale: f32) -> Option<(i32, i32)
     (across.abs() <= reach && along.abs() <= reach * 3).then_some((dx, dy))
 }
 
-/// True once the pointer has gone far enough to pull the chat out.
 pub fn pulled(dx: i32, dy: i32, scale: f32) -> bool {
     let pull = PULL * scale;
     (dx as f32).hypot(dy as f32) >= pull
@@ -160,7 +161,7 @@ mod tests {
         );
         assert_eq!(snap(list, chat.moved_by(20, 0), Side::Right, 1.0), None);
         assert_eq!(snap(list, chat.moved_by(0, 60), Side::Right, 1.0), None);
-        // The same distance on a display with larger pixels counts as closer.
+        // At higher scale factors the same physical drag covers fewer logical pixels.
         assert!(snap(list, chat.moved_by(20, 0), Side::Right, 1.5).is_some());
     }
 
@@ -195,7 +196,7 @@ mod tests {
         };
         assert_eq!(on_screen(WHOLE, screen), WHOLE);
         assert_eq!(on_screen(WHOLE.moved_by(1500, 0), screen).right(), 1920);
-        // Too large for the screen: the title bar has to stay reachable.
+        // Keep the title bar accessible even when the window exceeds the display.
         let huge = Rect { h: 2000, ..WHOLE };
         assert_eq!(on_screen(huge, screen).y, 0);
     }
