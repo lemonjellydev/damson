@@ -109,7 +109,7 @@ fn the_last_slot_stays_with_an_interrupted_pairing() {
         let (contact, other) = pair(&worker.profile.identity, &remote);
         let peer = contact.peer();
         drop(other);
-        assert_eq!(worker.connect(contact, None), Err(CodeProblem::Uncertain));
+        assert_eq!(worker.connect(contact), Err(CodeProblem::Pending));
         assert!(
             rx.try_iter()
                 .any(|event| matches!(event, Tell::ContactLimit(MAX_FRIENDS)))
@@ -117,17 +117,14 @@ fn the_last_slot_stays_with_an_interrupted_pairing() {
         let last = ChatId((MAX_FRIENDS - 1) as u64);
         assert_eq!(worker.profile.friend(last).bond, None);
         let (contact, _other) = pair(&worker.profile.identity, &identity());
-        assert_eq!(
-            worker.connect(contact, None),
-            Err(CodeProblem::ContactLimit)
-        );
+        assert_eq!(worker.connect(contact), Err(CodeProblem::ContactLimit));
         let (retry, other) = pair(&worker.profile.identity, &remote);
         let job = std::thread::spawn(move || {
             other
                 .start_chat(PeerId(1), Instant::now() + Duration::from_secs(8))
                 .unwrap()
         });
-        assert_eq!(worker.connect(retry, None), Ok(last));
+        assert_eq!(worker.connect(retry), Ok(last));
         let _session = job.join().unwrap();
         assert_eq!(worker.profile.friend(last).peer, peer);
         assert_eq!(worker.profile.friend(last).bond, Some(Bond::Friend));
@@ -204,13 +201,13 @@ fn full_book_rejects_a_new_key_before_approval_but_accepts_a_returning_key() {
 fn full_book_explains_why_an_outgoing_request_cannot_be_saved() {
     with_contacts(MAX_FRIENDS, Some(Bond::Removed), |worker, _, known| {
         let (contact, _other) = pair(&worker.profile.identity, &identity());
-        let why = worker.connect(contact, None).unwrap_err();
+        let why = worker.connect(contact).unwrap_err();
         assert_eq!(why, CodeProblem::ContactLimit);
         let text = crate::view::joining(crate::talks::Joining::Failed(why));
         assert!(text.contains("contact limit"));
         assert_eq!(worker.profile.friend(ChatId(2)).bond, Some(Bond::Removed));
         let (late, _other) = pair(&worker.profile.identity, &known);
         worker.profile.manage(ChatId(2), Management::Block).unwrap();
-        assert_eq!(worker.connect(late, None), Err(CodeProblem::Blocked));
+        assert_eq!(worker.connect(late), Err(CodeProblem::Blocked));
     });
 }

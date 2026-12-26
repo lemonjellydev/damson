@@ -15,6 +15,11 @@ from the profile menu to start another instance. Friends connect through
 **Request sent** means the other app received the request. You can cancel
 a pending request. If approval finished first, the chat opens.
 
+If pairing stops after approval, open **Add Friend**.
+Under **Not friends yet**, choose **Try Again** while your friend is
+online. If you both see the request, try again at the same time.
+If either profile lost the request, use a new code.
+
 If you are already connected to that friend, **Accept** stays disabled.
 The request can wait or you can decline it. This keeps your current
 call, file transfers and messages on the same connection.

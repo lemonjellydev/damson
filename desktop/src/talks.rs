@@ -6,8 +6,8 @@ use crate::calls::Calls;
 use crate::link::{
     Answered, Appearance, Ask, Bond, CallId, Chat, ChatId, CodeProblem, Connection, FileAnswer,
     FileName, FileProblem, Invitation, ManageProblem, Management, OfferId, Presence, Problem,
-    Profile, ProfileId, ProfileProblem, Request, RequestId, RequestMatch, Row, RowId, Sending,
-    Tell, Ticket, put, same_name,
+    Profile, ProfileId, ProfileProblem, Request, RequestId, RequestMatch, Resume, Row, RowId,
+    Sending, Tell, Ticket, Unfinished, put, same_name,
 };
 use std::collections::HashMap;
 use std::ops::Range;
@@ -316,6 +316,16 @@ impl Joining {
     }
 }
 
+/// Action number that authorizes one retry. A running attempt has none.
+fn number(state: Resume) -> Option<u64> {
+    match state {
+        Resume::Ready(number) | Resume::Failed(number) | Resume::Unavailable(number) => {
+            Some(number)
+        }
+        Resume::Trying => None,
+    }
+}
+
 /// Local profile selection and opening state.
 pub struct Me {
     /// `None` distinguishes a pending profile scan from an empty result.
@@ -440,9 +450,14 @@ pub struct Talks {
     /// Keep each pending decision with its request. The worker can report `Gone`
     /// for either choice after the request leaves the list.
     answering: Vec<(Request, bool)>,
-    /// Details for the warning when an attempted acceptance fails or remains uncertain.
+    /// Outcome of the last acceptance without a confirmed friendship. It also keeps
+    /// Add Friend open, where a pending contact can be retried.
     pub unmade: Option<(Request, Answered)>,
     pub joining: Joining,
+    /// Contacts saved before both sides confirmed. They have no chat and no permissions.
+    pub unfinished: Vec<Unfinished>,
+    /// Action numbers sent to the worker and not yet answered.
+    resumed: Vec<u64>,
     pub calls: Calls,
     tickets: u64,
 }
@@ -697,6 +712,23 @@ impl Talks {
         };
         self.joining = Joining::Stopping(ticket);
         Some(Ask::StopJoining { ticket })
+    }
+
+    /// Authorize one more attempt with a pending contact. The worker accepts
+    /// each action number once, so a repeated click must not send it again.
+    pub fn resume(&mut self, id: u64) -> Option<Ask> {
+        let person = self.unfinished.iter().find(|p| p.id == id)?;
+        let number = number(person.state)?;
+        if self.me.connection != Connection::Online || self.resumed.contains(&number) {
+            return None;
+        }
+        self.resumed.push(number);
+        Some(Ask::ResumePairing(number))
+    }
+
+    pub fn is_resuming(&self, person: &Unfinished) -> bool {
+        let trying = number(person.state).is_none_or(|n| self.resumed.contains(&n));
+        trying && self.me.connection == Connection::Online
     }
 
     pub fn invite(&mut self) -> Option<Ask> {
@@ -957,10 +989,21 @@ impl Talks {
             Tell::Connection(connection) => {
                 self.me.connection = connection;
                 change.me = true;
+                change.invite = !self.unfinished.is_empty();
+            }
+            Tell::Unfinished(answered, people) => {
+                // The report for one click can arrive while another is still queued.
+                // Release a number only when it was answered or is no longer offered.
+                self.resumed.retain(|n| {
+                    Some(*n) != answered && people.iter().any(|p| number(p.state) == Some(*n))
+                });
+                self.unfinished = people;
+                change.invite = true;
             }
             Tell::Chats(chats) => {
                 self.chats = chats;
-                change.invite = !self.requests.is_empty();
+                // Requests depend on presence. Pending rows compare names with chats.
+                change.invite = !self.requests.is_empty() || !self.unfinished.is_empty();
                 for chat in self.chats.iter().filter(|c| c.bond != Bond::Friend) {
                     if let Some(talk) = self.talks.get_mut(&chat.id) {
                         talk.part();
@@ -1176,7 +1219,8 @@ impl Talks {
                 if self.joining.ticket() == Some(ticket) {
                     let mine = self.joining == Joining::Stopping(ticket);
                     self.joining = match result {
-                        Ok(_) => Joining::Idle,
+                        // The pending row reports this outcome and offers the retry.
+                        Ok(_) | Err(CodeProblem::Pending) => Joining::Idle,
                         Err(CodeProblem::Stopped) if mine => Joining::Idle,
                         Err(why) => Joining::Failed(why),
                     };
@@ -1201,7 +1245,10 @@ impl Talks {
                 match how {
                     Answered::Accepted(chat) => change.joined = Some(chat),
                     Answered::Declined | Answered::AlreadyConnected => {}
-                    Answered::Gone | Answered::ContactLimit | Answered::Uncertain => {
+                    Answered::Gone
+                    | Answered::ContactLimit
+                    | Answered::Pending
+                    | Answered::Uncertain => {
                         if let Some((request, true)) = answered {
                             self.unmade = Some((request, how));
                         }
@@ -2725,5 +2772,145 @@ mod tests {
         assert!(!talks.can_call(FRIEND) && talks.call(FRIEND).is_none());
         talks.lose_core();
         assert!(talks.calls.now.is_some_and(|c| c.stuck()));
+    }
+
+    fn person(id: u64, name: &str, state: Resume) -> Unfinished {
+        let name = name.into();
+        Unfinished { id, name, state }
+    }
+
+    fn online(people: &[Unfinished]) -> Talks {
+        let mut talks = Talks::default();
+        talks.hear(Tell::Connection(Connection::Online));
+        assert!(talks.hear(Tell::Unfinished(None, people.to_vec())).invite);
+        talks
+    }
+
+    fn resuming(talks: &Talks) -> Vec<bool> {
+        let people = talks.unfinished.iter();
+        people.map(|p| talks.is_resuming(p)).collect()
+    }
+
+    #[test]
+    fn a_retry_sends_the_action_number_once() {
+        for state in [
+            Resume::Ready(70),
+            Resume::Failed(70),
+            Resume::Unavailable(70),
+        ] {
+            // An action number can equal the row ID of another contact.
+            let people = [
+                person(1, "Alpha", state),
+                person(70, "Bravo", Resume::Ready(1)),
+            ];
+            let mut talks = online(&people);
+            assert_eq!(resuming(&talks), [false, false]);
+            assert!(talks.resume(2).is_none(), "unknown");
+            assert!(talks.resume(1) == Some(Ask::ResumePairing(70)));
+            assert!(talks.resume(1).is_none(), "already sent");
+            assert_eq!(resuming(&talks), [true, false]);
+            assert!(talks.resume(70) == Some(Ask::ResumePairing(1)));
+            // Unrelated events must not release the number.
+            talks.hear(Tell::Chats(vec![friend()]));
+            assert!(talks.resume(1).is_none());
+        }
+    }
+
+    #[test]
+    fn a_report_releases_only_the_retry_it_answers() {
+        let people = [
+            person(1, "Alpha", Resume::Failed(10)),
+            person(2, "Bravo", Resume::Failed(20)),
+        ];
+        let mut talks = online(&people);
+        assert!(talks.resume(1).is_some() && talks.resume(2).is_some());
+        talks.hear(Tell::Unfinished(None, people.to_vec()));
+        assert_eq!(resuming(&talks), [true, true]);
+        // The worker can decline a retry without changing its number.
+        talks.hear(Tell::Unfinished(Some(10), people.to_vec()));
+        assert_eq!(resuming(&talks), [false, true]);
+        assert!(talks.resume(1) == Some(Ask::ResumePairing(10)));
+        assert!(talks.resume(2).is_none());
+    }
+
+    #[test]
+    fn a_report_replaces_the_whole_list() {
+        let mut talks = online(&[
+            person(1, "Alpha", Resume::Ready(10)),
+            person(2, "Alpha", Resume::Ready(11)),
+        ]);
+        assert!(talks.resume(1).is_some());
+        let report = |state| Tell::Unfinished(None, vec![person(1, "Alpha", state)]);
+        talks.hear(report(Resume::Trying));
+        assert_eq!(resuming(&talks), [true]);
+        assert!(talks.resume(1).is_none() && talks.resume(2).is_none());
+        talks.hear(report(Resume::Failed(12)));
+        assert_eq!(resuming(&talks), [false]);
+        assert!(talks.resume(1) == Some(Ask::ResumePairing(12)));
+        // An omitted row is no proof of a friendship. Only the chat list is.
+        let change = talks.hear(Tell::Unfinished(None, Vec::new()));
+        assert!(talks.unfinished.is_empty());
+        let only = Change {
+            invite: true,
+            ..Change::default()
+        };
+        assert_eq!(change, only);
+    }
+
+    #[test]
+    fn retries_need_a_connection() {
+        for lost in [false, true] {
+            let mut talks = online(&[
+                person(1, "Alpha", Resume::Trying),
+                person(2, "Bravo", Resume::Ready(10)),
+                person(3, "Charlie", Resume::Ready(11)),
+            ]);
+            assert!(talks.resume(2).is_some());
+            assert_eq!(resuming(&talks), [true, true, false]);
+            if lost {
+                talks.lose_core();
+            } else {
+                assert!(talks.hear(Tell::Connection(Connection::Offline)).invite);
+            }
+            assert_eq!(resuming(&talks), [false; 3]);
+            assert!((1..=3).all(|id| talks.resume(id).is_none()));
+        }
+        let mut talks = Talks::default();
+        assert!(!talks.hear(Tell::Connection(Connection::Offline)).invite);
+    }
+
+    #[test]
+    fn a_pending_contact_has_no_chat_or_permissions() {
+        let mut talks = online(&[person(FRIEND.0, "Alpha", Resume::Ready(10))]);
+        assert!(talks.chats.is_empty() && talks.chat(FRIEND).is_none());
+        assert!(talks.manage(FRIEND, Block).is_none());
+        assert!(talks.compare(FRIEND).is_none());
+        assert!(!talks.attach(FRIEND, "/a/notes.txt".into()));
+        assert!(!talks.can_call(FRIEND));
+        // A chat with the same name does not complete the pending contact.
+        assert!(talks.hear(Tell::Chats(vec![friend()])).invite);
+        assert_eq!(talks.unfinished.len(), 1);
+    }
+
+    #[test]
+    fn a_pending_result_leaves_the_explanation_to_its_row() {
+        let mut talks = online(&[]);
+        let Some(Ask::Join { ticket, .. }) = talks.join("code") else {
+            panic!("a code was entered")
+        };
+        let result = Err(CodeProblem::Pending);
+        let change = talks.hear(Tell::Joined { ticket, result });
+        assert!(change.invite && change.joined.is_none());
+        assert_eq!(talks.joining, Joining::Idle);
+        let request = asking(1, "Alpha");
+        talks.hear(Tell::Requests(vec![request.clone()]));
+        assert!(talks.answer(request.id, true).is_some());
+        talks.hear(Tell::Requests(vec![]));
+        let change = talks.hear(Tell::Answered {
+            request: request.id,
+            how: Answered::Pending,
+        });
+        assert!(change.invite && change.joined.is_none());
+        assert_eq!(talks.unmade, Some((request, Answered::Pending)));
     }
 }

@@ -27,6 +27,7 @@ pub(crate) fn downloads() -> Option<std::path::PathBuf> {
 }
 mod network;
 mod profile;
+mod recovery;
 mod search;
 mod vault;
 
@@ -148,12 +149,14 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
     let mut worker = Worker::new(opened, &catalog.root, out);
     out.emit(Tell::Connection(Connection::Online));
     worker.chats();
+    worker.incomplete(None);
     let mut delay = Duration::ZERO;
     loop {
         match rx.recv_timeout(delay) {
             final_command @ (Ok(Ask::Shutdown) | Err(RecvTimeoutError::Disconnected)) => {
                 worker.leave_call();
                 let retired = worker.stop_pairing();
+                worker.end_retries();
                 worker.finish_closing();
                 // Persist verification before a locked history can delay shutdown.
                 if final_command.is_ok() && worker.profile.close().is_err() {
@@ -200,6 +203,8 @@ struct ReceiveFailure {
 }
 
 struct Talk {
+    recovery: Option<recovery::Recovery>,
+    resuming: Option<recovery::Start>,
     files: files::Transfers,
     session: Option<Session>,
     listener: Option<Offer>,
@@ -247,6 +252,8 @@ impl Talk {
 
     fn new() -> Self {
         Self {
+            recovery: None,
+            resuming: None,
             files: files::Transfers::default(),
             session: None,
             listener: None,
@@ -436,7 +443,13 @@ impl<'a> Worker<'a> {
                 // A failed hang-up can drain buffered messages. Resolve the
                 // contact change first so revocation can interrupt the stream.
                 let revoking = matches!(change, Management::Block | Management::Remove);
-                if revoking {
+                if revoking
+                    && self
+                        .profile
+                        .friends()
+                        .get(chat.0 as usize)
+                        .is_some_and(|f| f.bond.is_some())
+                {
                     self.withdraw(chat);
                 }
                 let result = self.profile.manage(chat, change);
@@ -473,11 +486,13 @@ impl<'a> Worker<'a> {
                 let result = self.profile.set_appearance(value);
                 self.out.emit(Tell::AppearanceSaved { ticket, result });
             }
+            Ask::ResumePairing(action) => self.resume_pairing(action),
             Ask::GoOnline | Ask::GoOffline => {
                 self.online = ask == Ask::GoOnline;
                 if !self.online {
                     self.leave_call();
                     self.offline_pairing();
+                    self.end_retries();
                 }
                 for i in 0..self.talks.len() {
                     if !self.online {
@@ -491,6 +506,7 @@ impl<'a> Worker<'a> {
                     Connection::Offline
                 }));
                 self.chats();
+                self.incomplete(None);
             }
             Ask::Reconnect(id) if self.online => {
                 let t = &mut self.talks[id.0 as usize];
@@ -558,45 +574,6 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn reconnect(&mut self, i: usize) {
-        let t = &mut self.talks[i];
-        let id = ChatId(i as u64);
-        let f = self.profile.friend(id);
-        if !f.can_connect() || self.commits.reserved(id, &f.public) {
-            return;
-        }
-        if let Some(offer) = &mut t.listener {
-            if !offer.live() {
-                t.listener = None;
-                return;
-            }
-            if let Ok(contact) = offer.resume(&f.public) {
-                t.listener = None;
-                let _ = self.connect(contact, Some(id));
-            }
-        } else if let Some(job) = &mut t.dial {
-            if let Some(result) = job.poll() {
-                t.dial = None;
-                t.retry = Instant::now() + Duration::from_secs(2);
-                if let Ok(contact) = result {
-                    let _ = self.connect(contact, Some(id));
-                }
-            }
-        } else if Instant::now() >= t.retry {
-            t.retry = Instant::now() + Duration::from_secs(1);
-            // Give each pair exactly one listener, independent of who invited whom.
-            if self.profile.identity.public_key() < f.public.as_slice() {
-                t.listener = Offer::publish(self.root, &self.profile.identity, f).ok();
-            } else {
-                t.dial = Dial::reconnect(self.root, &self.profile.identity, f);
-            }
-            if t.reconnecting && t.dial.is_none() {
-                t.reconnecting = false;
-                self.chats();
-            }
-        }
-    }
-
     fn poll(&mut self) -> Duration {
         let mut checking = self.profile.retry_trust_reset();
         for i in 0..self.talks.len() {
@@ -632,7 +609,7 @@ impl<'a> Worker<'a> {
                 }
                 active = true;
             } else {
-                self.reconnect(i);
+                self.reconnect(i, Instant::now());
                 active |= self.talks[i].session.is_some();
             }
             if Instant::now() >= budget {
@@ -643,7 +620,10 @@ impl<'a> Worker<'a> {
             || self.commits.active()
             || self.joining.is_some()
             || self.offer.is_some()
-            || self.talks.iter().any(|t| t.dial.is_some())
+            || self
+                .talks
+                .iter()
+                .any(|t| t.dial.is_some() || t.resuming.is_some())
         {
             Duration::from_millis(32)
         } else if count > 0 {

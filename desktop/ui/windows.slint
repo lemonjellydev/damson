@@ -2,13 +2,13 @@
 // Both windows consume the same chat and call models.
 import "../fonts/Scada-Regular.ttf";
 import "../fonts/Scada-Bold.ttf";
-import { About, Art, Call, CallItem, ChatItem, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, Skin, Start, Talk, Tip } from "shared.slint";
+import { About, Art, Call, CallItem, ChatItem, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, Skin, Start, Talk, Tip, UnfinishedItem } from "shared.slint";
 import { Band, Field, GlyphButton, Label, MenuLayer, Portrait, ThinBar } from "parts.slint";
 import { Pane } from "chat.slint";
 import { PersonLayer } from "person.slint";
 import { Parts, StartPage } from "pages.slint";
 
-export { About, Art, Call, CallItem, ChatItem, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, Skin, Start, Talk, Tip }
+export { About, Art, Call, CallItem, ChatItem, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, Skin, Start, Talk, Tip, UnfinishedItem }
 
 component Pick inherits Rectangle {
     in property <ChatItem> item;

@@ -274,6 +274,7 @@ impl App {
         self.show_me();
         self.show_talk();
         self.show_call();
+        self.show_invite();
         self.show_found();
         self.question(
             "Damson has to be restarted",
@@ -1372,11 +1373,12 @@ impl App {
         let asked = asked.map(|r| view::asked(r.at, &chrono::Local));
         let answering = matches!(self.page, Page::Request(id) if self.talks.answering(id));
         let (news, alarming) = match (&self.talks.unmade, self.talks.no_invitation) {
-            (Some((request, how)), _) => {
+            // The pending row already reports this outcome. Leave room for other news.
+            (Some((request, how)), _) if *how != Answered::Pending => {
                 let alarming = *how == Answered::Uncertain;
                 (view::unmade(&request.name, *how), alarming)
             }
-            (None, Some(problem)) => (view::no_code(problem), true),
+            (_, Some(problem)) => (view::no_code(problem), true),
             _ => {
                 let newest = self.talks.requests.last();
                 let news = newest
@@ -1393,7 +1395,18 @@ impl App {
         };
         let joining = self.talks.joining;
         let capacity = view::contact_limit(self.talks.contact_limit);
+        let unfinished = view::unfinished(&self.talks);
         for invite in self.invites() {
+            // The invitation countdown refreshes this page every second. Replacing
+            // an unchanged model would recreate its buttons and lose a click.
+            if invite
+                .get_unfinished()
+                .iter()
+                .ne(unfinished.iter().cloned())
+            {
+                let list = Rc::new(VecModel::from(unfinished.clone()));
+                invite.set_unfinished(ModelRc::from(list));
+            }
             invite.set_capacity(capacity.as_str().into());
             invite.set_code(code.into());
             invite.set_shown(view::grouped(code).into());
@@ -1437,6 +1450,13 @@ impl App {
 
     pub fn stop_joining(&mut self) {
         let ask = self.talks.stop_joining();
+        self.ask(ask);
+        self.show_invite();
+    }
+
+    /// `id` is the row ID of a pending contact, not its action number.
+    pub fn resume(&mut self, id: &str) {
+        let ask = id.parse().ok().and_then(|id| self.talks.resume(id));
         self.ask(ask);
         self.show_invite();
     }

@@ -535,8 +535,7 @@ impl Worker<'_> {
     pub(super) fn disconnect(&mut self, i: usize) {
         self.close_audio(ChatId(i as u64));
         let t = &mut self.talks[i];
-        t.listener = None;
-        t.dial = None;
+        t.stop_reconnect();
         t.retry = Instant::now() + Duration::from_millis(250);
         t.reconnecting = self.online;
         let Some(mut session) = t.session.take() else {

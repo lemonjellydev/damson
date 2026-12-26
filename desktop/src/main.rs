@@ -47,6 +47,7 @@ fn connect_invite(invite: Invite) {
     invite.on_join(|code| with_app(|app| app.join_with(&code)));
     invite.on_stop(|| with_app(App::stop_joining));
     invite.on_answer(|accept| with_app(|app| app.answer(accept)));
+    invite.on_resume(|id| with_app(|app| app.resume(&id)));
 }
 
 fn connect_lookup(lookup: Lookup) {

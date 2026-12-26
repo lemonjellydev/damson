@@ -94,6 +94,8 @@ impl<T> Drop for Proof<T> {
     }
 }
 
+pub(super) type SessionStart = Proof<io::Result<damson_transport::Session>>;
+
 pub(super) struct Approval {
     pub public: Vec<u8>,
     pub result: Proof<Result<Contact, Answered>>,
@@ -159,9 +161,35 @@ impl Offer {
             .begin_receive(socket, Instant::now() + Duration::from_secs(1))?;
         Err(io::ErrorKind::WouldBlock.into())
     }
-    pub fn resume(&mut self, expected: &[u8]) -> io::Result<Contact> {
-        let id = self.receive(|key| key == expected)?;
-        self.invitation.approve(id, deadline())
+    pub fn resume(
+        slot: &mut Option<Self>,
+        friend: &Friend,
+        end: Instant,
+    ) -> io::Result<Option<SessionStart>> {
+        let offer = slot.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        // The socket may close or present another identity before any
+        // approval. Keep the listener for the expected peer.
+        let Ok(id) = offer.receive(|key| key == friend.public) else {
+            return Ok(None);
+        };
+        let stop = match offer.invitation.interrupter(id) {
+            Ok(stop) => stop,
+            Err(e) => {
+                offer.invitation.dismiss(id);
+                return Err(e);
+            }
+        };
+        let mut offer = slot.take().ok_or(io::ErrorKind::NotConnected)?;
+        let peer = friend.peer;
+        let public = friend.public.clone();
+        Proof::spawn(stop, move || {
+            let contact = offer.invitation.approve(id, end)?;
+            if contact.public_key() != public {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            contact.start_chat(peer, end)
+        })
+        .map(Some)
     }
     pub fn requests(&self) -> Vec<Request> {
         self.requests.iter().map(|(r, _)| r.clone()).collect()
@@ -387,12 +415,28 @@ impl Dial {
     pub fn uncertain(&self) -> bool {
         self.confirming.is_some()
     }
-    pub fn reconnect(root: &Path, identity: &Identity, f: &Friend) -> Option<Self> {
+    pub fn reconnect(root: &Path, identity: &Identity, f: &Friend) -> io::Result<Option<Self>> {
         if !f.can_connect() {
-            return None;
+            return Ok(None);
         }
-        let data = vault::read(&route(root, f), &f.route, ROUTE_CONTEXT, 256).ok()?;
-        Self::new(std::str::from_utf8(&data).ok()?, identity).ok()
+        let path = route(root, f);
+        let data = match vault::read(&path, &f.route, ROUTE_CONTEXT, 256) {
+            Ok(data) => data,
+            Err(_)
+                if path
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            Err(_) => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        let code = std::str::from_utf8(&data).map_err(|_| io::ErrorKind::InvalidData)?;
+        match Self::new(code, identity) {
+            Ok(dial) => Ok(Some(dial)),
+            Err(CodeProblem::NotValid) => Err(io::ErrorKind::InvalidData.into()),
+            Err(_) => Ok(None),
+        }
     }
     pub fn poll(&mut self) -> Option<Result<Contact, CodeProblem>> {
         if let Some(operation) = &mut self.confirming {

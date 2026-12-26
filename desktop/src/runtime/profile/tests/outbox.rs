@@ -8,6 +8,7 @@ use std::sync::mpsc::{Receiver, sync_channel};
 
 mod approval;
 mod invitations;
+mod recovery;
 mod relay;
 
 struct Profiles {
@@ -607,7 +608,7 @@ fn pairing_again_ends_the_earlier_queue_on_disk() {
     let contact = job.join().unwrap();
     let job = std::thread::spawn(move || other.start_chat(PeerId(7), until()).unwrap());
     rx.try_iter().for_each(drop);
-    assert_eq!(worker.connect(contact, None), Ok(ChatId(0)));
+    assert_eq!(worker.connect(contact), Ok(ChatId(0)));
     let _other = job.join().unwrap();
     assert!(worker.talks[0].queued.is_empty());
     assert_eq!(shown(&rx), [("first".into(), Delivery::Unconfirmed)]);

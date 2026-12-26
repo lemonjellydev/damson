@@ -605,7 +605,7 @@ fn cancel_during_readiness_rejects_a_late_session() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert!(matches!(results.as_slice(), [Err(CodeProblem::Uncertain)]));
+    assert!(matches!(results.as_slice(), [Err(CodeProblem::Pending)]));
     drop((x, y));
     let x = a.open(None);
     assert_eq!(x.profile.friend(ChatId(0)).bond, None);
@@ -783,4 +783,74 @@ fn closing_recovers_a_result_returned_during_cancellation() {
     assert!(job.poll().is_none());
     assert_eq!(job.stop().unwrap().unwrap(), ChatId(8));
     assert!(job.poll().is_none());
+}
+
+#[test]
+fn a_saved_answer_stays_pending_when_the_surviving_join_is_someone_else() {
+    use crate::link::Resume;
+    let (a, mut left, rx) = Profiles::new();
+    let (b, mut right, _) = Profiles::new();
+    left.friends.clear();
+    right.friends.clear();
+    let mut x = a.open(Some(left));
+    let mut y = b.open(Some(right));
+    x.online = true;
+    y.online = true;
+    let guest = pending(&mut x, a.remote.clone());
+    let ticket = ask_to_join(&mut x, &mut y);
+    let request = approve(&mut x);
+    let peer = guest.decision(until()).unwrap().unwrap();
+    wait(|| {
+        x.poll();
+        x.commits.active() && !x.profile.friends().is_empty()
+    });
+    approve(&mut y);
+    wait(|| x.joining.as_mut().unwrap().1.deciding());
+    drop(peer);
+    wait(|| x.commits.start_finished());
+    x.poll();
+    x.command(Ask::ResumePairing(0));
+    for event in rx.try_iter() {
+        match event {
+            Tell::Unfinished(_, rows) => assert!(
+                rows.is_empty(),
+                "showed a retry before both attempts settled"
+            ),
+            Tell::Answered { .. } | Tell::Joined { .. } => {
+                panic!("reported before the other identity arrived")
+            }
+            _ => (),
+        }
+    }
+    let mut replies = 0;
+    let mut joins = 0;
+    let mut ready = false;
+    wait(|| {
+        x.poll();
+        y.poll();
+        for event in rx.try_iter() {
+            match event {
+                Tell::Unfinished(_, rows) => {
+                    ready = rows.len() == 1 && matches!(rows[0].state, Resume::Ready(_));
+                }
+                Tell::Answered { request: r, how } => {
+                    assert!(request == r && ready);
+                    assert_eq!(how, Answered::Pending);
+                    replies += 1;
+                }
+                Tell::Joined { ticket: t, result } => {
+                    assert!(t == ticket);
+                    assert_eq!(result, Ok(ChatId(1)));
+                    joins += 1;
+                }
+                _ => (),
+            }
+        }
+        replies == 1 && joins == 1
+    });
+    assert!(x.profile.friend(ChatId(0)).bond.is_none());
+    assert_eq!(x.profile.friend(ChatId(1)).bond, Some(Bond::Friend));
+    drop((x, y));
+    fs::remove_dir_all(a.root).unwrap();
+    fs::remove_dir_all(b.root).unwrap();
 }

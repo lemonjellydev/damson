@@ -222,9 +222,21 @@ export global Lookup {
     callback typed(string);
 }
 
+// A contact saved before both sides confirmed. It has no chat.
+export struct UnfinishedItem {
+    // Row ID. The model keeps the action number that authorizes a retry.
+    id: string,
+    name: string,
+    initial: string,
+    name-warning: string,
+    note: string,
+    trying: bool,
+}
+
 // Invitation lifecycle and incoming friend requests.
 export global Invite {
     in property <string> capacity;
+    in property <[UnfinishedItem]> unfinished;
     // Formatted invitation for display and the ungrouped value for copying.
     in property <string> shown;
     in property <string> code;
@@ -251,6 +263,7 @@ export global Invite {
     callback join(string);
     callback stop();
     callback answer(bool);
+    callback resume(string);
 }
 
 // Application version and license information.

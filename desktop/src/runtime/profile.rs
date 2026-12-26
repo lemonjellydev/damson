@@ -1134,7 +1134,10 @@ mod tests {
         assert_eq!(saved.display(), "Custom");
         assert_eq!(saved.peer, peer);
         assert!(Offer::publish(&root, &reopened.identity, saved).is_err());
-        assert!(Dial::reconnect(&root, &reopened.identity, saved).is_none());
+        assert!(matches!(
+            Dial::reconnect(&root, &reopened.identity, saved),
+            Ok(None)
+        ));
         assert_eq!(reopened.friend(ChatId(1)).peer, PeerId(9));
         assert!(reopened.friend(ChatId(1)).can_connect());
         assert_eq!(
@@ -1380,7 +1383,7 @@ mod tests {
         };
         let (contact, other) = pair(&worker.profile.identity);
         let job = std::thread::spawn(move || other.start_chat(PeerId(1), until).unwrap());
-        assert_eq!(worker.connect(contact, None), Ok(chat));
+        assert_eq!(worker.connect(contact), Ok(chat));
         let mut remote_session = job.join().unwrap();
         assert_eq!(worker.profile.friend(chat).display(), "Saved");
         assert_eq!(worker.profile.friend(chat).peer, message.recipient);
@@ -1402,7 +1405,7 @@ mod tests {
         let (late, _other) = pair(&worker.profile.identity);
         worker.command(manage(Management::Block));
         assert!(worker.talks[0].session.is_none());
-        assert_eq!(worker.connect(late, None), Err(CodeProblem::Blocked));
+        assert_eq!(worker.connect(late), Err(CodeProblem::Blocked));
         assert!(remote_session.next_event(until, &mut history).is_err());
         let (_, row) = history.locate(Key::Outgoing(sent)).unwrap().unwrap();
         assert!(row.confirmation.is_none());

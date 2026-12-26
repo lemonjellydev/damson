@@ -1,6 +1,6 @@
 // Profile selection and secondary pages hosted in the conversation pane.
 import { ListView } from "std-widgets.slint";
-import { About, Art, Hit, Invite, Lookup, Menu, Mine, Options, Skin, Start, Talk } from "shared.slint";
+import { About, Art, Hit, Invite, Lookup, Menu, Mine, Options, Skin, Start, Talk, UnfinishedItem } from "shared.slint";
 import { Field, Glyph, Label, Line1, Portrait, TextButton, ThinBar } from "parts.slint";
 import { Head, Paragraph, Well } from "head.slint";
 
@@ -31,6 +31,39 @@ component Sheet inherits Rectangle {
     }
 }
 
+// Row for a pending contact. Its only action is another attempt.
+component Unfinished inherits Rectangle {
+    in property <UnfinishedItem> person;
+    private property <bool> stacked: self.width < 220px;
+    // Keep later retry buttons stationary when an attempt clears its result.
+    height: stacked ? again.y + again.height : note.y + note.height;
+    accessible-role: list-item;
+    accessible-label: person.name + (person.name-warning == "" && person.note == "" ? "" : ": " + person.name-warning + " " + person.note);
+    Portrait { x: 0px; y: 0px; width: 28px; height: 28px; plain: true; initial: person.initial; }
+    who := Label {
+        x: 38px; y: root.stacked ? 6px : 0px; height: 16px;
+        width: root.stacked ? parent.width - self.x : again.x - self.x - 8px;
+        text: person.name; font-weight: 700; overflow: elide;
+    }
+    warning := Paragraph {
+        x: root.stacked ? 0px : who.x; y: root.stacked ? 32px : 16px;
+        width: root.stacked ? parent.width : who.width;
+        height: person.name-warning == "" ? 0px : self.preferred-height;
+        text: person.name-warning;
+    }
+    note := Label {
+        x: warning.x; y: warning.y + warning.height; width: warning.width; height: 16px;
+        text: person.note; color: Skin.dim; overflow: elide;
+    }
+    again := TextButton {
+        x: parent.width - self.width; y: root.stacked ? note.y + note.height + 4px : 1px; width: 70px;
+        label: person.trying ? "Trying…" : "Try Again";
+        enabled: Mine.standing == "Online" && !person.trying;
+        accessible-label: self.label + ", " + person.name;
+        clicked => { Invite.resume(person.id); }
+    }
+}
+
 export component AddPage inherits Rectangle {
     // Both participants must remain online to complete pairing.
     private property <bool> online: Mine.standing == "Online";
@@ -46,6 +79,10 @@ export component AddPage inherits Rectangle {
             if !root.online: Paragraph { text: "You are offline. Go online to add a friend."; color: Skin.text; }
             if !root.online: HorizontalLayout { alignment: start; TextButton { height: 28px; label: "Go Online"; on: true; clicked => { Mine.do("Online"); } } }
             if !root.online: Rectangle { height: 13px; Rectangle { y: 6px; height: 1px; background: Skin.line; } }
+            if Invite.unfinished.length > 0: Title { text: "Not friends yet"; }
+            if Invite.unfinished.length > 0: Paragraph { text: "Pairing was interrupted. Try again while your friend is online. If you both see this, click Try Again at the same time. If that fails, use a new code."; }
+            for person in Invite.unfinished: Unfinished { person: person; }
+            if Invite.unfinished.length > 0: Rectangle { height: 13px; Rectangle { y: 6px; height: 1px; background: Skin.line; } }
             Title { text: "Invite a friend"; }
             Paragraph {
                 text: Invite.capacity != "" ? Invite.capacity : "Send a code any way you like. It works once.";

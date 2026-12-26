@@ -7,10 +7,10 @@ use crate::clock::Moment;
 use crate::link::{
     Answered, Body, Bond, CallEnd, CallId, CallPhase, Chat, CodeProblem, Connection, Delivery,
     Device, FileName, FileProblem, FileState, ManageProblem, Management, Presence, Problem,
-    ProfileProblem, RequestMatch, Row, match_start,
+    ProfileProblem, RequestMatch, Resume, Row, Unfinished, match_start, same_name,
 };
 use crate::talks::{Compared, Finding, Joining, Offer, Parcel, Search, Talk, Talks, Trouble};
-use crate::{CallItem, ChatItem, Hit, Line};
+use crate::{CallItem, ChatItem, Hit, Line, UnfinishedItem};
 use chrono::TimeZone;
 use slint::StyledText;
 
@@ -840,6 +840,37 @@ pub fn unmanaged(change: &Management, problem: ManageProblem, chat: &Chat) -> (S
     }
 }
 
+/// Build the rows for contacts that one or both sides have yet to confirm.
+/// Name comparisons only point out ambiguity. They never identify a contact.
+pub fn unfinished(talks: &Talks) -> Vec<UnfinishedItem> {
+    let shown = |person: &Unfinished| {
+        let same = |name: &str| same_name(name, &person.name);
+        let trying = talks.is_resuming(person);
+        let news = match person.state {
+            _ if trying => "",
+            Resume::Ready(_) | Resume::Trying => "",
+            Resume::Failed(_) => "Couldn't connect.",
+            Resume::Unavailable(_) => "Storage error.",
+        };
+        let shared = if talks.chats.iter().any(|c| same(&c.name)) {
+            "This name is also in your list."
+        } else if talks.unfinished.iter().filter(|p| same(&p.name)).count() > 1 {
+            "This name is here more than once."
+        } else {
+            ""
+        };
+        UnfinishedItem {
+            id: person.id.to_string().into(),
+            name: person.name.as_str().into(),
+            initial: initial(&person.name).into(),
+            note: news.into(),
+            name_warning: shared.into(),
+            trying,
+        }
+    };
+    talks.unfinished.iter().map(shown).collect()
+}
+
 pub fn no_code(problem: Problem) -> String {
     format!("There is no code. {}", why(problem))
 }
@@ -882,6 +913,7 @@ pub fn joining(joining: Joining) -> &'static str {
         Joining::Failed(CodeProblem::ContactLimit) => {
             "This profile has reached its contact limit. Your friend's code has been used."
         }
+        Joining::Failed(CodeProblem::Pending) => "Try again under Not friends yet.",
         Joining::Failed(CodeProblem::Uncertain) => {
             "It isn't certain that both sides saved the friendship. If your friend doesn't \
              appear in your list, ask for a new code."
@@ -892,7 +924,10 @@ pub fn joining(joining: Joining) -> &'static str {
 /// Explain why approval did not establish a confirmed friendship.
 pub fn unmade(name: &str, how: Answered) -> String {
     match how {
-        Answered::Accepted(_) | Answered::Declined | Answered::AlreadyConnected => String::new(),
+        Answered::Accepted(_)
+        | Answered::Declined
+        | Answered::AlreadyConnected
+        | Answered::Pending => String::new(),
         Answered::Gone => format!(
             "The request from {name} had ended or changed before you accepted it, so nothing was \
              saved. If it's still in your list, open it again. If not, they can ask again while \
@@ -1504,6 +1539,7 @@ mod tests {
             CodeProblem::Declined,
             CodeProblem::Blocked,
             CodeProblem::ContactLimit,
+            CodeProblem::Pending,
             CodeProblem::Uncertain,
         ]
         .map(Joining::Failed);
@@ -1513,6 +1549,77 @@ mod tests {
             assert!(!said.is_empty() && !said.contains("sent"), "{state:?}");
         }
         assert_eq!(joining(Joining::Idle), "");
+    }
+
+    #[test]
+    fn pending_rows_show_how_the_last_attempt_ended() {
+        let person = |id, name: &str, state| Unfinished {
+            id,
+            name: name.into(),
+            state,
+        };
+        let mut talks = Talks::default();
+        talks.hear(Tell::Connection(Connection::Online));
+        let people = vec![
+            person(1, "Alpha", Resume::Ready(10)),
+            person(2, "Bravo", Resume::Trying),
+            person(3, "Charlie", Resume::Failed(11)),
+            person(4, "Delta", Resume::Unavailable(12)),
+        ];
+        talks.hear(Tell::Unfinished(None, people));
+        let shown = |talks: &Talks| -> Vec<(String, bool)> {
+            let people = unfinished(talks).into_iter();
+            people.map(|p| (p.note.into(), p.trying)).collect()
+        };
+        let before = shown(&talks);
+        assert_eq!(before[0], (String::new(), false));
+        assert_eq!(before[1], (String::new(), true));
+        assert_eq!(before[2], ("Couldn't connect.".into(), false));
+        assert_eq!(before[3], ("Storage error.".into(), false));
+        // A new attempt hides the previous result.
+        for id in [3, 4] {
+            assert!(talks.resume(id).is_some());
+        }
+        assert_eq!(
+            shown(&talks)[2..],
+            [(String::new(), true), (String::new(), true)]
+        );
+        talks.hear(Tell::Connection(Connection::Offline));
+        assert!(shown(&talks).iter().all(|p| !p.1));
+        // Pending contacts belong to Add Friend, not to the chat list.
+        assert!(list(&talks, "", ORDERS[0]).is_empty());
+    }
+
+    #[test]
+    fn a_shared_name_is_pointed_out_without_identifying_anyone() {
+        let person = |id, name: &str| Unfinished {
+            id,
+            name: name.into(),
+            state: Resume::Failed(id),
+        };
+        let mut talks = Talks::default();
+        talks.hear(Tell::Chats(vec![chat(1, "Alpha", Presence::Online, None)]));
+        let people = [
+            person(4, "ALPHA"),
+            person(5, "Bravo"),
+            person(6, "bravo"),
+            person(7, "Charlie"),
+        ];
+        talks.hear(Tell::Unfinished(None, people.into()));
+        let failed = "Couldn't connect.";
+        let before = unfinished(&talks);
+        assert!(before.iter().all(|p| p.note == failed));
+        assert_eq!(before[0].name_warning, "This name is also in your list.");
+        assert_eq!(before[1].name_warning, "This name is here more than once.");
+        assert_eq!(before[2].name_warning, before[1].name_warning);
+        assert!(before[3].name_warning.is_empty());
+        talks.hear(Tell::Connection(Connection::Online));
+        assert!(talks.resume(5).is_some());
+        let after = unfinished(&talks);
+        assert!(after[1].trying && after[1].note.is_empty());
+        for (old, new) in before.iter().zip(&after) {
+            assert_eq!(old.name_warning, new.name_warning);
+        }
     }
 
     #[test]

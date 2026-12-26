@@ -217,7 +217,7 @@ fn a_second_invitation_cannot_replace_the_session_saving_a_file() {
     // The guest only learns the inviter's identity after approval.
     let (contact, peer) = super::super::capacity::pair(&w.profile.identity, &p.remote);
     let start = thread::spawn(move || peer.start_chat(PeerId(1), until()));
-    let result = w.connect(contact, None);
+    let result = w.connect(contact);
     let peer = start.join().unwrap();
     assert_eq!(result, Err(CodeProblem::AlreadyConnected));
     assert!(peer.is_err());
@@ -327,7 +327,7 @@ fn repair_after_close(reply: bool) {
     let session = w.talks[0].session.as_mut().unwrap();
     assert!(session.wait_readable(until()).unwrap());
     let start = thread::spawn(move || peer.start_chat(PeerId(1), until()));
-    assert_eq!(w.connect(contact, None), Ok(chat));
+    assert_eq!(w.connect(contact), Ok(chat));
     let peer = start.join().unwrap().unwrap();
     assert!(w.profile.friend(chat).route != prior && !w.profile.friend(chat).verified);
     assert!(w.talks[0].session.is_some());

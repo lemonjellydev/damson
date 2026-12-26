@@ -392,6 +392,8 @@ pub enum CodeProblem {
     ContactLimit,
     Stopped,
     Declined,
+    /// An incomplete friendship has a local retry record.
+    Pending,
     /// The worker could not confirm that both profiles saved the friendship.
     Uncertain,
 }
@@ -408,6 +410,8 @@ pub enum Answered {
     Gone,
     /// No approval was sent because the local profile cannot add a new key.
     ContactLimit,
+    /// Approval left a local retry record.
+    Pending,
     /// Persistence on both devices could not be confirmed.
     Uncertain,
 }
@@ -468,6 +472,22 @@ pub struct Request {
     pub at: i64,
 }
 
+/// A locally saved introduction has a stable row ID and a separate retry token.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Unfinished {
+    pub id: u64,
+    pub name: String,
+    pub state: Resume,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Resume {
+    Ready(u64),
+    Trying,
+    Failed(u64),
+    Unavailable(u64),
+}
+
 /// Alternate draft state for an edit made while a send is pending.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Sending {
@@ -479,6 +499,8 @@ pub struct Sending {
 /// Asynchronous UI commands. The worker reports outcomes through `Tell`.
 #[derive(Clone, Eq, PartialEq)]
 pub enum Ask {
+    /// Consume the action number for one incomplete introduction.
+    ResumePairing(u64),
     /// Create and open a profile. The trimmed name must contain 1 to 32
     /// characters and exclude control characters and direction overrides.
     CreateProfile(String),
@@ -579,6 +601,8 @@ pub enum Ask {
 /// Worker events consumed by the UI in delivery order.
 #[derive(Clone, Eq, PartialEq)]
 pub enum Tell {
+    /// The optional action number identifies the retry handled by this update.
+    Unfinished(Option<u64>, Vec<Unfinished>),
     /// Initial profile list and subsequent changes.
     Profiles(Vec<Profile>),
     /// Apply the profile's appearance before `Opened`. The picker uses application defaults.
