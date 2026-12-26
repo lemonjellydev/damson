@@ -6,7 +6,7 @@ use futures_core::Stream;
 use iroh::{EndpointId, SecretKey};
 use n0_mainline::{Dht, Mode, MutableItem};
 use std::future::poll_fn;
-use std::net::SocketAddrV4;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -185,6 +185,27 @@ pub(super) fn validate_seeds(seeds: &[SocketAddrV4]) -> Result<(), Error> {
         return Err(Error::Configuration);
     }
     Ok(())
+}
+
+/// Mainline permits local referrals from local responders. Reject bootstrap
+/// nodes on local and special-purpose networks, including deprecated 6to4.
+/// Mainline applies its own address checks to subsequent referrals.
+pub(super) fn is_public(ip: Ipv4Addr) -> bool {
+    // The standard library has no stable predicates for these blocks.
+    let reserved = matches!(
+        ip.octets(),
+        [0 | 240..=255, ..]
+            | [100, 64..=127, ..]
+            | [192, 0, 0, _]
+            | [192, 88, 99, _]
+            | [198, 18 | 19, ..]
+    );
+    !(reserved
+        || ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_documentation()
+        || ip.is_multicast())
 }
 
 /// One client, one UDP socket and no background publication. Upstream

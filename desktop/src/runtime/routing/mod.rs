@@ -31,7 +31,11 @@ pub(crate) struct Deployment {
 pub(crate) const DEPLOYMENT: Option<Deployment> = None;
 
 impl Deployment {
+    /// Isolated tests with local bootstrap nodes use `Links::new` instead.
     pub fn open(self) -> io::Result<Links> {
+        if !self.seeds.iter().all(|s| directory::is_public(*s.ip())) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let parse = |s: &str| {
             let url: RelayUrl = s.parse().map_err(|_| io::ErrorKind::InvalidInput)?;
             if url.scheme() != "https" {
@@ -326,8 +330,11 @@ pub(crate) async fn probe_saved(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
-    const SEEDS: &[SocketAddrV4] = &[SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1)];
+    const PUBLIC: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 0, 0, 1), 1);
+    const LOCAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1);
+    const SEEDS: &[SocketAddrV4] = &[PUBLIC];
 
     /// Creating the connectors sends nothing. Endpoints start on first use.
     #[test]
@@ -361,6 +368,11 @@ mod tests {
                 .is_err()
             );
         }
+        for seeds in [&[LOCAL][..], &[LOCAL, PUBLIC], &[PUBLIC, LOCAL]] {
+            assert!(Deployment { relays, seeds }.open().is_err(), "{seeds:?}");
+        }
+        let relays = relays.map(|r| r.parse().unwrap());
+        assert!(Links::new(relays, vec![LOCAL]).is_ok());
         // A malformed table would keep every profile of a release closed.
         if let Some(table) = DEPLOYMENT {
             assert!(table.open().is_ok());

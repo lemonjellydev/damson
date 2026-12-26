@@ -64,6 +64,10 @@ cargo build --locked --release --manifest-path desktop/Cargo.toml
 
 Keep the default build local. A routed build supplies a trusted relay
 table and Mainline bootstrap nodes in [the routing module](desktop/src/runtime/routing/mod.rs).
+Use public IPv4 addresses for bootstrap nodes. A local or reserved address
+invalidates the entire table. Isolated tests can supply loopback nodes to
+`Links::new` directly.
+
 Operator numbers are part of the protocol. Keep each number bound to
 the same operator. Only HTTPS relay URLs are accepted by the deployment
 configuration.
