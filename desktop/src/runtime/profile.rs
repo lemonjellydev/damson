@@ -1209,7 +1209,7 @@ mod tests {
             step(&mut worker);
             if let Ok(Tell::Requests(list)) = rx.try_recv() {
                 assert_eq!(list.len(), 1);
-                assert_eq!(list[0].known, RequestMatch::SameKey);
+                assert_eq!(list[0].known, RequestMatch::SameKey(chat));
                 break list[0].id;
             }
         };
@@ -1577,7 +1577,7 @@ mod tests {
                 assert!(offer.refresh(&mut next, friends));
                 assert!(!offer.refresh(&mut next, friends));
                 assert!(matches!(
-                    offer.answer(original[0].id, true, friends),
+                    offer.answer(original[0].id, true, friends, |_| false),
                     Err(Answered::Gone)
                 ));
                 let pending = offer.requests();
@@ -1586,14 +1586,14 @@ mod tests {
                 let expected = if n == 2 {
                     (RequestMatch::SameName, "Local")
                 } else {
-                    (RequestMatch::SameKey, "Saved")
+                    (RequestMatch::SameKey(ChatId(0)), "Saved")
                 };
                 assert_eq!((request.known, request.name.as_str()), expected);
                 if n == 2 {
                     worker.command(Ask::StopJoining { ticket });
                 } else {
                     assert!(matches!(
-                        offer.answer(request.id, false, friends),
+                        offer.answer(request.id, false, friends, |_| false),
                         Err(Answered::Declined)
                     ));
                 }
@@ -1694,7 +1694,7 @@ mod tests {
         // A stale response must not apply to either active request.
         for accept in [true, false] {
             assert!(matches!(
-                offer.answer(first, accept, &[]),
+                offer.answer(first, accept, &[], |_| false),
                 Err(Answered::Gone)
             ));
         }
@@ -1707,7 +1707,7 @@ mod tests {
 
         let key = friend.public_key().to_vec();
         let accepted = std::thread::spawn(move || live.decision(until).unwrap().unwrap());
-        let contact = offer.answer(third, true, &[]).ok().unwrap();
+        let contact = offer.answer(third, true, &[], |_| false).ok().unwrap();
         assert!(contact.public_key() == key);
         assert!(accepted.join().unwrap().public_key() == host.public_key());
         assert!(other.decision(until).is_err());

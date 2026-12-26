@@ -269,6 +269,11 @@ impl Talk {
         }
     }
 }
+
+/// Allow for durable writes when a receipt and a reply precede a disconnect.
+/// Checked between events, so continuous input cannot hold up pairing indefinitely.
+const REPAIR_BUDGET: Duration = Duration::from_millis(100);
+
 struct Worker<'a> {
     root: &'a Path,
     profile: Opened,
@@ -554,11 +559,11 @@ impl<'a> Worker<'a> {
                 }
             }
             Ask::Answer { request, accept } => {
-                let result = self
-                    .offer
-                    .as_mut()
-                    .ok_or(Answered::Gone)
-                    .and_then(|o| o.answer(request, accept, self.profile.friends()));
+                let result = self.offer.as_mut().ok_or(Answered::Gone).and_then(|o| {
+                    o.answer(request, accept, self.profile.friends(), |id| {
+                        self.talks[id.0 as usize].session.is_some()
+                    })
+                });
                 let how = match result {
                     Ok(contact) => self
                         .connect(contact, None)
@@ -624,6 +629,22 @@ impl<'a> Worker<'a> {
             }
             if !profile::has_room_for(self.profile.friends(), contact.public_key()) {
                 return Err(CodeProblem::ContactLimit);
+            }
+            // The requester learns the inviter's key only after approval.
+            if let Some(i) = self
+                .profile
+                .friends()
+                .iter()
+                .position(|f| f.public == contact.public_key())
+            {
+                // Check for a queued close without waiting for more input.
+                // Keep the existing connection if the result is inconclusive.
+                let until = Instant::now() + REPAIR_BUDGET;
+                while self.talks[i].session.is_some() {
+                    if Instant::now() >= until || !self.receive(i) {
+                        return Err(CodeProblem::AlreadyConnected);
+                    }
+                }
             }
             let staged = self.profile.stage(&contact);
             // A new pending entry can be installed before a sync failure.

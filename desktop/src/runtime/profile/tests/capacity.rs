@@ -6,7 +6,7 @@ use damson_transport::pairing::{Code, Invitation};
 use std::net::{Ipv4Addr, TcpListener};
 use std::sync::mpsc::{Receiver, sync_channel};
 
-fn identity() -> Identity {
+pub(super) fn identity() -> Identity {
     let signing = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
         .unwrap()
         .to_pkcs8v1()
@@ -82,7 +82,7 @@ fn with_contacts(
     fs::remove_dir_all(root).unwrap();
 }
 
-fn pair(caller: &Identity, inviter: &Identity) -> (Contact, Contact) {
+pub(super) fn pair(caller: &Identity, inviter: &Identity) -> (Contact, Contact) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let mut invitation = Invitation::create(inviter, &listener).unwrap();
     let code = Code::parse(&invitation.code().unwrap()).unwrap();

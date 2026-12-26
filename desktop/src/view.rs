@@ -109,7 +109,9 @@ pub fn list(talks: &Talks, find: &str, order: &str) -> Vec<ChatItem> {
         name: r.name.as_str().into(),
         initial: initial(&r.name).into(),
         state: "asks".into(),
-        doing: "wants to be friends".into(),
+        doing: request_status(r.known, talks.already_connected(r))
+            .to_ascii_lowercase()
+            .into(),
         brief: "asks".into(),
         ..Default::default()
     });
@@ -738,9 +740,17 @@ pub fn not_saved(problem: ProfileProblem) -> String {
     format!("This look isn't saved. {}", profile_problem(problem))
 }
 
+pub fn request_status(known: RequestMatch, connected: bool) -> &'static str {
+    match known {
+        RequestMatch::SameKey(_) if connected => "Already connected",
+        RequestMatch::SameKey(_) => "Wants to pair again",
+        _ => "Wants to be friends",
+    }
+}
+
 /// Explain how the request relates to known contacts and competing requests.
 /// A shared display name alone cannot establish identity.
-pub fn advice(known: RequestMatch, name: &str, rival: bool) -> String {
+pub fn advice(known: RequestMatch, name: &str, rival: bool, connected: bool) -> String {
     match known {
         RequestMatch::New | RequestMatch::SameName if rival => format!(
             "More than one request uses the name {name}. Somebody else may have your code. Decline \
@@ -753,9 +763,12 @@ pub fn advice(known: RequestMatch, name: &str, rival: bool) -> String {
             "You already have a friend called {name}, but this is a different profile. Somebody \
              else may be using the name. Ask your friend in a call or in person before you accept."
         ),
-        RequestMatch::SameKey => format!(
-            "You are already friends with {name}. If you accept, your chat stays as it is, and \
-             you both have to verify each other again."
+        RequestMatch::SameKey(_) if connected => "You can keep chatting without another code. \
+            You can decline this request or leave it pending until the chat disconnects."
+            .into(),
+        RequestMatch::SameKey(_) => format!(
+            "You are already friends with {name}. Pairing again keeps your history, but stops \
+             retries for queued messages. You'll both need to verify again."
         ),
         RequestMatch::Returning => format!(
             "This is {name}, who you removed. If you accept, your chat goes on where it ended, \
@@ -857,6 +870,9 @@ pub fn joining(joining: Joining) -> &'static str {
         Joining::Failed(CodeProblem::NotConnected) => {
             "There is no connection. Try again when you are online."
         }
+        Joining::Failed(CodeProblem::AlreadyConnected) => {
+            "Damson kept your existing connection to this friend."
+        }
         Joining::Failed(CodeProblem::Stopped) => "The request was canceled.",
         Joining::Failed(CodeProblem::Declined) => "Your request was declined.",
         Joining::Failed(CodeProblem::Blocked) => {
@@ -876,7 +892,7 @@ pub fn joining(joining: Joining) -> &'static str {
 /// Explain why approval did not establish a confirmed friendship.
 pub fn unmade(name: &str, how: Answered) -> String {
     match how {
-        Answered::Accepted(_) | Answered::Declined => String::new(),
+        Answered::Accepted(_) | Answered::Declined | Answered::AlreadyConnected => String::new(),
         Answered::Gone => format!(
             "The request from {name} had ended or changed before you accepted it, so nothing was \
              saved. If it's still in your list, open it again. If not, they can ask again while \
@@ -1337,16 +1353,30 @@ mod tests {
     }
 
     #[test]
+    fn only_a_matching_key_can_request_pairing_again() {
+        let known = RequestMatch::SameKey(ChatId(0));
+        assert_eq!(request_status(known, true), "Already connected");
+        assert_eq!(request_status(known, false), "Wants to pair again");
+        assert_eq!(
+            request_status(RequestMatch::SameName, false),
+            "Wants to be friends"
+        );
+    }
+
+    #[test]
     fn a_known_name_with_another_key_is_pointed_out() {
-        let say = |known| advice(known, "Alpha", false);
+        let say = |known| advice(known, "Alpha", false, false);
         assert!(say(RequestMatch::SameName).contains("called Alpha"));
-        assert!(say(RequestMatch::SameKey).contains("friends with Alpha"));
+        let known = RequestMatch::SameKey(ChatId(0));
+        assert!(say(known).contains("friends with Alpha"));
+        assert!(say(known).contains("queued messages"));
+        assert!(advice(known, "Alpha", false, true).contains("leave it pending"));
         assert!(!say(RequestMatch::New).contains("Alpha"));
         // Use the authenticated key to distinguish requests with identical display names.
-        let rival = |known| advice(known, "Alpha", true);
+        let rival = |known| advice(known, "Alpha", true, false);
         assert_eq!(rival(RequestMatch::New), rival(RequestMatch::SameName));
         assert_ne!(rival(RequestMatch::New), say(RequestMatch::New));
-        for proven in [RequestMatch::SameKey, RequestMatch::Returning] {
+        for proven in [RequestMatch::SameKey(ChatId(0)), RequestMatch::Returning] {
             assert_eq!(rival(proven), say(proven));
         }
         assert!(say(RequestMatch::Returning).contains("Alpha, who you removed"));
@@ -1469,6 +1499,7 @@ mod tests {
             CodeProblem::NotValid,
             CodeProblem::NotFound,
             CodeProblem::NotConnected,
+            CodeProblem::AlreadyConnected,
             CodeProblem::Stopped,
             CodeProblem::Declined,
             CodeProblem::Blocked,

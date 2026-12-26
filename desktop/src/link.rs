@@ -387,6 +387,7 @@ pub enum CodeProblem {
     /// Contact can also be lost after the inviter receives the request.
     NotFound,
     NotConnected,
+    AlreadyConnected,
     Blocked,
     ContactLimit,
     Stopped,
@@ -401,6 +402,8 @@ pub enum Answered {
     /// Both sides saved the friendship.
     Accepted(ChatId),
     Declined,
+    /// The chat reconnected before approval. The request remains pending.
+    AlreadyConnected,
     /// The request ended or changed before approval could start.
     Gone,
     /// No approval was sent because the local profile cannot add a new key.
@@ -450,7 +453,8 @@ pub fn same_name(left: &str, right: &str) -> bool {
 pub enum RequestMatch {
     New,
     SameName,
-    SameKey,
+    /// The authenticated key belongs to this local conversation.
+    SameKey(ChatId),
     /// A removed contact asked to be added again with the original key.
     Returning,
 }

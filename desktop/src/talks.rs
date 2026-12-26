@@ -6,8 +6,8 @@ use crate::calls::Calls;
 use crate::link::{
     Answered, Appearance, Ask, Bond, CallId, Chat, ChatId, CodeProblem, Connection, FileAnswer,
     FileName, FileProblem, Invitation, ManageProblem, Management, OfferId, Presence, Problem,
-    Profile, ProfileId, ProfileProblem, Request, RequestId, Row, RowId, Sending, Tell, Ticket, put,
-    same_name,
+    Profile, ProfileId, ProfileProblem, Request, RequestId, RequestMatch, Row, RowId, Sending,
+    Tell, Ticket, put, same_name,
 };
 use std::collections::HashMap;
 use std::ops::Range;
@@ -765,6 +765,10 @@ impl Talks {
         others.any(|r| same_name(&r.name, &request.name))
     }
 
+    pub fn already_connected(&self, request: &Request) -> bool {
+        matches!(request.known, RequestMatch::SameKey(id) if self.connected(id))
+    }
+
     pub fn answering(&self, id: RequestId) -> bool {
         self.answering.iter().any(|(r, _)| r.id == id)
     }
@@ -774,6 +778,9 @@ impl Talks {
             return None;
         }
         let request = self.requests.iter().find(|r| r.id == id)?;
+        if accept && self.already_connected(request) {
+            return None;
+        }
         self.answering.push((request.clone(), accept));
         // Declining another request must preserve an earlier acceptance warning.
         if accept {
@@ -785,12 +792,16 @@ impl Talks {
         })
     }
 
+    fn connected(&self, id: ChatId) -> bool {
+        self.chat(id)
+            .is_some_and(|c| c.bond == Bond::Friend && c.presence == Presence::Online)
+    }
+
     /// Require an available call slot and a connected friend.
     pub fn can_call(&self, id: ChatId) -> bool {
-        let there = |c: &Chat| c.bond == Bond::Friend && c.presence == Presence::Online;
         self.me.connection == Connection::Online
             && self.calls.free()
-            && self.chat(id).is_some_and(there)
+            && self.connected(id)
             && !self.talks.get(&id).is_some_and(Talk::parting)
     }
 
@@ -938,6 +949,7 @@ impl Talks {
             }
             Tell::Chats(chats) => {
                 self.chats = chats;
+                change.invite = !self.requests.is_empty();
                 for chat in self.chats.iter().filter(|c| c.bond != Bond::Friend) {
                     if let Some(talk) = self.talks.get_mut(&chat.id) {
                         talk.part();
@@ -1173,7 +1185,7 @@ impl Talks {
                 let answered = at.map(|at| self.answering.remove(at));
                 match how {
                     Answered::Accepted(chat) => change.joined = Some(chat),
-                    Answered::Declined => {}
+                    Answered::Declined | Answered::AlreadyConnected => {}
                     Answered::Gone | Answered::ContactLimit | Answered::Uncertain => {
                         if let Some((request, true)) = answered {
                             self.unmade = Some((request, how));
@@ -1204,7 +1216,7 @@ impl Talks {
 mod tests {
     use super::*;
     use crate::link::Management::{Block, Remove, Rename, Unblock};
-    use crate::link::{Body, CallEnd, Delivery, Device, FileState, Layout, Presence, RequestMatch};
+    use crate::link::{Body, CallEnd, Delivery, Device, FileState, Layout};
 
     const FRIEND: ChatId = ChatId(1);
 
@@ -1522,6 +1534,31 @@ mod tests {
             name: name.into(),
             at: 0,
         }
+    }
+
+    #[test]
+    fn a_connected_request_can_wait_or_be_declined() {
+        let mut talks = Talks::default();
+        let mut request = asking(1, "Alpha");
+        request.known = RequestMatch::SameKey(FRIEND);
+        talks.hear(Tell::Requests(vec![request.clone()]));
+        let status = |presence| {
+            Tell::Chats(vec![Chat {
+                presence,
+                ..friend()
+            }])
+        };
+        assert!(talks.hear(status(Presence::Online)).invite);
+        assert!(talks.answer(request.id, true).is_none());
+        assert!(talks.hear(status(Presence::Offline)).invite);
+        assert!(talks.answer(request.id, true).is_some());
+        talks.hear(status(Presence::Online));
+        talks.hear(Tell::Answered {
+            request: request.id,
+            how: Answered::AlreadyConnected,
+        });
+        assert!(talks.unmade.is_none() && !talks.answering(request.id));
+        assert!(talks.answer(request.id, false).is_some());
     }
 
     #[test]

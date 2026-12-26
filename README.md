@@ -15,6 +15,10 @@ from the profile menu to start another instance. Friends connect through
 **Request sent** means the other app received the request. You can cancel
 a pending request. If approval finished first, the chat opens.
 
+If you are already connected to that friend, **Accept** stays disabled.
+The request can wait or you can decline it. This keeps your current
+call, file transfers and messages on the same connection.
+
 Damson warns when a different profile uses an existing friend's name.
 A display name alone cannot identify someone. Compare verification values
 over a trusted channel. If Damson closes unexpectedly, you may need

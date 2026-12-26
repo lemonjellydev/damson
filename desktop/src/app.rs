@@ -8,8 +8,8 @@ use crate::calls::Stage;
 use crate::choose;
 use crate::link::ManageProblem::DurabilityUnknown;
 use crate::link::{
-    Answered, Ask, Bond, CallEnd, ChatId, Device, FileAnswer, Layout, Management, OfferId, Profile,
-    ProfileId, RequestId, RequestMatch, RowId, Tell,
+    Answered, Ask, Bond, CallEnd, ChatId, CodeProblem, Device, FileAnswer, Layout, Management,
+    OfferId, Profile, ProfileId, RequestId, RequestMatch, RowId, Tell,
 };
 use crate::runtime::{self, Handle};
 use crate::talks::{Change, Compared, Finding, Joining, Talks, too_long};
@@ -1364,9 +1364,11 @@ impl App {
         let doubtful = asked.is_some_and(|r| match r.known {
             RequestMatch::New => rival,
             RequestMatch::SameName => true,
-            RequestMatch::SameKey | RequestMatch::Returning => false,
+            RequestMatch::SameKey(_) | RequestMatch::Returning => false,
         });
-        let advice = asked.map(|r| view::advice(r.known, &r.name, rival));
+        let connected = asked.is_some_and(|r| self.talks.already_connected(r));
+        let status = asked.map(|r| view::request_status(r.known, connected));
+        let advice = asked.map(|r| view::advice(r.known, &r.name, rival, connected));
         let asked = asked.map(|r| view::asked(r.at, &chrono::Local));
         let answering = matches!(self.page, Page::Request(id) if self.talks.answering(id));
         let (news, alarming) = match (&self.talks.unmade, self.talks.no_invitation) {
@@ -1377,8 +1379,15 @@ impl App {
             (None, Some(problem)) => (view::no_code(problem), true),
             _ => {
                 let newest = self.talks.requests.last();
-                let used = |name| format!("{name} used your code. Open their request to answer.");
-                let news = newest.map(|r| used(&r.name)).unwrap_or_default();
+                let news = newest
+                    .map(|r| {
+                        if self.talks.already_connected(r) {
+                            format!("{} used your code. You are already connected.", r.name)
+                        } else {
+                            format!("{} used your code. Open their request to answer.", r.name)
+                        }
+                    })
+                    .unwrap_or_default();
                 (news, false)
             }
         };
@@ -1396,9 +1405,13 @@ impl App {
             invite.set_advice(advice.as_deref().unwrap_or_default().into());
             invite.set_doubtful(doubtful);
             invite.set_answering(answering);
+            invite.set_connected(connected);
+            invite.set_status(status.unwrap_or_default().into());
             invite.set_waiting(joining.ticket().is_some());
             invite.set_stopping(matches!(joining, Joining::Stopping(_)));
-            invite.set_failed(matches!(joining, Joining::Failed(_)));
+            invite.set_failed(
+                matches!(joining, Joining::Failed(why) if why != CodeProblem::AlreadyConnected),
+            );
             invite.set_progress(view::joining(joining).into());
         }
         if expires.is_some() && !self.counting {

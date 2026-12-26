@@ -4,7 +4,7 @@ use super::{
     profile::{Friend, has_room_for},
     vault::{self, hex},
 };
-use crate::link::{Answered, Bond, CodeProblem, Request, RequestId, RequestMatch};
+use crate::link::{Answered, Bond, ChatId, CodeProblem, Request, RequestId, RequestMatch};
 use aws_lc_rs::digest::{self, SHA256};
 use damson_transport::{
     Identity,
@@ -161,12 +161,21 @@ impl Offer {
         id: RequestId,
         accept: bool,
         friends: &[Friend],
+        connected: impl Fn(ChatId) -> bool,
     ) -> Result<Contact, Answered> {
         let i = self
             .requests
             .iter()
             .position(|(r, _)| r.id == id)
             .ok_or(Answered::Gone)?;
+        // The chat may have reconnected since the request was displayed.
+        // Leave the request pending without signaling the inviter's identity.
+        if accept
+            && let RequestMatch::SameKey(chat) = self.requests[i].0.known
+            && connected(chat)
+        {
+            return Err(Answered::AlreadyConnected);
+        }
         let (_, id) = self.requests.remove(i);
         if !accept {
             let _ = self.invitation.decline(id, deadline());
@@ -203,11 +212,13 @@ fn classify<'a>(
     key: &[u8],
     friends: &'a [Friend],
 ) -> Option<(RequestMatch, &'a str)> {
-    if let Some(friend) = friends.iter().find(|f| f.public == key) {
+    if let Some((i, friend)) = friends.iter().enumerate().find(|(_, f)| f.public == key) {
         match friend.bond {
             Some(Bond::Blocked) => return None,
             Some(Bond::Removed) => return Some((RequestMatch::Returning, friend.display())),
-            Some(Bond::Friend) => return Some((RequestMatch::SameKey, friend.display())),
+            Some(Bond::Friend) => {
+                return Some((RequestMatch::SameKey(ChatId(i as u64)), friend.display()));
+            }
             None => {}
         }
     }
