@@ -349,8 +349,8 @@ fn exact_peer(chain: Option<&[CertificateDer<'_>]>, expected: &CertificateDer<'_
 }
 
 impl Link {
-    /// A receipt or a partial read missed its final deadline. The session
-    /// cannot process any more frames, even if a relay later recovers.
+    /// Discard buffered relay writes when the session cannot drain.
+    /// Consuming the link prevents any later frames from reaching this session.
     pub(super) fn interrupt_relay(self) {
         if let Wire::Relay(stream) = &self.socket.stream {
             let interrupt = stream.interrupt();

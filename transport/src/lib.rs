@@ -338,16 +338,36 @@ impl Session {
         self.write(Frame::Message { id, text }, limit)
     }
 
+    /// When going offline, interrupt a link with unconfirmed texts unless
+    /// a recent receipt needs to drain. The whole stream drains in that case,
+    /// so a pending text may also reach the peer. Neither outcome confirms it.
+    /// Call [`Self::finish`] to recover unresolved keys before retrying.
+    pub fn disconnect_pending(&mut self) {
+        if !self.pending.attempts.is_empty() {
+            self.expire_link();
+        }
+    }
+
+    /// Stop a revoked contact's relay writes, including recent receipts.
+    /// This cannot recall data already sent. Use [`Self::finish`] to recover
+    /// the IDs of any texts still awaiting confirmation.
+    pub fn interrupt(&mut self) {
+        if let Some(link) = self.link.take() {
+            link.interrupt_relay();
+        }
+    }
+
     // Never extend a read or receipt deadline. Normal stream shutdown gives a
     // recently written receipt a chance to drain without reusing the link.
     fn expire_link(&mut self) {
-        if let Some(link) = self.link.take()
-            && self
-                .pending
-                .last_receipt
-                .is_none_or(|sent| sent.elapsed() >= RECEIPT_DRAIN)
+        if self
+            .pending
+            .last_receipt
+            .is_some_and(|sent| sent.elapsed() < RECEIPT_DRAIN)
         {
-            link.interrupt_relay();
+            self.link.take();
+        } else {
+            self.interrupt();
         }
     }
 

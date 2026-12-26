@@ -428,11 +428,9 @@ impl<'a> Worker<'a> {
                 ticket,
                 change,
             } => {
-                if matches!(change, Management::Block | Management::Remove)
-                    && let Some(m) = self.media.as_ref().filter(|m| m.state.chat == chat)
-                {
-                    self.end_call(m.state.id);
-                }
+                // A failed hang-up can drain buffered messages. Resolve the
+                // contact change first so revocation can interrupt the stream.
+                let revoking = matches!(change, Management::Block | Management::Remove);
                 let result = self.profile.manage(chat, change);
                 if self
                     .profile
@@ -442,6 +440,10 @@ impl<'a> Worker<'a> {
                 {
                     self.disconnect(chat.0 as usize);
                     self.retire_queue(chat, result.is_ok());
+                } else if revoking
+                    && let Some(m) = self.media.as_ref().filter(|m| m.state.chat == chat)
+                {
+                    self.end_call(m.state.id);
                 }
                 self.refresh_requests();
                 self.chats();

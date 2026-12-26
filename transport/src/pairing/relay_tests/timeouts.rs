@@ -259,3 +259,64 @@ fn a_recent_file_receipt_can_drain_but_a_lost_receipt_never_confirms() {
     let kept = file_before(|s| drop(s.link.take()));
     assert!(matches!(kept, Ok(Event::File(FileEvent::Saved(_)))));
 }
+
+#[test]
+fn explicit_offline_retires_an_unconfirmed_attempt_only_once() {
+    let (mut mine, mut friend, line) = both();
+    mine.disconnect_pending();
+    assert!(mine.link.is_some());
+    line.hold.store(true, SeqCst);
+    let key = mine.send("unconfirmed".into(), soon(), &mut Store).unwrap();
+    assert!(!line.waiting.lock().unwrap().is_empty());
+    mine.disconnect_pending();
+    mine.disconnect_pending();
+    assert!(mine.link.is_none());
+    assert_eq!(mine.finish().collect::<Vec<_>>(), [key]);
+    assert_eq!(line.interrupted.load(SeqCst), 1);
+    assert_eq!(line.dropped.load(SeqCst), 1);
+    assert!(matches!(
+        friend.next_event(soon(), &mut Store),
+        Err(ReceiveError::Closed(_))
+    ));
+    assert_eq!(friend.finish().count(), 0);
+}
+
+#[test]
+fn explicit_offline_preserves_a_recent_text_receipt() {
+    let result = receipt_before(Session::disconnect_pending);
+    assert!(matches!(result, Ok(Event::Delivered(_))));
+}
+
+#[test]
+fn explicit_offline_preserves_a_recent_file_receipt() {
+    let result = file_before(Session::disconnect_pending);
+    assert!(matches!(result, Ok(Event::File(FileEvent::Saved(_)))));
+}
+
+#[test]
+fn explicit_offline_retires_a_stale_receipt_without_confirming_it() {
+    let result = file_before(|session| {
+        session.pending.last_receipt = Some(Instant::now() - crate::RECEIPT_DRAIN);
+        session.disconnect_pending();
+    });
+    assert!(matches!(result, Err(ReceiveError::Closed(_))));
+}
+
+#[test]
+fn revoking_contact_discards_even_recent_receipts() {
+    for result in [
+        receipt_before(Session::interrupt),
+        file_before(Session::interrupt),
+    ] {
+        assert!(matches!(result, Err(ReceiveError::Closed(_))));
+    }
+}
+
+#[test]
+fn revoking_contact_interrupts_even_without_a_pending_text() {
+    let (mut mine, _friend, line) = both();
+    mine.interrupt();
+    mine.interrupt();
+    assert_eq!(line.interrupted.load(SeqCst), 1);
+    assert_eq!(mine.finish().count(), 0);
+}

@@ -539,9 +539,14 @@ impl Worker<'_> {
         t.dial = None;
         t.retry = Instant::now() + Duration::from_millis(250);
         t.reconnecting = self.online;
-        let Some(session) = t.session.take() else {
+        let Some(mut session) = t.session.take() else {
             return;
         };
+        if !self.profile.friend(ChatId(i as u64)).can_connect() {
+            session.interrupt();
+        } else if !self.online {
+            session.disconnect_pending();
+        }
         if let Some(key) = t.sending.take()
             && self.online
         {
