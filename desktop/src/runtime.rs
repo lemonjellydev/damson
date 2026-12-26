@@ -217,6 +217,7 @@ struct Talk {
     listener: Option<Offer>,
     dial: Option<Dial>,
     retry: Instant,
+    route_backoff: bool,
     last: Option<RowId>,
     paged: bool,
     older: Option<Cursor>,
@@ -269,6 +270,7 @@ impl Talk {
             listener: None,
             dial: None,
             retry: Instant::now(),
+            route_backoff: false,
             last: None,
             paged: false,
             older: None,
@@ -530,7 +532,7 @@ impl<'a> Worker<'a> {
                     if !self.online {
                         self.disconnect(i);
                     }
-                    self.talks[i].retry = Instant::now();
+                    self.talks[i].retry_now();
                 }
                 self.out.emit(Tell::Connection(if self.online {
                     Connection::Online
@@ -542,7 +544,7 @@ impl<'a> Worker<'a> {
             }
             Ask::Reconnect(id) if self.online => {
                 let t = &mut self.talks[id.0 as usize];
-                t.retry = Instant::now();
+                t.retry_now();
                 t.retry_text = None;
                 t.reconnecting = t.session.is_none();
                 if let Some(job) = t.routed.as_mut() {

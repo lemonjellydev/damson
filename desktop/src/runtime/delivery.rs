@@ -226,6 +226,16 @@ impl Worker<'_> {
         false
     }
 
+    fn queued_message(&mut self, i: usize, ticket: Ticket) {
+        let t = &mut self.talks[i];
+        t.saved = Some(ticket);
+        // A new send can shorten a background retry without reordering an
+        // active lookup or resetting the separate receipt deadline.
+        if self.online && t.route_backoff {
+            t.retry_now();
+        }
+    }
+
     pub(super) fn send(&mut self, chat: ChatId, ticket: Ticket, text: String) {
         let i = chat.0 as usize;
         let refuse = |why| self.out.emit(Tell::Refused { chat, ticket, why });
@@ -256,7 +266,7 @@ impl Worker<'_> {
         let route = friend.route.clone();
         match self.profile.history.enqueue(key, &text, &route) {
             Ok(true) => {
-                self.talks[i].saved = Some(ticket);
+                self.queued_message(i, ticket);
                 self.out.emit(Tell::Saved { chat, ticket });
                 self.reload_queue(i);
                 if !self.dispatch(i) || self.talks[i].sending != Some(key) {
@@ -449,7 +459,7 @@ impl Worker<'_> {
             Ok(Some((pos, entry))) if entry.text() == Some(check.text.as_str()) => {
                 self.reload_queue(i);
                 self.show(chat, pos, entry, false);
-                self.talks[i].saved = Some(ticket);
+                self.queued_message(i, ticket);
                 self.out.emit(Tell::Saved { chat, ticket });
                 self.settle_draft(chat, check.draft, true);
                 return;

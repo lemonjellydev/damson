@@ -49,8 +49,14 @@ impl Recovery {
     }
 }
 impl Talk {
+    pub(super) fn retry_now(&mut self) {
+        self.retry = Instant::now();
+        self.route_backoff = false;
+    }
+
     pub(super) fn stop_reconnect(&mut self) {
         self.routed = None;
+        self.route_backoff = false;
         self.requested = false;
         self.listener = None;
         self.dial = None;
@@ -151,6 +157,9 @@ impl Worker<'_> {
         t.listener = None;
         t.dial = None;
         t.resuming = None;
+        // Slow only the reads within repeated searches. Extending the gap
+        // between attempts can leave both peers waiting on the same interval.
+        t.route_backoff = self.routes.is_some() && t.recovery.is_none() && t.route == Route::Ready;
         t.retry = Instant::now() + Duration::from_secs(2);
         if let Some(record) = &mut t.recovery {
             record.reset(why);
@@ -186,6 +195,7 @@ impl Worker<'_> {
             };
             let initial = job.original.clone();
             let requested = job.pending_retry() && !pending;
+            let interrupted = job.background_retry && !talk.route_backoff;
             talk.routed = None;
             // A failed save ends the job after its record was read. Keep that
             // report until a whole attempt runs without a storage error.
@@ -209,11 +219,18 @@ impl Worker<'_> {
                 }
                 Err("storage") => self.retry_failed(i, Resume::Unavailable),
                 Err(_) if requested => {
-                    talk.retry = now;
+                    talk.retry_now();
                     talk.reconnecting = true;
                     talk.requested = true;
                 }
-                Err(_) => self.retry_failed(i, Resume::Failed),
+                Err(_) => {
+                    self.retry_failed(i, Resume::Failed);
+                    // A click or new message just before the deadline still
+                    // gets one full search at the normal polling interval.
+                    if interrupted {
+                        self.talks[i].route_backoff = false;
+                    }
+                }
             }
         } else if now >= talk.retry
             && let Some(routes) = &mut self.routes
@@ -221,7 +238,9 @@ impl Worker<'_> {
             // `reconnecting` is also set after a lost connection. Only a user
             // request may take a priority slot in the directory schedule.
             let requested = std::mem::take(&mut talk.requested) || pending;
-            match network::Reconnect::begin(&self.profile, id, routes, requested) {
+            let background_retry = !requested && talk.route_backoff;
+            match network::Reconnect::begin(&self.profile, id, routes, requested, background_retry)
+            {
                 Ok(job) => {
                     talk.routed = Some(job);
                     if talk.route.needs_pairing() {

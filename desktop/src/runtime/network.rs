@@ -611,6 +611,7 @@ pub struct Reconnect {
     job: Job<Session>,
     retry: schedule::Retry,
     listens: bool,
+    pub(super) background_retry: bool,
 }
 impl Drop for Reconnect {
     fn drop(&mut self) {
@@ -636,6 +637,7 @@ impl Reconnect {
         id: ChatId,
         routes: &mut routing::Routes,
         requested: bool,
+        background_retry: bool,
     ) -> Result<Self, directory::Error> {
         let f = p.friend(id);
         let server = p.identity.public_key() < f.public.as_slice();
@@ -667,7 +669,12 @@ impl Reconnect {
                 offers.saved(&owner).await?
             } else {
                 let stream = budget
-                    .run(find_route(&mut service, connector))
+                    .run(find_route(
+                        &mut service,
+                        connector,
+                        &budget,
+                        background_retry,
+                    ))
                     .await
                     .ok_or("timeout")??;
                 routing::resume(&owner, stream).await?
@@ -680,6 +687,7 @@ impl Reconnect {
             lease,
             job,
             listens: server,
+            background_retry,
         })
     }
     pub fn poll(&mut self, f: &Friend) -> Option<Res<Session>> {
@@ -708,13 +716,16 @@ fn directory_problem(error: directory::Error) -> &'static str {
 async fn find_route(
     service: &mut record::Service,
     connector: std::sync::Arc<damson_relay::Connector>,
+    budget: &schedule::Budget,
+    mut background_retry: bool,
 ) -> Res<Candidate> {
     use directory::Error;
     let mut previous = None;
     let mut grace = true;
     let mut launches = 0;
     let mut retried = false;
-    let mut wait = 180;
+    // Keep the initial polling cadence for explicit requests and unfinished pairings.
+    let mut wait = if background_retry { 2000 } else { 180 };
     let mut probe = None;
     let mut completed: Option<Res<Candidate>> = None;
     let mut current = false;
@@ -833,9 +844,19 @@ async fn find_route(
                 _=&mut delay=>{}
             }
         } else {
-            delay.await;
+            tokio::select! {
+                biased;
+                _ = budget.requested(), if background_retry => {
+                    background_retry = false;
+                    wait = 180;
+                    continue;
+                }
+                _ = delay => {}
+            }
         }
-        wait = (wait * 2).min(2000);
+        // A successful echo can expire while awaiting a matching record.
+        let idle = background_retry && probe.is_none() && completed.is_none();
+        wait = (wait * 2).min(if idle { 4000 } else { 2000 });
     }
     Err("no contact")
 }

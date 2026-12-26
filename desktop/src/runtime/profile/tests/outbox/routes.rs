@@ -527,3 +527,63 @@ fn a_second_click_passes_its_priority_to_the_next_attempt() {
         assert!(worker.talks[0].routed.is_some() && !worker.talks[0].requested);
     });
 }
+
+// Advance the worker to each retry without running down the network deadline.
+fn fail_attempt(worker: &mut Worker<'_>, background: bool) {
+    let at = worker.talks[0].retry;
+    worker.reconnect(0, at);
+    assert_eq!(
+        worker.talks[0].routed.as_ref().unwrap().background_retry,
+        background
+    );
+    worker.talks[0].routed.as_mut().unwrap().original.peer = PeerId(u128::MAX);
+    let before = Instant::now();
+    worker.reconnect(0, before);
+    let after = Instant::now();
+    let next = worker.talks[0].retry;
+    let pause = Duration::from_secs(2);
+    assert!((before + pause..=after + pause).contains(&next));
+    worker.reconnect(0, next - Duration::from_millis(1));
+    assert!(worker.talks[0].routed.is_none());
+}
+
+#[test]
+fn offline_retries_slow_down_until_a_message_or_explicit_retry() {
+    with_routes(listened_for(1), |_, worker, rx| {
+        worker.command(Ask::GoOnline);
+        fail_attempt(worker, false);
+        fail_attempt(worker, true);
+        worker.command(send(1, "Still there?"));
+        assert!(worker.talks[0].retry <= Instant::now());
+        assert_eq!(worker.talks[0].queued.len(), 1);
+        assert!(rx.try_iter().any(|e| matches!(e, Tell::Saved { .. })));
+        fail_attempt(worker, false);
+        fail_attempt(worker, true);
+        worker.command(Ask::Reconnect(ChatId(0)));
+        assert!(worker.talks[0].retry <= Instant::now());
+        fail_attempt(worker, false);
+        fail_attempt(worker, true);
+        worker.command(Ask::GoOffline);
+        worker.command(Ask::GoOnline);
+        assert!(worker.talks[0].retry <= Instant::now());
+        fail_attempt(worker, false);
+        assert_eq!(worker.talks[0].queued.len(), 1);
+    });
+}
+
+#[test]
+fn activity_near_a_background_deadline_restores_a_full_search() {
+    for action in [Ask::Reconnect(ChatId(0)), send(1, "Back online?")] {
+        with_routes(listened_for(1), |_, worker, _| {
+            worker.command(Ask::GoOnline);
+            fail_attempt(worker, false);
+            worker.reconnect(0, worker.talks[0].retry);
+            assert!(worker.talks[0].routed.as_ref().unwrap().background_retry);
+            worker.command(action);
+            worker.talks[0].routed.as_mut().unwrap().original.peer = PeerId(u128::MAX);
+            worker.reconnect(0, Instant::now());
+            worker.reconnect(0, worker.talks[0].retry);
+            assert!(!worker.talks[0].routed.as_ref().unwrap().background_retry);
+        });
+    }
+}

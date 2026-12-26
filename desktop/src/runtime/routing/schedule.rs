@@ -30,13 +30,13 @@ impl Default for Schedule {
 struct Signal {
     wake: Notify,
     pending: AtomicBool,
+    requested: AtomicBool,
     started: OnceLock<Instant>,
     begin: Notify,
 }
 
 pub struct Retry {
     signal: Arc<Signal>,
-    sent: bool,
     later: bool,
 }
 
@@ -51,7 +51,6 @@ pub fn ticket() -> (Retry, Ticket) {
     (
         Retry {
             signal: signal.clone(),
-            sent: false,
             later: false,
         },
         Ticket {
@@ -72,6 +71,14 @@ impl Signal {
 
 pub struct Budget(Arc<Signal>);
 impl Budget {
+    /// A click restores normal polling for this search even after its
+    /// priority turn has been consumed by a directory read.
+    pub async fn requested(&self) {
+        while !self.0.requested.load(Ordering::Acquire) {
+            self.0.wake.notified().await;
+        }
+    }
+
     /// Background work keeps its queue position until admission. The first
     /// manual request starts the same deadline even while the job is queued.
     pub async fn run<T>(&self, lookup: impl Future<Output = T>) -> Option<T> {
@@ -106,12 +113,12 @@ impl Retry {
     /// Repeated clicks while queued share one turn. After admission, retain
     /// one further request for the next job if this one fails.
     pub fn request(&mut self) {
-        if self.sent {
+        if self.signal.requested.load(Ordering::Acquire) {
             self.later |= !self.signal.pending.load(Ordering::Acquire);
         } else {
-            self.sent = true;
             self.signal.start();
             self.signal.pending.store(true, Ordering::Release);
+            self.signal.requested.store(true, Ordering::Release);
             self.signal.wake.notify_one();
         }
     }
@@ -181,5 +188,43 @@ impl Schedule {
         ticket.confirm = false;
         ticket.signal.pending.store(false, Ordering::Release);
         permit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_manual_retry_ends_idle_polling_but_gets_only_one_priority_turn() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let schedule = Schedule::default();
+            let (mut retry, mut ticket) = ticket();
+            let budget = retry.budget();
+            drop(schedule.enter(&mut ticket).await);
+            tokio::select! {
+                biased;
+                _ = budget.requested() => panic!("a background lookup requested priority"),
+                _ = std::future::ready(()) => {}
+            }
+            retry.request();
+            tokio::time::timeout(Duration::from_secs(1), budget.requested())
+                .await
+                .unwrap();
+            assert!(retry.pending());
+            drop(schedule.enter(&mut ticket).await);
+            assert!(!retry.pending());
+            tokio::time::timeout(Duration::from_secs(1), budget.requested())
+                .await
+                .unwrap();
+            retry.request();
+            assert!(retry.repeated());
+            drop(schedule.enter(&mut ticket).await);
+            assert_eq!(schedule.requested.lock().await.len(), 1);
+        });
     }
 }
