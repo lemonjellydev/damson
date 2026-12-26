@@ -1,7 +1,7 @@
 // Slint models, callbacks and theme values shared by the main and detached windows.
 // Identifiers in callbacks refer to the item that rendered the control.
 
-// Chat list entry for a conversation or an incoming friend request.
+// Entry for a conversation in the chat list or a friend request in its own list.
 export struct ChatItem {
     id: string,
     name: string,
@@ -139,7 +139,7 @@ export global Call {
 // Slint globals are window-local. The UI controller synchronizes these properties
 // across the main and detached windows when the conversation changes.
 export global Talk {
-    // "talk", "search", "add", "request" or "settings"
+    // "talk", "search", "add", "requests", "request" or "settings"
     in property <string> page: "add";
     in property <string> id;
     in property <string> name;
@@ -207,7 +207,7 @@ export global Talk {
     callback split-or-join();
     callback grab();
     callback do(string);
-    out property <string> title: page == "add" ? "Add Friend" : page == "settings" ? "Settings" : page == "search" ? "Search" : name;
+    out property <string> title: page == "add" ? "Add Friend" : page == "settings" ? "Settings" : page == "search" ? "Search" : page == "requests" ? "Requests" : name;
 }
 
 // Search state for the selected conversation.
@@ -260,7 +260,10 @@ export global Invite {
     in property <bool> waiting;
     in property <bool> stopping;
     in property <bool> failed;
-    // Incoming request time and local response status.
+    // Requests that still need an answer. They join the chat list only as
+    // accepted friends, so a request can't be mistaken for a conversation.
+    in property <[ChatItem]> requests;
+    // Time and response status of the request on its page.
     in property <string> asked;
     in property <string> status;
     in property <bool> answering;
@@ -273,6 +276,8 @@ export global Invite {
     callback revoke();
     callback join(string);
     callback stop();
+    callback open-requests();
+    callback open(string);
     callback answer(bool);
     callback resume(string);
 }

@@ -7,7 +7,7 @@ use crate::clock::Moment;
 use crate::link::{
     Answered, Body, Bond, CallEnd, CallId, CallPhase, Chat, CodeProblem, Connection, Delivery,
     Device, FileName, FileProblem, FileState, ManageProblem, Management, Presence, Problem,
-    ProfileProblem, RequestMatch, Resume, Route, Row, Unfinished, match_start, same_name,
+    ProfileProblem, Request, RequestMatch, Resume, Route, Row, Unfinished, match_start, same_name,
 };
 use crate::talks::{Compared, Finding, Joining, Offer, Parcel, Search, Talk, Talks, Trouble};
 use crate::{CallItem, ChatItem, Hit, Line, UnfinishedItem};
@@ -100,21 +100,24 @@ pub fn blocked(talks: &Talks) -> Vec<ChatItem> {
 /// The default sort preserves the worker's conversation order.
 pub const ORDERS: [&str; 3] = ["Newest first", "Online first", "By name"];
 
-/// Pending requests precede conversations.
-pub fn list(talks: &Talks, find: &str, order: &str) -> Vec<ChatItem> {
-    let find = find.trim().to_lowercase();
-    let wanted = |name: &str| name.to_lowercase().contains(&find);
-    let requests = talks.requests.iter().map(|r| ChatItem {
+/// Requests that still need an answer, in the order they arrived.
+pub fn requests(talks: &Talks) -> Vec<ChatItem> {
+    let row = |r: &Request| ChatItem {
         id: format!("r{}", r.id.0).into(),
         name: r.name.as_str().into(),
         initial: initial(&r.name).into(),
         state: "asks".into(),
-        doing: request_status(r.known, talks.already_connected(r))
-            .to_ascii_lowercase()
-            .into(),
-        brief: "asks".into(),
+        doing: request_status(r.known, talks.already_connected(r)).into(),
         ..Default::default()
-    });
+    };
+    talks.requests.iter().map(row).collect()
+}
+
+/// List only conversations. Friend requests have their own list and are never
+/// affected by the filter or the sort order.
+pub fn list(talks: &Talks, find: &str, order: &str) -> Vec<ChatItem> {
+    let find = find.trim().to_lowercase();
+    let wanted = |name: &str| name.to_lowercase().contains(&find);
     let mut chats: Vec<_> = talks.chats.iter().map(row).collect();
     for (item, chat) in chats.iter_mut().zip(&talks.chats) {
         item.unread += i32::from(talks.has_new_offer(chat.id));
@@ -125,8 +128,8 @@ pub fn list(talks: &Talks, find: &str, order: &str) -> Vec<ChatItem> {
     } else if order == ORDERS[2] {
         chats.sort_by_cached_key(|c| c.name.to_lowercase());
     }
-    let all = requests.chain(chats);
-    all.filter(|f| wanted(&f.name)).collect()
+    chats.retain(|c| wanted(&c.name));
+    chats
 }
 
 /// Insert separators at local day boundaries. Show a delivery check only
@@ -959,7 +962,7 @@ pub fn unmade(name: &str, how: Answered) -> String {
         | Answered::Pending => String::new(),
         Answered::Gone => format!(
             "The request from {name} had ended or changed before you accepted it, so nothing was \
-             saved. If it's still in your list, open it again. If not, they can ask again while \
+             saved. If it's still under Requests, open it again. If not, they can ask again while \
              your code works."
         ),
         Answered::ContactLimit => {
@@ -1387,7 +1390,7 @@ mod tests {
     }
 
     #[test]
-    fn requests_come_first_and_the_order_of_the_chats_stays() {
+    fn a_request_is_never_among_the_chats() {
         let mut talks = Talks::default();
         talks.chats = vec![
             chat(1, "Delta", Presence::Offline, None),
@@ -1405,16 +1408,27 @@ mod tests {
             let found = list(&talks, find, order);
             found.iter().map(|f| f.name.to_string()).collect()
         };
-        let all = ["Echo", "Delta", "Bravo", "alpha", "Charlie"];
+        let all = ["Delta", "Bravo", "alpha", "Charlie"];
         assert_eq!(names("", ORDERS[0]), all);
         assert_eq!(names(" DEL", ""), ["Delta"]);
-        assert_eq!(names("ch", ""), ["Echo", "Charlie"]);
-        let online = ["Echo", "alpha", "Charlie", "Delta", "Bravo"];
+        assert_eq!(names("ch", ""), ["Charlie"]);
+        let online = ["alpha", "Charlie", "Delta", "Bravo"];
         assert_eq!(names("", ORDERS[1]), online);
-        let named = ["Echo", "alpha", "Bravo", "Charlie", "Delta"];
+        let named = ["alpha", "Bravo", "Charlie", "Delta"];
         assert_eq!(names("", ORDERS[2]), named);
         assert_eq!(list(&talks, "alpha", "")[0].doing, "Game One, 1 h 12 min");
         assert_eq!(list(&talks, "delta", "")[0].doing, "offline");
+        assert!(names("echo", "").is_empty());
+
+        // The filter and the sort order apply only to chats.
+        let asking = requests(&talks);
+        assert_eq!(asking.len(), 1);
+        assert_eq!((&*asking[0].id, &*asking[0].name), ("r1", "Echo"));
+        assert_eq!(asking[0].doing, "Wants to be friends");
+        talks.requests[0].known = RequestMatch::SameKey(ChatId(3));
+        assert_eq!(requests(&talks)[0].doing, "Already connected");
+        talks.chats[2].presence = Presence::Offline;
+        assert_eq!(requests(&talks)[0].doing, "Wants to pair again");
     }
 
     #[test]

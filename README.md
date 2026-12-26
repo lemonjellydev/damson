@@ -20,6 +20,10 @@ from the profile menu to start another instance. Friends connect through
 **Request sent** means the other app received the request. You can cancel
 a pending request. If approval finished first, the chat opens.
 
+When somebody uses your code, **Requests** appears below **Add Friend**
+with the number of people waiting. It stays separate from your chats.
+A chat starts only after you accept.
+
 If pairing stops after approval, open **Add Friend**.
 Under **Not friends yet**, choose **Try Again** while your friend is
 online. If you both see the request, try again at the same time.

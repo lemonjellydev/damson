@@ -22,7 +22,7 @@ component Pick inherits Rectangle {
     area := TouchArea {
         clicked => { root.pick(); }
         pointer-event(event) => {
-            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down && item.state != "asks" {
+            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
                 Menu.show("friend", self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, Menu.friend(item.bond, item.state), "");
                 Menu.about = item.id;
             }
@@ -94,6 +94,41 @@ component Column inherits Rectangle {
             content: flick.content-height; view: flick.height; offset: -flick.content-y;
             scroll-to(to) => { flick.content-y = -to; }
         }
+    }
+}
+
+// Button for the pending friend requests below Add Friend. The border sets it
+// apart from the chats, which could otherwise look like its contents.
+component RequestsButton inherits Rectangle {
+    in property <bool> narrow;
+    private property <bool> on: Talk.page == "requests" || Talk.page == "request";
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: scope.has-focus ? Skin.accent : Skin.dim.mix(Skin.line, 0.25);
+    background: root.on || area.pressed ? Skin.line : area.has-hover ? Skin.button-hover : Skin.button;
+    accessible-role: button;
+    accessible-label: "Requests, " + Invite.requests.length;
+    accessible-action-default => { Invite.open-requests(); }
+    area := TouchArea { clicked => { Invite.open-requests(); } }
+    scope := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { Invite.open-requests(); return accept; }
+            reject
+        }
+    }
+    Label {
+        x: root.narrow ? 0px : 10px; y: root.narrow ? 22px : 3px;
+        width: root.narrow ? parent.width : self.preferred-width; height: root.narrow ? 14px : 20px;
+        horizontal-alignment: root.narrow ? center : left;
+        text: "Requests"; font-size: root.narrow ? 11px : 13px; font-weight: root.narrow ? 400 : 700;
+    }
+    Rectangle {
+        x: root.narrow ? round((parent.width - self.width) / 2px) * 1px : parent.width - self.width - 6px; y: root.narrow ? 5px : 6px;
+        width: max(18px, count.preferred-width + 10px); height: 16px;
+        border-radius: 3px;
+        background: Skin.accent;
+        count := Label { y: 1px; width: parent.width; height: 14px; horizontal-alignment: center; text: Invite.requests.length; color: white; font-weight: 700; }
     }
 }
 
@@ -258,7 +293,9 @@ export component MainWindow inherits Window {
     callback add();
     callback settings();
     // Extent retained by the contact list after detaching the conversation, including the frame.
-    out property <length> keep: root.layout == 2 ? 133px + root.call : root.wide;
+    out property <length> keep: root.layout == 2 ? 133px + root.asking + root.call : root.wide;
+    // Extra height for the requests button, reserved only while somebody waits for an answer.
+    out property <length> asking: Invite.requests.length == 0 ? 0px : root.narrow && root.layout == 1 ? 48px : 34px;
     out property <length> call: Call.now.length == 0 ? 0px : !root.narrow || root.layout == 2 ? 48px : Call.now[0].stage == "on" ? 108px : 80px;
     private property <length> block: root.width < 600px ? 190px : 250px;
     callback sort(string);
@@ -293,7 +330,7 @@ export component MainWindow inherits Window {
     // Beside or below the list, the chat keeps the room it has in its own window
     // at the minimum size of `ChatWindow`. Smaller pages hide their buttons.
     min-width: !root.joined ? 220px : root.layout == 2 ? 280px : 340px;
-    min-height: (!root.joined ? 134px : root.layout == 2 ? 344px : 240px) + root.call;
+    min-height: (!root.joined ? 134px + root.asking : root.layout == 2 ? 344px + root.asking : 240px) + root.call;
     default-font-family: "Scada";
     default-font-size: 12px;
 
@@ -315,11 +352,11 @@ export component MainWindow inherits Window {
         }
 
         if !Start.open && root.joined && root.layout == 1: Rectangle { x: root.side; y: 28px; width: 1px; height: parent.height - 28px; background: Skin.line; }
-        if !Start.open && root.joined && root.layout == 2: Rectangle { y: 131px + root.call; height: 1px; background: Skin.line; }
+        if !Start.open && root.joined && root.layout == 2: Rectangle { y: 131px + root.asking + root.call; height: 1px; background: Skin.line; }
         if !Start.open: keys := FocusScope {
             x: 0px; y: 28px;
             width: root.layout == 2 ? parent.width : root.side;
-            height: root.layout == 2 ? 104px + root.call : parent.height - 28px;
+            height: root.layout == 2 ? 104px + root.asking + root.call : parent.height - 28px;
             key-pressed(event) => {
                 if event.text == Key.UpArrow || event.text == Key.LeftArrow { root.step(-1); return accept; }
                 if event.text == Key.DownArrow || event.text == Key.RightArrow { root.step(1); return accept; }
@@ -331,15 +368,20 @@ export component MainWindow inherits Window {
                 x: 0px; y: 4px; width: parent.width + 1px; height: parent.height - self.y - me.height - root.call;
                 bare: root.narrow;
             }
+            if root.layout == 1 && !root.parts && root.asking > 0px: RequestsButton {
+                x: root.narrow ? 4px : 7px; y: 42px;
+                width: parent.width - (root.narrow ? 8px : 13px); height: root.narrow ? 42px : 28px;
+                narrow: root.narrow;
+            }
             if root.layout == 1 && !root.parts: Column {
-                x: 0px; y: 46px;
+                x: 0px; y: 46px + root.asking;
                 width: parent.width + 1px;
                 height: parent.height - self.y - me.height - root.call;
                 chats: root.chats; selected: root.selected; narrow: root.narrow; searching: root.searching;
                 pick(id) => { keys.focus(); root.pick(id); }
             }
             for call in Call.now: CallStrip {
-                x: 0px; y: root.layout == 2 ? 104px : parent.height - me.height - root.call;
+                x: 0px; y: root.layout == 2 ? 104px + root.asking : parent.height - me.height - root.call;
                 width: parent.width; height: root.call;
                 call: call; narrow: root.narrow && root.layout == 1;
             }
@@ -350,17 +392,18 @@ export component MainWindow inherits Window {
                 settings => { root.settings(); }
             }
             if root.layout == 2: Shelf {
-                x: 0px; y: 0px; height: 104px;
+                x: 0px; y: 0px; height: 104px + root.asking;
                 width: parent.width - root.block - 12px;
                 chats: root.chats; selected: root.selected; searching: root.searching;
                 pick(id) => { keys.focus(); root.pick(id); }
             }
             if root.layout == 2: Finder { x: parent.width - self.width - 6px; y: 60px; width: root.block; order: root.order; orders: root.orders; search(text) => { root.search(text); } add => { root.add(); } }
+            if root.layout == 2 && root.asking > 0px: RequestsButton { x: parent.width - self.width - 6px; y: 93px; width: root.block; height: 28px; }
         }
 
         if !Start.open && root.joined: Pane {
             x: root.layout == 2 ? 0px : root.side + 1px;
-            y: root.layout == 2 ? 132px + root.call : 28px;
+            y: root.layout == 2 ? 132px + root.asking + root.call : 28px;
             width: parent.width - self.x;
             height: parent.height - self.y;
         }
