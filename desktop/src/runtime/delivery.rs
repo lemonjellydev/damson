@@ -57,6 +57,35 @@ impl Check {
     }
 }
 
+// Carry the time charged for recent texts across reconnects. A worker can
+// service other friends and outgoing audio while this chat waits its turn.
+#[derive(Default)]
+pub(super) struct TextPace<const BURST: u32> {
+    finish: Option<Instant>,
+}
+
+impl<const BURST: u32> TextPace<BURST> {
+    const TURN: Duration = Duration::from_millis(10);
+
+    pub(super) fn charge(&mut self, now: Instant, bytes: usize) {
+        // Even a maximum-size text costs at most one 20 ms audio block.
+        const BYTES_PER_TURN: usize = 32 * 1024;
+        const _: () = assert!(damson_core::MAX_TEXT_BYTES <= 2 * BYTES_PER_TURN);
+        let turns = bytes.div_ceil(BYTES_PER_TURN).max(1) as u32;
+        let finish = self.finish.unwrap_or(now).max(now) + Self::TURN * turns;
+        // Pairing can drain several buffered texts without pausing. Limit
+        // the next wait to two turns even after that drain.
+        self.finish = Some(finish.min(now + Self::TURN * (BURST + 1)));
+    }
+
+    pub(super) fn resume(&self, now: Instant) -> Option<Instant> {
+        // Admit a text before charging its size. Reserve one turn of
+        // the burst for that text, even when its size is still unknown.
+        let next = self.finish?.checked_sub(Self::TURN * (BURST - 1))?;
+        (next > now).then_some(next)
+    }
+}
+
 pub(super) enum Queue {
     Ready,
     Retry(Instant, Problem),
@@ -213,17 +242,19 @@ impl Worker<'_> {
         }
     }
 
-    fn refresh(&mut self, chat: ChatId, key: Key, unread: bool) -> bool {
+    /// Display the stored entry and return its byte length if it is text.
+    fn refresh(&mut self, chat: ChatId, key: Key, unread: bool) -> Option<usize> {
         let why = match self.profile.history.locate(key) {
             Ok(Some((pos, entry))) => {
+                let size = entry.text().map(str::len);
                 self.show(chat, pos, entry, unread);
-                return true;
+                return size;
             }
             Ok(None) => Problem::DamagedRecord,
             Err(e) => problem(e),
         };
         self.out.emit(Tell::NoHistory { chat, why });
-        false
+        None
     }
 
     fn queued_message(&mut self, i: usize, ticket: Ticket) {
@@ -342,6 +373,7 @@ impl Worker<'_> {
         if !self.online
             || t.session.is_none()
             || t.sending.is_some()
+            || t.outgoing_text.resume(Instant::now()).is_some()
             || t.checking.is_some()
             || !matches!(t.queue, Queue::Ready)
         {
@@ -375,7 +407,9 @@ impl Worker<'_> {
             }
         };
         let t = &mut self.talks[i];
-        let until = Instant::now() + t.files.text_timeout();
+        let now = Instant::now();
+        t.outgoing_text.charge(now, item.text().len());
+        let until = now + t.files.text_timeout();
         t.sending = Some(key);
         if t.session
             .as_mut()
@@ -486,6 +520,7 @@ impl Worker<'_> {
         if !self.check_call(i) {
             return true;
         }
+        let now = Instant::now();
         // A file piece can span many polls. The session keeps the first
         // deadline, so later traffic cannot keep an incomplete frame alive.
         let limit = if self.talks[i].files.queued_bytes() {
@@ -500,7 +535,13 @@ impl Worker<'_> {
             Ok(None) => return false,
             Ok(Some(Event::Received { key, is_new })) => {
                 let key = Key::Incoming(key);
-                if self.refresh(chat, key, is_new) {
+                // Charge duplicates too. If the read fails after a successful
+                // insert, the size is unknown so reserve a full message.
+                let bytes = self.refresh(chat, key, is_new);
+                self.talks[i]
+                    .incoming_text
+                    .charge(now, bytes.unwrap_or(damson_core::MAX_TEXT_BYTES));
+                if bytes.is_some() {
                     self.received_row(chat, key, is_new);
                 }
             }
@@ -515,10 +556,16 @@ impl Worker<'_> {
             Ok(Some(Event::IgnoredReceipt)) => {}
             Err(ReceiveError::Closed(_)) => self.disconnect(i),
             Err(ReceiveError::ReceiptLost(key, _)) => {
-                self.refresh(chat, Key::Incoming(key), true);
+                let bytes = self.refresh(chat, Key::Incoming(key), true);
+                self.talks[i]
+                    .incoming_text
+                    .charge(now, bytes.unwrap_or(damson_core::MAX_TEXT_BYTES));
                 self.disconnect(i);
             }
             Err(ReceiveError::Incoming(key, error)) => {
+                self.talks[i]
+                    .incoming_text
+                    .charge(now, damson_core::MAX_TEXT_BYTES);
                 let uncertain =
                     matches!(&error, MessageError::Storage(e) if !matches!(e,Error::DamagedRecord));
                 let key = Key::Incoming(key);
@@ -578,6 +625,34 @@ impl Worker<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn text_pacing_counts_bytes_and_replenishes_without_banking_idle_time() {
+        let start = Instant::now();
+        let mut pace = TextPace::<8>::default();
+        for _ in 0..8 {
+            assert!(pace.resume(start).is_none());
+            pace.charge(start, 40);
+        }
+        let turn = Duration::from_millis(10);
+        assert!(pace.resume(start) == Some(start + turn));
+        assert!(pace.resume(start + turn).is_none());
+
+        let idle = start + Duration::from_secs(60);
+        for _ in 0..4 {
+            assert!(pace.resume(idle).is_none());
+            pace.charge(idle, 65536);
+        }
+        assert!(pace.resume(idle) == Some(idle + turn));
+        pace.charge(idle + turn, 65536);
+        assert!(pace.resume(idle + turn) == Some(idle + 3 * turn));
+
+        // Draining a closing session must not stall its replacement.
+        for _ in 0..16 {
+            pace.charge(idle + turn, 65536);
+        }
+        assert!(pace.resume(idle + turn) == Some(idle + 3 * turn));
+    }
+
     #[test]
     fn only_temporary_failures_are_retried_without_user_action() {
         for problem in [

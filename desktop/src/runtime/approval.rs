@@ -681,8 +681,9 @@ impl Worker<'_> {
             .iter()
             .position(|f| f.public == contact.public_key())
         {
-            // Check for a queued close without waiting for more input.
-            // Keep the existing connection if the result is inconclusive.
+            // Drain buffered events even during a text pause. A receipt and
+            // close may already be waiting. Keep the existing connection if
+            // the result is inconclusive or the time budget runs out.
             let until = Instant::now() + REPAIR_BUDGET;
             while self.talks[i].session.is_some() {
                 if Instant::now() >= until || !self.receive(i) {

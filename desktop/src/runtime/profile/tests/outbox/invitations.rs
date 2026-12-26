@@ -326,6 +326,10 @@ fn repair_after_close(reply: bool) {
     drop((other, store));
     let session = w.talks[0].session.as_mut().unwrap();
     assert!(session.wait_readable(until()).unwrap());
+    if reply {
+        // A text burst should not hide the final receipt, reply or close.
+        w.talks[0].incoming_text.charge(until(), 1);
+    }
     let start = thread::spawn(move || peer.start_chat(PeerId(1), until()));
     assert_eq!(w.connect(contact), Ok(chat));
     let peer = start.join().unwrap().unwrap();

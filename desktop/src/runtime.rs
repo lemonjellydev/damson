@@ -212,6 +212,9 @@ struct Talk {
     routed: Option<network::Reconnect>,
     /// The user asked to reconnect while no relay job was running.
     requested: bool,
+    // Allow extra arrivals for texts bunched together in transit.
+    outgoing_text: delivery::TextPace<8>,
+    incoming_text: delivery::TextPace<16>,
     rings: damson_transport::voice::RingHistory,
     files: files::Transfers,
     session: Option<Session>,
@@ -266,6 +269,8 @@ impl Talk {
             resuming: None,
             routed: None,
             requested: false,
+            outgoing_text: Default::default(),
+            incoming_text: Default::default(),
             rings: Default::default(),
             files: files::Transfers::default(),
             session: None,
@@ -638,16 +643,35 @@ impl<'a> Worker<'a> {
         self.poll_pairing();
         let count = self.talks.len();
         let mut active = false;
+        let mut wake = Instant::now() + Duration::from_millis(32);
         // Give reconnects a turn even when another chat has continuous traffic.
         let budget = Instant::now() + Duration::from_millis(5);
         for _ in 0..count {
             let i = self.turn % count;
             self.turn = i + 1;
             if self.talks[i].session.is_some() {
+                // Use the time before polling. A turn that came due during
+                // the poll should wake the worker immediately.
+                let now = Instant::now();
                 // Incoming file progress must not starve queued text.
-                let received = self.receive(i);
+                let received = if self.talks[i].incoming_text.resume(now).is_some() {
+                    // Call timeouts still apply while this stream is paused.
+                    !self.check_call(i)
+                } else {
+                    self.receive(i)
+                };
                 if self.dispatch(i) || received {
                     return Duration::ZERO;
+                }
+                let t = &self.talks[i];
+                if let Some(at) = t.incoming_text.resume(now) {
+                    wake = wake.min(at);
+                }
+                if !t.queued.is_empty()
+                    && t.sending.is_none()
+                    && let Some(at) = t.outgoing_text.resume(now)
+                {
+                    wake = wake.min(at);
                 }
                 active = true;
             } else {
@@ -668,7 +692,7 @@ impl<'a> Worker<'a> {
                 .iter()
                 .any(|t| t.dial.is_some() || t.resuming.is_some())
         {
-            Duration::from_millis(32)
+            wake.saturating_duration_since(Instant::now())
         } else if count > 0 {
             Duration::from_millis(100)
         } else {

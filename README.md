@@ -73,9 +73,11 @@ It tells you if it skipped an unreadable message.
 
 You can send a text while either person is offline. **Queued** means
 Damson saved it on your device for delivery when you both connect.
-Each chat can hold up to 256 queued texts. Removing or blocking a
-friend ends retries. Pairing again with a new code starts a new
-queue. Earlier messages stay in history.
+Each chat can hold up to 256 queued texts. Damson spaces out long bursts
+of messages as the queue empties. Other chats can keep sending and
+receiving messages. Removing or blocking a friend ends retries.
+Pairing again with a new code starts a new queue. Earlier messages stay
+in history.
 
 If Damson reports a missing or damaged connection, use **Add Friend**
 to pair again. Your history and draft stay on this computer. Messages

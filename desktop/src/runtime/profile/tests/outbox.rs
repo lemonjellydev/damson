@@ -834,3 +834,63 @@ fn reconnecting_keeps_the_ring_limit_for_only_that_friend() {
     drop((caller, other, worker, store));
     fs::remove_dir_all(pair.root).unwrap();
 }
+
+#[test]
+fn reconnecting_cannot_skip_a_text_wait_or_confirm_an_unread_message() {
+    let (pair, book, rx) = Profiles::new();
+    let friend = book.friends[0].clone();
+    let mut worker = pair.open(Some(book));
+    let first = pair.connect(&mut worker);
+    // Keep both directions waiting until the test explicitly releases them.
+    let later = until();
+    worker.talks[0].incoming_text.charge(later, 1);
+    worker.talks[0].outgoing_text.charge(later, 1);
+    worker.command(send(1, "queued"));
+    worker.disconnect(0);
+    drop(first);
+    let mut other = pair.connect(&mut worker);
+    let mut history = Store::create(
+        &pair.root.join("peer"),
+        EncryptedRecords::new(&random().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let sent = other.send("reply".into(), until(), &mut history).unwrap();
+    let session = worker.talks[0].session.as_mut().unwrap();
+    assert!(session.wait_readable(until()).unwrap());
+    worker.poll();
+    assert!(worker.talks[0].sending.is_none());
+    assert_eq!(worker.talks[0].queued.len(), 1);
+    assert!(!other.readable_now().unwrap());
+    assert!(
+        !shown(&rx)
+            .iter()
+            .any(|(_, status)| *status == Delivery::Delivered)
+    );
+    assert_eq!(
+        worker
+            .profile
+            .history
+            .ordered_page(friend.peer, None)
+            .unwrap()
+            .rows
+            .len(),
+        1
+    );
+    worker.talks[0].incoming_text = Default::default();
+    invitations::wait(|| worker.receive(0));
+    assert!(
+        matches!(other.next_event(until(), &mut history), Ok(Event::Delivered(id)) if id == sent)
+    );
+    assert!(worker.talks[0].sending.is_none());
+    worker.talks[0].outgoing_text = Default::default();
+    assert!(worker.dispatch(0));
+    assert!(matches!(
+        other.next_event(until(), &mut history),
+        Ok(Event::Received { is_new: true, .. })
+    ));
+    invitations::wait(|| worker.receive(0));
+    assert!(worker.talks[0].queued.is_empty());
+    assert!(shown(&rx).contains(&("queued".into(), Delivery::Delivered)));
+    drop((other, worker, history));
+    fs::remove_dir_all(pair.root).unwrap();
+}
