@@ -325,7 +325,14 @@ impl<'a> Worker<'a> {
             worker.reload_queue(i);
         }
 
+        worker.report_contact_limit();
         worker
+    }
+
+    fn report_contact_limit(&self) {
+        if self.profile.friends().len() == profile::MAX_FRIENDS {
+            self.out.emit(Tell::ContactLimit(profile::MAX_FRIENDS));
+        }
     }
 
     fn chats(&self) {
@@ -549,7 +556,7 @@ impl<'a> Worker<'a> {
                     .offer
                     .as_mut()
                     .ok_or(Answered::Gone)
-                    .and_then(|o| o.answer(request, accept));
+                    .and_then(|o| o.answer(request, accept, self.profile.friends()));
                 let how = match result {
                     Ok(contact) => self
                         .connect(contact, None)
@@ -613,8 +620,14 @@ impl<'a> Worker<'a> {
             if network::blocked(self.profile.friends(), contact.public_key()) {
                 return Err(CodeProblem::Blocked);
             }
+            if !profile::has_room_for(self.profile.friends(), contact.public_key()) {
+                return Err(CodeProblem::ContactLimit);
+            }
             let staged = self.profile.stage(&contact);
             // A new pending entry can be installed before a sync failure.
+            if self.talks.len() < self.profile.friends().len() {
+                self.report_contact_limit();
+            }
             self.talks
                 .resize_with(self.profile.friends().len(), Talk::new);
             let Ok((id, replacement)) = staged else {

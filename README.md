@@ -25,6 +25,13 @@ the connection and keeps the conversation and draft. Blocking also
 declines new requests from that profile. Unblocking leaves the chat
 disconnected. Use a new invitation to become friends again.
 
+A profile can store up to 64 contacts. Removed and blocked contacts still
+count, as do pairings interrupted after the contact was saved. At the limit,
+you can still pair again with a saved contact. If you try to accept a new
+contact, Damson declines the request without using up your code. If you
+send the request, Damson can only recognize a saved contact after the other
+person approves, which uses up their code.
+
 Older builds cannot open a profile while it stores a nickname, a removed
 or blocked contact, or non-default appearance settings.
 

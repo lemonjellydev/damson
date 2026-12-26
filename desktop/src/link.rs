@@ -388,6 +388,7 @@ pub enum CodeProblem {
     NotFound,
     NotConnected,
     Blocked,
+    ContactLimit,
     Stopped,
     Declined,
     /// The worker could not confirm that both profiles saved the friendship.
@@ -402,6 +403,8 @@ pub enum Answered {
     Declined,
     /// The request ended or changed before approval could start.
     Gone,
+    /// No approval was sent because the local profile cannot add a new key.
+    ContactLimit,
     /// Persistence on both devices could not be confirmed.
     Uncertain,
 }
@@ -577,6 +580,8 @@ pub enum Tell {
     /// Apply the profile's appearance before `Opened`. The picker uses application defaults.
     Appearance(Appearance),
     Opened(Profile),
+    /// The profile reached its limit of retained identities, including unfinished pairings.
+    ContactLimit(usize),
     /// Restore saved drafts between `Opened` and the first `Chats` event.
     Draft {
         chat: ChatId,

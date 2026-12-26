@@ -24,7 +24,7 @@ use std::{
 use zeroize::Zeroizing;
 
 const MAX_PROFILES: usize = 64;
-const MAX_FRIENDS: usize = 64;
+pub(super) const MAX_FRIENDS: usize = 64;
 const MAX_BOOK: usize = 2 * 1024 * 1024;
 const MAX_DER: usize = 16 * 1024;
 type Id = [u8; 32];
@@ -42,6 +42,12 @@ pub(super) struct Friend {
     /// None while a first pairing is waiting for mutual persistence.
     pub bond: Option<Bond>,
     nickname: Option<String>,
+}
+
+/// A retained key can reuse its own history even if pairing was interrupted
+/// before the contact became visible in the list.
+pub(super) fn has_room_for(friends: &[Friend], public: &[u8]) -> bool {
+    friends.len() < MAX_FRIENDS || friends.iter().any(|f| f.public == public)
 }
 
 impl Friend {
@@ -757,6 +763,7 @@ impl Opened {
 
 #[cfg(test)]
 mod tests {
+    mod capacity;
     mod outbox;
     use super::*;
     #[test]
@@ -1570,7 +1577,7 @@ mod tests {
                 assert!(offer.refresh(&mut next, friends));
                 assert!(!offer.refresh(&mut next, friends));
                 assert!(matches!(
-                    offer.answer(original[0].id, true),
+                    offer.answer(original[0].id, true, friends),
                     Err(Answered::Gone)
                 ));
                 let pending = offer.requests();
@@ -1586,7 +1593,7 @@ mod tests {
                     worker.command(Ask::StopJoining { ticket });
                 } else {
                     assert!(matches!(
-                        offer.answer(request.id, false),
+                        offer.answer(request.id, false, friends),
                         Err(Answered::Declined)
                     ));
                 }
@@ -1686,7 +1693,10 @@ mod tests {
 
         // A stale response must not apply to either active request.
         for accept in [true, false] {
-            assert!(matches!(offer.answer(first, accept), Err(Answered::Gone)));
+            assert!(matches!(
+                offer.answer(first, accept, &[]),
+                Err(Answered::Gone)
+            ));
         }
         assert_eq!(ids(&offer.requests()), [second, third]);
         while !stale.ready() {
@@ -1697,7 +1707,7 @@ mod tests {
 
         let key = friend.public_key().to_vec();
         let accepted = std::thread::spawn(move || live.decision(until).unwrap().unwrap());
-        let contact = offer.answer(third, true).ok().unwrap();
+        let contact = offer.answer(third, true, &[]).ok().unwrap();
         assert!(contact.public_key() == key);
         assert!(accepted.join().unwrap().public_key() == host.public_key());
         assert!(other.decision(until).is_err());

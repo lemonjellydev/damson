@@ -1383,7 +1383,9 @@ impl App {
             }
         };
         let joining = self.talks.joining;
+        let capacity = view::contact_limit(self.talks.contact_limit);
         for invite in self.invites() {
+            invite.set_capacity(capacity.as_str().into());
             invite.set_code(code.into());
             invite.set_shown(view::grouped(code).into());
             invite.set_expires(expires.as_deref().unwrap_or_default().into());

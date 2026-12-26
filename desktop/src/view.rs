@@ -831,6 +831,16 @@ pub fn no_code(problem: Problem) -> String {
     format!("There is no code. {}", why(problem))
 }
 
+pub fn contact_limit(limit: Option<usize>) -> String {
+    match limit {
+        Some(limit) => format!(
+            "This profile has reached its limit of {limit} contacts. Removed and blocked contacts \
+             and unfinished pairings still count. Only saved contacts can pair again."
+        ),
+        None => String::new(),
+    }
+}
+
 pub fn joining(joining: Joining) -> &'static str {
     match joining {
         Joining::Idle => "",
@@ -853,6 +863,9 @@ pub fn joining(joining: Joining) -> &'static str {
             "This code is from somebody you blocked. Unblock them in the settings under Privacy \
              first, then ask for a new code."
         }
+        Joining::Failed(CodeProblem::ContactLimit) => {
+            "This profile has reached its contact limit. Your friend's code has been used."
+        }
         Joining::Failed(CodeProblem::Uncertain) => {
             "It isn't certain that both sides saved the friendship. If your friend doesn't \
              appear in your list, ask for a new code."
@@ -869,6 +882,9 @@ pub fn unmade(name: &str, how: Answered) -> String {
              saved. If it's still in your list, open it again. If not, they can ask again while \
              your code works."
         ),
+        Answered::ContactLimit => {
+            format!("Couldn't add {name}. This profile has reached its contact limit.")
+        }
         Answered::Uncertain => format!(
             "It isn't certain that you and {name} both saved the friendship. If they don't appear \
              in your list, send them a new code."
@@ -1456,6 +1472,7 @@ mod tests {
             CodeProblem::Stopped,
             CodeProblem::Declined,
             CodeProblem::Blocked,
+            CodeProblem::ContactLimit,
             CodeProblem::Uncertain,
         ]
         .map(Joining::Failed);

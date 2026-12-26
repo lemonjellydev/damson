@@ -1,7 +1,7 @@
 //! A manual invitation needs explicit approval. A reconnect also needs the
 //! original profile key and a fresh offer protected by the saved shared secret.
 use super::{
-    profile::Friend,
+    profile::{Friend, has_room_for},
     vault::{self, hex},
 };
 use crate::link::{Answered, Bond, CodeProblem, Request, RequestId, RequestMatch};
@@ -156,7 +156,12 @@ impl Offer {
         changed
     }
 
-    pub fn answer(&mut self, id: RequestId, accept: bool) -> Result<Contact, Answered> {
+    pub fn answer(
+        &mut self,
+        id: RequestId,
+        accept: bool,
+        friends: &[Friend],
+    ) -> Result<Contact, Answered> {
         let i = self
             .requests
             .iter()
@@ -166,6 +171,19 @@ impl Offer {
         if !accept {
             let _ = self.invitation.decline(id, deadline());
             return Err(Answered::Declined);
+        }
+        // The last slot may have filled while this request was on screen.
+        // Decline before disclosing the inviter's identity or consuming the code.
+        if self
+            .invitation
+            .requester(id)
+            .is_some_and(|(_, key)| !has_room_for(friends, key))
+        {
+            if !self.invitation.pending().contains(&id) {
+                return Err(Answered::Gone);
+            }
+            let _ = self.invitation.decline(id, deadline());
+            return Err(Answered::ContactLimit);
         }
         self.invitation
             .approve_pending(id, deadline())

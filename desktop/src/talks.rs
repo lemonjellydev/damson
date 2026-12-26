@@ -431,6 +431,7 @@ pub struct Talks {
     pub chats: Vec<Chat>,
     talks: HashMap<ChatId, Talk>,
     pub invitation: Option<Invitation>,
+    pub contact_limit: Option<usize>,
     /// Invitation generation is pending.
     pub inviting: bool,
     /// Failure from the most recent invitation attempt.
@@ -904,7 +905,12 @@ impl Talks {
             Tell::Opened(profile) => {
                 (self.me.busy, self.me.problem) = (false, None);
                 self.me.opened = Some(profile);
+                self.contact_limit = None;
                 change.me = true;
+            }
+            Tell::ContactLimit(limit) => {
+                self.contact_limit = Some(limit);
+                change.invite = true;
             }
             Tell::Appearance(value) => {
                 self.look = Look {
@@ -1168,7 +1174,7 @@ impl Talks {
                 match how {
                     Answered::Accepted(chat) => change.joined = Some(chat),
                     Answered::Declined => {}
-                    Answered::Gone | Answered::Uncertain => {
+                    Answered::Gone | Answered::ContactLimit | Answered::Uncertain => {
                         if let Some((request, true)) = answered {
                             self.unmade = Some((request, how));
                         }
@@ -1598,7 +1604,11 @@ mod tests {
             name: "Bravo".into(),
             at: 0,
         };
-        for (how, stays) in [(Answered::Gone, false), (Answered::Uncertain, true)] {
+        for (how, stays) in [
+            (Answered::Gone, false),
+            (Answered::Uncertain, true),
+            (Answered::ContactLimit, true),
+        ] {
             let mut talks = Talks::default();
             talks.hear(Tell::Requests(vec![ask(1), ask(2)]));
             assert!(talks.answer(RequestId(1), true).is_some());
