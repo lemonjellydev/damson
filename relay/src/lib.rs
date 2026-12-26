@@ -5,6 +5,7 @@
 //! Authenticate the contact separately with damson-transport.
 
 mod endpoint;
+mod selection;
 mod stream;
 #[cfg(test)]
 mod tests;
@@ -176,7 +177,7 @@ impl Connector {
                 };
                 Ok(Listener {
                     route,
-                    owner,
+                    owner: Arc::new(owner),
                     incoming,
                 })
             }))
@@ -239,7 +240,7 @@ impl Connector {
 /// Dropping this handle ends admission without closing an accepted stream.
 pub struct Listener {
     route: RelayRoute,
-    owner: Managed,
+    owner: Arc<Managed>,
     incoming: mpsc::Receiver<Incoming>,
 }
 
@@ -250,7 +251,7 @@ impl Drop for Listener {
             incoming.refuse();
             // The refusal is queued by QUIC. Keep the relay endpoint alive
             // briefly so its final close cannot discard that write.
-            let endpoint = self.owner.clone();
+            let endpoint = (*self.owner).clone();
             self.owner.runtime().spawn(async move {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 drop(endpoint);
@@ -259,7 +260,29 @@ impl Drop for Listener {
     }
 }
 
+/// A snapshot source for the application while the listener waits for a peer.
+/// Retaining this handle cannot extend the listener or an accepted stream.
+#[derive(Clone)]
+pub struct ListenerStatus(std::sync::Weak<Managed>);
+
+impl ListenerStatus {
+    pub fn is_active(&self) -> bool {
+        self.0.upgrade().is_some_and(|owner| owner.active())
+    }
+
+    /// The local relay connection may recover while the listener stays active.
+    pub fn reachable(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|owner| owner.active() && owner.reachable())
+    }
+}
+
 impl Listener {
+    pub fn status(&self) -> ListenerStatus {
+        ListenerStatus(Arc::downgrade(&self.owner))
+    }
+
     pub fn route(&self) -> RelayRoute {
         self.route
     }

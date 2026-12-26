@@ -108,3 +108,39 @@ fn close_timeout_never_reopens_admission_or_stops_another_profile() {
         b.close(end).await.unwrap();
     });
 }
+
+#[test]
+fn validate_every_candidate_and_deadline_before_registration() {
+    let rt = runtime();
+    let c = Connector::new(
+        rt.handle().clone(),
+        4,
+        [
+            (1, url(1)),
+            (2, url(2)),
+            (3, url(3)),
+            (4, url(4)),
+            (5, url(5)),
+        ],
+    )
+    .unwrap();
+    rt.block_on(async {
+        let end = Instant::now() + Duration::from_secs(30);
+        for ids in [
+            &[][..],
+            &[1],
+            &[1, 2, 3, 4, 5],
+            &[1, 2, 3, 6],
+            &[1, 2, 3, 1],
+        ] {
+            let err = c.listen_pair(ids, end).await.err().unwrap();
+            assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        }
+        let late = c.listen_pair(&[1, 2], Instant::now()).await.err().unwrap();
+        assert_eq!(late.kind(), ErrorKind::TimedOut);
+        assert_eq!(c.pool.slots.available_permits(), 4);
+        c.close(end).await.unwrap();
+        let closed = c.listen_pair(&[1, 2], end).await.err().unwrap();
+        assert_eq!(closed.kind(), ErrorKind::ConnectionAborted);
+    });
+}
