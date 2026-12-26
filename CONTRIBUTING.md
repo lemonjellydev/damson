@@ -40,7 +40,10 @@ cargo clippy --locked --manifest-path relay/Cargo.toml --all-targets -- -D warni
 
 These tests cover local policy and shutdown. For changes to connections,
 use isolated local relays to check pairing, interrupted sends, reconnects
-and operator outages.
+and operator outages. Include a relay with a hostname that resolves
+only through the test network's DNS configuration. Verify that both
+registrations succeed, a message receives a delivery receipt, and no
+query reaches a fallback nameserver. A numeric address skips DNS.
 
 The desktop app uses Slint and has its own lockfile. On macOS, install
 the Xcode command line tools. For 64-bit x86 Windows, use a C/C++ toolchain

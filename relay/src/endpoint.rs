@@ -117,7 +117,13 @@ impl Pool {
         let ep = Endpoint::builder(presets::Minimal)
             .transport_config(quic)
             .net_report_config(config)
-            .dns_resolver(iroh::dns::DnsResolver::builder().disable_fallback().build())
+            // The builder starts without system nameservers. Keep public DNS fallback disabled.
+            .dns_resolver(
+                iroh::dns::DnsResolver::builder()
+                    .with_system_defaults()
+                    .disable_fallback()
+                    .build(),
+            )
             .clear_ip_transports()
             .clear_address_lookup()
             .alpns(if to.is_none() {
