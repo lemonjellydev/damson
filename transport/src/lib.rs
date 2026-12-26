@@ -19,7 +19,7 @@ pub use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 pub use tls::{Identity, Role};
 
 use damson_core::MAX_TEXT_BYTES;
-use damson_core::history::History;
+use damson_core::history::{History, QueuedText};
 use damson_core::{IncomingKey, MessageError, MessageKey, Outgoing, PeerId, frame::Frame, receive};
 use std::collections::HashMap;
 use std::io;
@@ -30,6 +30,13 @@ use std::time::Instant;
 // Pending attempts retain no text. Limit their combined payload to one
 // maximum message so both writers return to reading between large sends.
 const MAX_PENDING: usize = 64;
+
+// Prefer normal stream shutdown while a recent receipt may still be buffered.
+// A disconnect can leave the sender without another chance at a file receipt.
+const RECEIPT_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+// A relayed reconnect includes two TLS handshakes and a readiness exchange.
+const RELAY_RECONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SendError<E> {
@@ -70,6 +77,7 @@ struct Pending {
     peer: PeerId,
     attempts: HashMap<u128, Attempt>,
     reading: Option<Instant>,
+    last_receipt: Option<Instant>,
 }
 
 impl Pending {
@@ -78,6 +86,7 @@ impl Pending {
             peer,
             attempts: HashMap::new(),
             reading: None,
+            last_receipt: None,
         }
     }
 
@@ -160,7 +169,7 @@ pub struct SavedPeer<'a> {
 }
 
 /// A new connection always starts with an empty set of pending sends.
-/// Never attach a saved outgoing message or a receipt from another connection.
+/// Start retries only from the active pairing's outbox. Never import receipts.
 /// Call `finish` on disconnect or any closed-session error, including a failed
 /// frame or receipt write. If one send expires the entire connection closes.
 /// This includes receipts queued but not processed by their deadline.
@@ -217,6 +226,8 @@ impl Session {
     /// returned session. Keep the stream's interrupt handle to cancel setup.
     /// The caller must enforce the same route policy as for invitations.
     /// A fresh challenge binds the listener's offer to this connection.
+    /// Allow up to five seconds for the outer handshake and twelve seconds
+    /// total. An earlier caller deadline always wins.
     pub fn reconnect_relayed(
         stream: impl RelayStream,
         route: pairing::RelayRoute,
@@ -228,7 +239,7 @@ impl Session {
         if !route.valid() || route != stream.route() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let deadline = deadline.min(Instant::now() + pairing::REQUEST_TIMEOUT);
+        let deadline = deadline.min(Instant::now() + RELAY_RECONNECT_TIMEOUT);
         let link = tls::Link::reconnect(
             stream::Wire::Relay(Box::new(stream)),
             role,
@@ -243,9 +254,27 @@ impl Session {
 
     fn write(&mut self, frame: Frame, deadline: Instant) -> io::Result<()> {
         let mut bytes = Vec::new();
-        frame.write_to(&mut bytes)?;
-        let link = self.link.as_mut().ok_or(io::ErrorKind::NotConnected)?;
-        link.write(&bytes, deadline)
+        let result = frame.write_to(&mut bytes).and_then(|()| {
+            let link = self.link.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+            link.write(&bytes, deadline)
+        });
+        if let Err(e) = &result {
+            if e.kind() == io::ErrorKind::TimedOut {
+                self.expire_link();
+            } else {
+                self.link.take();
+            }
+        } else if matches!(
+            frame,
+            Frame::Receipt { .. }
+                | Frame::File {
+                    packet: damson_core::file::Packet::Saved,
+                    ..
+                }
+        ) {
+            self.pending.last_receipt = Some(Instant::now());
+        }
+        result
     }
 
     /// Save before sending. On success, the message is still awaiting a receipt.
@@ -260,7 +289,7 @@ impl Session {
     ) -> Result<MessageKey, SendError<H::Error>> {
         let limit = self.pending.limit(deadline);
         if self.link.is_none() || Instant::now() >= limit {
-            self.link.take();
+            self.close_after_failure();
             return Err(SendError::Closed);
         }
         let mut bytes = [0; 16];
@@ -270,10 +299,68 @@ impl Session {
             .pending
             .start(id, &text, deadline, |k, t| store.insert_outgoing(k, t))?;
         if let Err(e) = self.write(Frame::Message { id, text }, limit) {
-            self.link.take();
             return Err(SendError::Unconfirmed(key, e.kind()));
         }
         Ok(key)
+    }
+
+    /// Send one authenticated outbox item to the same saved profile. The
+    /// caller reloads it under the current pairing immediately before use.
+    /// Keep a single queued text in flight to preserve order across reconnects.
+    /// Only a new receipt on this connection can complete the attempt.
+    pub fn send_queued(&mut self, item: QueuedText, deadline: Instant) -> io::Result<()> {
+        let key = item.key();
+        if self.files.is_none() || key.recipient != self.pending.peer {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let limit = self.pending.limit(deadline);
+        if self.link.is_none() || Instant::now() >= limit {
+            self.close_after_failure();
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if !self.pending.attempts.is_empty() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let (outgoing, text) = item.into_attempt();
+        let id = key.message;
+        self.pending.attempts.insert(
+            id,
+            Attempt {
+                outgoing,
+                deadline,
+                bytes: text.len(),
+            },
+        );
+        self.write(Frame::Message { id, text }, limit)
+    }
+
+    // Never extend a read or receipt deadline. Normal stream shutdown gives a
+    // recently written receipt a chance to drain without reusing the link.
+    fn expire_link(&mut self) {
+        if let Some(link) = self.link.take()
+            && self
+                .pending
+                .last_receipt
+                .is_none_or(|sent| sent.elapsed() >= RECEIPT_DRAIN)
+        {
+            link.interrupt_relay();
+        }
+    }
+
+    fn close_after_failure(&mut self) {
+        if self.pending.expired() {
+            self.expire_link();
+        } else {
+            self.link.take();
+        }
+    }
+
+    fn check_pending(&mut self) -> io::Result<()> {
+        if self.pending.expired() {
+            self.expire_link();
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
     }
 
     /// Wait until a future instant for buffered plaintext, socket activity or EOF.
@@ -286,10 +373,7 @@ impl Session {
         let limit = self.pending.limit(until);
         let link = self.link.as_mut().ok_or(io::ErrorKind::NotConnected)?;
         let result = link.wait_readable(limit);
-        if self.pending.expired() {
-            self.link.take();
-            return Err(io::ErrorKind::TimedOut.into());
-        }
+        self.check_pending()?;
         result.map_err(|e| {
             self.link.take();
             io::Error::from(e.kind())
@@ -299,10 +383,7 @@ impl Session {
     /// Poll without sleeping. A positive result can also indicate a closed
     /// socket. Read one event with its own deadline to distinguish these.
     pub fn readable_now(&mut self) -> io::Result<bool> {
-        if self.pending.expired() {
-            self.link.take();
-            return Err(io::ErrorKind::TimedOut.into());
-        }
+        self.check_pending()?;
         let link = self.link.as_mut().ok_or(io::ErrorKind::NotConnected)?;
         Ok(!link.waiting())
     }
@@ -325,18 +406,25 @@ impl Session {
             return Ok(None);
         }
         let limit = self.pending.limit(deadline);
-        self.pending.reading = Some(limit);
         let link = self
             .link
             .as_mut()
             .ok_or(ReceiveError::Closed(io::ErrorKind::NotConnected))?;
         let frame = link.poll_frame(&mut self.decoder, limit).map_err(|e| {
-            self.link.take();
+            self.close_after_failure();
             ReceiveError::Closed(e.kind())
         })?;
         match frame {
-            None => Ok(None),
-            Some(frame) => self.handle_frame(frame, limit, store).map(Some),
+            None => {
+                let record = self
+                    .link
+                    .as_mut()
+                    .and_then(|link| link.partial_record(deadline));
+                self.pending.reading =
+                    (self.decoder.started() || record.is_some()).then_some(limit);
+                Ok(None)
+            }
+            Some(frame) => self.handle_frame(frame, limit, deadline, store).map(Some),
         }
     }
 
@@ -357,19 +445,25 @@ impl Session {
         let frame = link
             .read(limit, |mut r| self.decoder.read(&mut r))
             .map_err(|e| {
-                self.link.take();
+                self.close_after_failure();
                 ReceiveError::Closed(e.kind())
             })?;
-        self.handle_frame(frame, limit, store)
+        self.handle_frame(frame, limit, deadline, store)
     }
 
     fn handle_frame<H: History>(
         &mut self,
         frame: Frame,
         limit: Instant,
+        deadline: Instant,
         store: &mut H,
     ) -> Result<Event, ReceiveError<H::Error>> {
-        self.pending.reading = None;
+        // The completed frame's limit still governs its reply. A following
+        // record has its own budget even if both arrived in the same read.
+        self.pending.reading = self
+            .link
+            .as_mut()
+            .and_then(|link| link.partial_record(deadline));
         match frame {
             Frame::File { id, packet } => self
                 .receive_packet(id, packet, limit)
@@ -388,7 +482,6 @@ impl Session {
                 let saved = receive(sender, id, &text, |k, t| store.insert_incoming(k, t))
                     .map_err(|e| ReceiveError::Incoming(key, e))?;
                 if let Err(e) = self.write(Frame::Receipt { id: saved.receipt }, limit) {
-                    self.link.take();
                     return Err(ReceiveError::ReceiptLost(key, e.kind()));
                 }
                 Ok(Event::Received {

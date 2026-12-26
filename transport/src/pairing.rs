@@ -33,6 +33,9 @@ const PROFILE_VERSION: u8 = 5;
 const RELAY_VERSION: u8 = 6;
 const RELAY_SIZE: usize = SIZE + 2 * 32;
 
+/// Longest supported invitation in lowercase hexadecimal, without spaces.
+pub const MAX_CODE_BYTES: usize = RELAY_SIZE * 2;
+
 /// Single-line display names are labels, never identity checks.
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()

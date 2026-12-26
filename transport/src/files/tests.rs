@@ -493,3 +493,92 @@ fn a_text_receipt_cannot_confirm_a_file_or_a_new_session() -> io::Result<()> {
     assert!(a.next_event(deadline(), &mut Messages::default()).is_err());
     Ok(())
 }
+
+#[test]
+fn a_key_change_alone_starts_no_deadline() -> io::Result<()> {
+    let (mut a, mut b) = sessions()?;
+    let mut store = Messages::default();
+    a.link.as_mut().unwrap().renew()?;
+    assert!(b.wait_readable(deadline())?);
+    assert_eq!(b.poll_event(deadline(), &mut store), Ok(None));
+    assert!(b.pending.reading.is_none(), "nothing is being read");
+    let mut sender = Messages::default();
+    let key = a
+        .send("still here".into(), deadline(), &mut sender)
+        .unwrap();
+    assert!(matches!(
+        b.next_event(deadline(), &mut store),
+        Ok(Event::Received { .. })
+    ));
+    assert_eq!(
+        a.next_event(deadline(), &mut sender),
+        Ok(Event::Delivered(key))
+    );
+    Ok(())
+}
+
+#[test]
+fn incomplete_ciphertext_has_a_deadline_even_without_plaintext() -> io::Result<()> {
+    for n in [1, 4, 5, 6, 12] {
+        let (mut a, mut b) = sessions()?;
+        let mut store = Messages::default();
+        let link = a.link.as_mut().unwrap();
+        link.renew()?;
+        let finish = link.split_record(n, deadline())?;
+        let initial = deadline();
+        while b.pending.reading.is_none() {
+            assert!(b.wait_readable(initial)?);
+            assert_eq!(b.poll_event(initial, &mut store), Ok(None));
+        }
+        assert_eq!(b.pending.reading, Some(initial));
+        assert!(!b.decoder.started());
+        if n == 1 || n == 6 {
+            b.pending.reading = Some(Instant::now());
+            assert_eq!(
+                b.poll_event(deadline(), &mut store),
+                Err(crate::ReceiveError::Closed(io::ErrorKind::TimedOut))
+            );
+            assert!(b.link.is_none() && store.received.is_none());
+        } else {
+            finish(link)?;
+            assert!(b.wait_readable(initial)?);
+            assert_eq!(
+                b.poll_event(initial, &mut store),
+                Ok(Some(Event::IgnoredReceipt))
+            );
+            assert!(b.pending.reading.is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn every_record_of_a_steady_stream_gets_its_own_time() -> io::Result<()> {
+    let (mut a, mut b) = sessions()?;
+    let mut store = Messages::default();
+    let link = a.link.as_mut().unwrap();
+    let finish = link.split_record(6, deadline())?;
+    let first = deadline();
+    while b.pending.reading.is_none() {
+        assert!(b.wait_readable(first)?);
+        assert_eq!(b.poll_event(first, &mut store), Ok(None));
+    }
+    // The end of one record and the start of the next arrive together.
+    finish(link)?;
+    let finish = link.split_record(6, deadline())?;
+    std::thread::sleep(Duration::from_millis(50));
+    let second = first + Duration::from_secs(5);
+    assert_eq!(
+        b.poll_event(second, &mut store),
+        Ok(Some(Event::IgnoredReceipt))
+    );
+    assert_eq!(b.pending.reading, Some(second));
+    finish(link)?;
+    assert!(b.wait_readable(second)?);
+    assert_eq!(
+        b.poll_event(second, &mut store),
+        Ok(Some(Event::IgnoredReceipt))
+    );
+    assert!(b.pending.reading.is_none());
+    Ok(())
+}

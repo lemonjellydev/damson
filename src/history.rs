@@ -44,6 +44,34 @@ pub enum Content {
     File(FileRecord),
 }
 
+/// A committed outbox item. Only a protected store can authorize a retry.
+/// Load it for the current contact immediately before using the live session.
+pub struct QueuedText {
+    pub(crate) key: MessageKey,
+    pub(crate) text: String,
+}
+
+impl QueuedText {
+    pub fn key(&self) -> MessageKey {
+        self.key
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Keep the original identity on every attempt, including after a lost receipt.
+    pub fn into_attempt(self) -> (Outgoing, String) {
+        (
+            Outgoing {
+                key: self.key,
+                status: crate::Delivery::Sending,
+            },
+            self.text,
+        )
+    }
+}
+
 /// A saved message in its original direction.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Entry {

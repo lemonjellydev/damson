@@ -30,8 +30,8 @@ pub trait RelayStream: Send + 'static {
     fn readable(&mut self, deadline: Option<Instant>) -> io::Result<bool>;
 
     /// Make current and future operations fail with ConnectionAborted, including
-    /// writes and reads of buffered bytes. Dropping this handle without calling
-    /// it must leave the stream open.
+    /// writes and reads of buffered bytes. Written bytes may never be sent.
+    /// Dropping this handle without calling it must leave the stream open.
     fn interrupt(&self) -> Box<dyn FnOnce() + Send>;
 }
 

@@ -286,9 +286,6 @@ impl Session {
     fn send_packet(&mut self, id: u128, packet: Packet, until: Instant) -> io::Result<()> {
         let limit = self.pending.limit(until);
         self.write(Frame::File { id, packet }, limit)
-            .inspect_err(|_| {
-                self.link.take();
-            })
     }
 
     pub(super) fn receive_packet(

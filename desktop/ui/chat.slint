@@ -73,7 +73,7 @@ component Post inherits Rectangle {
     private property <length> body: root.file ? 52px : max(18px, ceil(text.preferred-height / 1px) * 1px);
     height: root.top + root.body + (root.file ? 4px : 1px) + (line.note != "" ? 18px : 0px);
     accessible-role: list-item;
-    accessible-label: line.name + ": " + line.label + (line.detail != "" ? ", " + line.detail : "") + (line.mark != "" ? ", " + line.mark : "") + (line.note != "" ? ", " + line.note : "");
+    accessible-label: line.name + ": " + line.label + (line.detail != "" ? ", " + line.detail : "") + (line.mark != "" ? ", " + line.mark : "") + (line.note != "" && line.mark != "queued" ? ", " + line.note : "");
     // The text keeps a right click for itself, so the window reports it.
     private property <int> right-clicks: Talk.right-clicks;
     changed right-clicks => { if over.has-hover { root.menu(over.absolute-position.x + over.mouse-x, over.absolute-position.y + over.mouse-y); } }
@@ -102,11 +102,11 @@ component Post inherits Rectangle {
             selectable: true;
             // At 14 px some letters of the typeface get heavier than others.
             default-font-size: 13px;
-            default-color: line.mark == "sending" ? Skin.dim : Skin.text;
+            default-color: line.mark == "sending" || line.mark == "queued" ? Skin.dim : Skin.text;
         }
         if line.mark == "delivered": Mark { x: root.width - 28px; y: root.top + root.body - 17px; kind: "check"; label: "Delivered"; size: 12px; }
-        if line.note != "": Glyph { x: root.left; y: parent.height - 16px; width: 13px; height: 13px; kind: "warn"; ink: Skin.problem; }
-        if line.note != "": Label { x: root.left + 18px; y: parent.height - 17px; height: 15px; width: root.room; text: line.note; font-size: 11px; color: Skin.problem; overflow: elide; }
+        if line.note != "" && line.mark != "queued": Glyph { x: root.left; y: parent.height - 16px; width: 13px; height: 13px; kind: "warn"; ink: Skin.problem; }
+        if line.note != "": Label { x: root.left + (line.mark == "queued" ? 0px : 18px); y: parent.height - 17px; height: 15px; width: root.room; text: line.note; font-size: 11px; color: line.mark == "queued" ? Skin.dim : Skin.problem; overflow: elide; }
     }
 }
 

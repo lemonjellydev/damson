@@ -189,6 +189,8 @@ pub struct Chat {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Delivery {
+    /// Saved locally and awaiting a new send attempt.
+    Queued,
     Sending,
     /// The message may have arrived.
     Unconfirmed,
@@ -272,6 +274,7 @@ pub fn match_start(text: &str, lowercase_query: &str) -> Option<usize> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Problem {
     NotConnected,
+    OutboxFull,
     Empty,
     TooLong,
     DiskFull,
@@ -547,6 +550,11 @@ pub enum Tell {
     NoHistory {
         chat: ChatId,
         why: Problem,
+    },
+    /// A failure reading pending texts stops delivery in order. None clears it.
+    OutboxPaused {
+        chat: ChatId,
+        why: Option<Problem>,
     },
     /// A message of this friend couldn't be saved and wasn't confirmed to them. `None` clears it.
     NotReceived {

@@ -448,16 +448,24 @@ fn text_can_wait_for_queued_bytes_until_stop_is_acknowledged() {
         a.send(&path);
         drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
         assert!(!a.files.queued_bytes());
+        assert_eq!(a.files.text_timeout(), Duration::from_secs(5));
         b.accept(&out.0);
         drive(&mut a, &mut b, |a, _| {
             a.files.upload.as_ref().is_some_and(|u| u.sent > 0)
         });
         assert!(a.files.queued_bytes() && b.files.queued_bytes());
+        assert_eq!(a.files.text_timeout(), Duration::from_secs(45));
+        assert_eq!(b.files.text_timeout(), Duration::from_secs(45));
         let side = if cancel_at_sender { &mut a } else { &mut b };
         side.run(|f, c| f.stop(c, c.last.unwrap()));
         assert!(side.files.queued_bytes());
+        assert_eq!(side.files.text_timeout(), Duration::from_secs(45));
         drive(&mut a, &mut b, all_done);
         assert!(!a.files.queued_bytes() && !b.files.queued_bytes());
+        assert_eq!(a.files.text_timeout(), Duration::from_secs(5));
+        assert_eq!(b.files.text_timeout(), Duration::from_secs(5));
         assert_eq!(out.count(), 0);
     }
 }
+
+mod rules;

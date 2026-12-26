@@ -1,13 +1,13 @@
 //! Derive every displayed delivery status from the current attempt and
 //! authenticated storage. Reconciliation is a read, never another send.
-use super::{Worker, deadline};
+use super::{Talk, Worker, deadline};
 use crate::link::*;
 use damson_core::{
-    MessageError,
+    MessageError, MessageKey,
     history::{Content, Entry, FileStatus, Key},
     sqlite::Error,
 };
-use damson_transport::{Event, ReceiveError, SendError};
+use damson_transport::{Event, ReceiveError};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -57,7 +57,56 @@ impl Check {
     }
 }
 
-pub(super) fn body(entry: Entry, sending: bool) -> Body {
+pub(super) enum Queue {
+    Ready,
+    Retry(Instant, Problem),
+    Paused(Problem),
+}
+
+impl Queue {
+    fn paused(why: Problem) -> Self {
+        match why {
+            Problem::StorageBusy | Problem::StorageUnavailable | Problem::KeysUnavailable => {
+                Self::Retry(Instant::now() + Duration::from_secs(2), why)
+            }
+            _ => Self::Paused(why),
+        }
+    }
+
+    fn problem(&self) -> Option<Problem> {
+        match self {
+            Self::Ready => None,
+            Self::Retry(_, why) | Self::Paused(why) => Some(*why),
+        }
+    }
+}
+
+/// A missing receipt may mean one side cannot save. Back off just this
+/// text so another connection can still carry replies and file transfers.
+pub(super) struct Retry {
+    key: MessageKey,
+    losses: u8,
+    pub(super) after: Instant,
+}
+
+impl Retry {
+    fn missed(previous: Option<Self>, key: MessageKey, now: Instant) -> Self {
+        let losses = previous
+            .filter(|r| r.key == key)
+            .map_or(1, |r| r.losses.saturating_add(1));
+        let delay = match losses {
+            1 => Duration::ZERO,
+            n => Duration::from_secs(5 << (n - 2).min(4)),
+        };
+        Self {
+            key,
+            losses,
+            after: now + delay,
+        }
+    }
+}
+
+pub(super) fn body(entry: Entry, talk: &Talk) -> Body {
     let text = match entry.content {
         Content::Text(text) => text,
         Content::File(file) => {
@@ -80,7 +129,8 @@ pub(super) fn body(entry: Entry, sending: bool) -> Body {
             let delivery = match entry.confirmation {
                 Some(saved) if saved == key => Delivery::Delivered,
                 Some(_) => Delivery::Mismatched,
-                None if sending => Delivery::Sending,
+                None if talk.sending == Some(key) => Delivery::Sending,
+                None if talk.queued.contains(&key) => Delivery::Queued,
                 None => Delivery::Unconfirmed,
             };
             Body::Mine(text, delivery)
@@ -118,12 +168,7 @@ impl Worker<'_> {
                         {
                             return live;
                         }
-                        let body = entry
-                            .map(|e| {
-                                let sending = t.sending.contains(&e.key);
-                                body(e, sending)
-                            })
-                            .unwrap_or(Body::Unreadable);
+                        let body = entry.map(|e| body(e, t)).unwrap_or(Body::Unreadable);
                         Row {
                             id: RowId(pos),
                             at: None,
@@ -148,7 +193,6 @@ impl Worker<'_> {
     fn show(&mut self, chat: ChatId, pos: u64, entry: Entry, unread: bool) {
         let id = RowId(pos);
         let t = &mut self.talks[chat.0 as usize];
-        let sending = t.sending.contains(&entry.key);
         let newer = t.last.is_none_or(|last| last < id);
         if newer {
             t.last = Some(id);
@@ -161,7 +205,7 @@ impl Worker<'_> {
             row: Row {
                 id,
                 at: None,
-                body: body(entry, sending),
+                body: body(entry, t),
             },
         });
         if unread || newer {
@@ -189,47 +233,166 @@ impl Worker<'_> {
             refuse(Problem::StorageBusy);
             return;
         }
+        if let Some(why) = self.talks[i].queue.problem() {
+            refuse(why);
+            return;
+        }
         self.talks[i].saved = None;
-        // A text can be queued behind one full file window on this stream.
-        // File progress can never extend the absolute receipt deadline.
-        let limit = if self.talks[i].files.queued_bytes() {
-            45
-        } else {
-            5
-        };
-        let Some(session) = &mut self.talks[i].session else {
+        let friend = self.profile.friend(chat);
+        if friend.bond != Some(Bond::Friend) {
             refuse(Problem::NotConnected);
             return;
+        }
+        let Ok(random) = super::vault::random() else {
+            refuse(Problem::KeysUnavailable);
+            return;
         };
-        let until = Instant::now() + Duration::from_secs(limit);
-        let result = session.send(text.clone(), until, &mut self.profile.history);
-        match result {
-            Ok(key) => {
-                let key = Key::Outgoing(key);
-                self.talks[i].sending.insert(key);
+        let key = MessageKey {
+            recipient: friend.peer,
+            message: u128::from_be_bytes(random),
+        };
+        let route = friend.route.clone();
+        match self.profile.history.enqueue(key, &text, &route) {
+            Ok(true) => {
                 self.talks[i].saved = Some(ticket);
                 self.out.emit(Tell::Saved { chat, ticket });
-                self.refresh(chat, key, false);
+                self.reload_queue(i);
+                if !self.dispatch(i) || self.talks[i].sending != Some(key) {
+                    self.refresh(chat, Key::Outgoing(key), false);
+                }
             }
-            Err(SendError::Unconfirmed(key, _)) => {
-                self.talks[i].saved = Some(ticket);
-                self.out.emit(Tell::Saved { chat, ticket });
-                self.talks[i].sending.insert(Key::Outgoing(key));
-                self.disconnect(i);
-            }
-            Err(SendError::Closed) => {
-                refuse(Problem::NotConnected);
-                self.disconnect(i);
-            }
-            Err(SendError::Busy) => refuse(Problem::StorageBusy),
-            Err(SendError::Randomness) => refuse(Problem::KeysUnavailable),
-            Err(SendError::Rejected(key, MessageError::Storage(e))) => {
+            Ok(false) => refuse(Problem::DamagedRecord),
+            Err(Error::OutboxFull) => refuse(Problem::OutboxFull),
+            Err(Error::InvalidText) => refuse(if text.trim().is_empty() {
+                Problem::Empty
+            } else {
+                Problem::TooLong
+            }),
+            Err(e) => {
                 self.out.emit(Tell::Checking { chat, ticket });
                 self.talks[i].checking =
                     Some(Check::new(Key::Outgoing(key), ticket, text, problem(e)));
                 self.recheck(chat);
             }
-            Err(SendError::Rejected(_, e)) => refuse(reason(e)),
+        }
+    }
+
+    pub(super) fn reload_queue(&mut self, i: usize) {
+        let chat = ChatId(i as u64);
+        let friend = self.profile.friend(chat);
+        let talk = &mut self.talks[i];
+        if friend.bond != Some(Bond::Friend) {
+            talk.queued.clear();
+            talk.retry_text = None;
+            self.queue_state(i, Queue::Ready);
+            return;
+        }
+        match self.profile.history.pending(friend.peer, &friend.route) {
+            Ok(keys) => {
+                let check = talk.queued.front() != keys.first() || talk.queue.problem().is_some();
+                talk.queued = keys.into();
+                if let Some(&key) = talk.queued.front() {
+                    if check {
+                        let route = friend.route.clone();
+                        match self.profile.history.queued_text(key, &route) {
+                            Ok(Some(_)) => {}
+                            Ok(None) => return self.pause_queue(i, Problem::DamagedRecord),
+                            Err(e) => return self.pause_queue(i, problem(e)),
+                        }
+                    }
+                } else {
+                    talk.retry_text = None;
+                }
+                self.queue_state(i, Queue::Ready);
+            }
+            Err(e) => self.pause_queue(i, problem(e)),
+        }
+    }
+
+    fn queue_state(&mut self, i: usize, state: Queue) {
+        let talk = &mut self.talks[i];
+        if talk.queue.problem() != state.problem() {
+            self.out.emit(Tell::OutboxPaused {
+                chat: ChatId(i as u64),
+                why: state.problem(),
+            });
+        }
+        talk.queue = state;
+    }
+
+    fn pause_queue(&mut self, i: usize, why: Problem) {
+        self.queue_state(i, Queue::paused(why));
+    }
+
+    pub(super) fn dispatch(&mut self, i: usize) -> bool {
+        let chat = ChatId(i as u64);
+        let t = &self.talks[i];
+        if !self.online
+            || t.session.is_none()
+            || t.sending.is_some()
+            || t.checking.is_some()
+            || !matches!(t.queue, Queue::Ready)
+        {
+            return false;
+        }
+        let Some(&key) = self.talks[i].queued.front() else {
+            return false;
+        };
+        if self.talks[i]
+            .retry_text
+            .as_ref()
+            .is_some_and(|r| r.key == key && r.after > Instant::now())
+        {
+            return false;
+        }
+        let friend = self.profile.friend(chat);
+        if friend.bond != Some(Bond::Friend) || friend.peer != key.recipient {
+            return false;
+        }
+        let route = friend.route.clone();
+        let item = match self.profile.history.queued_text(key, &route) {
+            Ok(Some(item)) => item,
+            Ok(None) => {
+                self.reload_queue(i);
+                self.refresh(chat, Key::Outgoing(key), false);
+                return false;
+            }
+            Err(e) => {
+                self.pause_queue(i, problem(e));
+                return false;
+            }
+        };
+        let t = &mut self.talks[i];
+        let until = Instant::now() + t.files.text_timeout();
+        t.sending = Some(key);
+        if t.session
+            .as_mut()
+            .unwrap()
+            .send_queued(item, until)
+            .is_err()
+        {
+            self.disconnect(i);
+        } else {
+            self.refresh(chat, Key::Outgoing(key), false);
+        }
+        true
+    }
+
+    pub(super) fn retire_queue(&mut self, chat: ChatId, durable: bool) {
+        // The profile can change in memory even if its directory sync fails.
+        // Leave the previous pairing's on-disk permissions intact in that case.
+        let peer = self.profile.friend(chat).peer;
+        if durable && let Err(e) = self.profile.history.discard_outbox(peer) {
+            self.out.emit(Tell::NoHistory {
+                chat,
+                why: problem(e),
+            });
+        }
+        self.queue_state(chat.0 as usize, Queue::Ready);
+        let t = &mut self.talks[chat.0 as usize];
+        t.retry_text = None;
+        for key in std::mem::take(&mut t.queued) {
+            self.refresh(chat, Key::Outgoing(key), false);
         }
     }
 
@@ -282,6 +445,7 @@ impl Worker<'_> {
         let ticket = check.ticket;
         let why = match self.profile.history.locate(check.key) {
             Ok(Some((pos, entry))) if entry.text() == Some(check.text.as_str()) => {
+                self.reload_queue(i);
                 self.show(chat, pos, entry, false);
                 self.talks[i].saved = Some(ticket);
                 self.out.emit(Tell::Saved { chat, ticket });
@@ -326,9 +490,10 @@ impl Worker<'_> {
                 }
             }
             Ok(Some(Event::Delivered(key))) => {
-                let key = Key::Outgoing(key);
-                self.talks[i].sending.remove(&key);
-                self.refresh(chat, key, false);
+                self.talks[i].sending = None;
+                self.talks[i].retry_text = None;
+                self.talks[i].queued.retain(|pending| *pending != key);
+                self.refresh(chat, Key::Outgoing(key), false);
             }
             Ok(Some(Event::File(event))) => self.file_event(chat, event),
             Ok(Some(Event::IgnoredReceipt)) => {}
@@ -372,11 +537,47 @@ impl Worker<'_> {
         let Some(session) = t.session.take() else {
             return;
         };
-        t.sending.clear();
+        if let Some(key) = t.sending.take()
+            && self.online
+        {
+            t.retry_text = Some(Retry::missed(t.retry_text.take(), key, Instant::now()));
+        }
         self.disconnect_files(i);
+        if self.profile.friend(ChatId(i as u64)).bond == Some(Bond::Friend) {
+            self.reload_queue(i);
+        }
         for key in session.finish() {
             self.refresh(ChatId(i as u64), Key::Outgoing(key), false);
         }
         self.chats();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_temporary_failures_are_retried_without_user_action() {
+        for problem in [
+            Problem::StorageBusy,
+            Problem::StorageUnavailable,
+            Problem::KeysUnavailable,
+        ] {
+            let before = Instant::now();
+            let Queue::Retry(when, reason) = Queue::paused(problem) else {
+                panic!("missing retry")
+            };
+            assert_eq!(reason, problem);
+            let delay = Duration::from_secs(2);
+            assert!((before + delay..=Instant::now() + delay).contains(&when));
+        }
+        for problem in [
+            Problem::DamagedRecord,
+            Problem::IncompleteHistory,
+            Problem::NewerHistory,
+            Problem::OlderHistory,
+        ] {
+            assert!(matches!(Queue::paused(problem),Queue::Paused(reason) if reason==problem));
+        }
     }
 }

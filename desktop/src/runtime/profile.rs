@@ -757,6 +757,7 @@ impl Opened {
 
 #[cfg(test)]
 mod tests {
+    mod outbox;
     use super::*;
     #[test]
     fn one_damaged_directory_cannot_block_other_profiles() {
@@ -1789,18 +1790,18 @@ mod tests {
                             text: expected.into()
                         }
                 );
-                // A disconnected send is refused immediately. Its draft
-                // must never use the previous send's successful outcome.
+                // A rejected send must never use the previous send's
+                // successful outcome when saving its draft.
                 worker.command(Ask::Send {
                     chat,
                     ticket: sent,
-                    text: "hello".into(),
+                    text: " ".into(),
                 });
                 worker.command(keep(4, " again"));
                 assert!(matches!(
                     rx.try_recv(),
                     Ok(Tell::Refused {
-                        why: Problem::NotConnected,
+                        why: Problem::Empty,
                         ..
                     })
                 ));

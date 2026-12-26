@@ -799,8 +799,10 @@ impl App {
                 notice = view::namesake(&chat.name);
             }
         }
-        let hint = if state == "offline" && notice.action.is_empty() {
-            format!("{name} is offline. You can send when they are back.")
+        let hint = if state == "offline" && parcel.is_some() {
+            "Files need a connection. Remove the file to queue text.".to_owned()
+        } else if state == "offline" && notice.action.is_empty() {
+            format!("Your text will be sent when {name} is back.")
         } else {
             format!("Write to {name}")
         };

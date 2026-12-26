@@ -59,11 +59,10 @@ impl Search {
             if self.rows.len() == MAX_MATCHES {
                 return Some(true);
             }
-            let sending = talk.sending.contains(&entry.key);
             self.rows.push(Row {
                 id: RowId(pos),
                 at: None,
-                body: delivery::body(entry, sending),
+                body: delivery::body(entry, talk),
             });
         }
         self.before = page.older;

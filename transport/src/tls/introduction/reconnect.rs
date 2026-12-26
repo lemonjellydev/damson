@@ -35,7 +35,10 @@ impl Link {
         {
             return Err(refused());
         }
-        let mut socket = TimedSocket::new(stream, deadline)?;
+        // A quiet caller must not hold the listener for the full setup budget.
+        // Keep the offer and the whole outer handshake on one short deadline.
+        let outer = deadline.min(Instant::now() + crate::pairing::REQUEST_TIMEOUT);
+        let mut socket = TimedSocket::new(stream, outer)?;
         // Local reconnect retains its original wire format. On a relay, bind
         // the protected offer to this call before starting profile authentication.
         let mut challenge = [0; 32];
@@ -73,7 +76,7 @@ impl Link {
                 socket.write_all(&offer)?;
                 key.accept_with(
                     socket.stream,
-                    deadline,
+                    outer,
                     RequesterTrust::SavedProfile(fingerprint(expected)),
                 )?
             }
@@ -90,7 +93,7 @@ impl Link {
                     socket.stream,
                     pin.try_into().map_err(|_| refused())?,
                     identity,
-                    deadline,
+                    outer,
                     RECONNECT,
                 )?
             }
@@ -139,6 +142,164 @@ mod tests {
                 }
                 Ok(())
             })?;
+        }
+        Ok(())
+    }
+
+    use crate::pairing::{REQUEST_TIMEOUT, RelayRoute};
+    use crate::stream::RelayStream;
+    use crate::{SavedPeer, Session};
+    use damson_core::PeerId;
+    use std::net::TcpStream;
+    use std::sync::{Arc, Mutex};
+
+    const ROUTE: RelayRoute = RelayRoute {
+        number: 7,
+        endpoint: [1; 32],
+    };
+    struct Watched(TcpStream, Arc<Mutex<Vec<Instant>>>);
+    impl RelayStream for Watched {
+        fn route(&self) -> RelayRoute {
+            ROUTE
+        }
+        fn interrupt(&self) -> Box<dyn FnOnce() + Send> {
+            unreachable!()
+        }
+        fn readable(&mut self, _: Option<Instant>) -> io::Result<bool> {
+            unreachable!()
+        }
+        fn read_until(&mut self, buf: &mut [u8], until: Instant) -> io::Result<usize> {
+            self.0.set_read_timeout(Some(Duration::from_secs(3)))?;
+            self.1.lock().unwrap().push(until);
+            self.0.read(buf)
+        }
+        fn write_until(&mut self, buf: &[u8], until: Instant) -> io::Result<usize> {
+            self.0.set_write_timeout(Some(Duration::from_secs(3)))?;
+            self.1.lock().unwrap().push(until);
+            self.0.write(buf)
+        }
+    }
+
+    #[test]
+    fn a_valid_offer_with_a_wrong_tls_key_never_extends_the_deadline() -> io::Result<()> {
+        let (north, south, stranger) = (profile("North"), profile("South"), profile("South"));
+        let mut secret = [0; 32];
+        aws_lc_rs::rand::fill(&mut secret).unwrap();
+        let cipher = || RandomizedNonceKey::new(&AES_256_GCM_SIV, &secret).unwrap();
+        let until = Instant::now() + Duration::from_secs(60);
+        for role in [Role::Server, Role::Client] {
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let (honest, mut other) = streams()?;
+            for stream in [&honest, &other] {
+                stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+                stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+            }
+            let wire = Wire::Relay(Box::new(Watched(honest, seen.clone())));
+            let caller = matches!(role, Role::Client);
+            std::thread::scope(|scope| -> io::Result<()> {
+                let job = scope.spawn(|| {
+                    let (own, friend) = if caller {
+                        (&south, &north)
+                    } else {
+                        (&north, &south)
+                    };
+                    Link::reconnect(wire, role, own, friend.public_key(), &secret, until)
+                });
+                let mut challenge = [7; 32];
+                if caller {
+                    // A listener whose certificate isn't the one in its offer.
+                    other.read_exact(&mut challenge)?;
+                    let aad = context(north.public_key(), south.public_key(), &challenge);
+                    let mut pin = InvitationKey::generate()?.pin;
+                    let (nonce, tag) = cipher()
+                        .seal_in_place_separate_tag(Aad::from(aad), &mut pin)
+                        .unwrap();
+                    other.write_all(&[nonce.as_ref(), &pin[..], tag.as_ref()].concat())?;
+                    let trust = RequesterTrust::SavedProfile(fingerprint(south.public_key()));
+                    let key = InvitationKey::generate()?;
+                    assert!(key.accept_with(other, until, trust).is_err());
+                } else {
+                    // A caller with another profile.
+                    other.write_all(&challenge)?;
+                    let mut offer = [0; OFFER_LEN];
+                    other.read_exact(&mut offer)?;
+                    let aad = context(north.public_key(), south.public_key(), &challenge);
+                    let (nonce, body) = offer.split_at_mut(NONCE_LEN);
+                    let nonce = Nonce::try_assume_unique_for_key(nonce).unwrap();
+                    let pin = cipher().open_in_place(nonce, Aad::from(aad), body).unwrap();
+                    let pin = (&*pin).try_into().unwrap();
+                    // In TLS 1.3 this side is done before the other one refuses.
+                    let _ = connect_with(other, pin, &stranger, until, RECONNECT);
+                }
+                assert!(job.join().unwrap().is_err());
+                Ok(())
+            })?;
+            let seen = seen.lock().unwrap();
+            assert!(seen.len() > 3, "the handshake was reached");
+            assert!(seen.iter().all(|t| *t <= Instant::now() + REQUEST_TIMEOUT));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn profile_confirmation_and_readiness_share_the_remaining_time() -> io::Result<()> {
+        let north = profile("North");
+        let south = profile("South");
+        let mut secret = [0; 32];
+        aws_lc_rs::rand::fill(&mut secret).unwrap();
+        // Exercise the underlying link separately. Otherwise the readiness
+        // marker alone might get the extra time while confirmation times out.
+        for (seconds, ready) in [(2, true), (8, true), (60, true), (8, false)] {
+            let (a, b) = streams()?;
+            let traces = [(); 2].map(|_| Arc::new(Mutex::new(Vec::new())));
+            let first = Watched(a, traces[0].clone());
+            let second = Watched(b, traces[1].clone());
+            let start = Instant::now();
+            let limit = start + Duration::from_secs(seconds);
+            let connect = |wire, role, own: &Identity, other: &Identity| {
+                let public_key = other.public_key();
+                if ready {
+                    let saved = SavedPeer {
+                        peer: PeerId(7),
+                        public_key,
+                        rendezvous: &secret,
+                    };
+                    Session::reconnect_relayed(wire, ROUTE, role, own, saved, limit).map(|_| ())
+                } else {
+                    Link::reconnect(
+                        Wire::Relay(Box::new(wire)),
+                        role,
+                        own,
+                        public_key,
+                        &secret,
+                        limit,
+                    )
+                    .map(|_| ())
+                }
+            };
+            std::thread::scope(|s| -> io::Result<()> {
+                let client = s.spawn(|| connect(first, Role::Client, &north, &south));
+                let server = connect(second, Role::Server, &south, &north);
+                client.join().unwrap()?;
+                server
+            })?;
+            let finish = Instant::now();
+            for log in traces {
+                let mut times = log.lock().unwrap();
+                times.dedup();
+                let cap = |n| {
+                    let d = Duration::from_secs(n);
+                    limit.min(start + d)..=limit.min(finish + d)
+                };
+                assert!(cap(5).contains(&times[0]));
+                if seconds > 5 {
+                    assert_eq!(times.len(), 2);
+                    assert!(cap(12).contains(&times[1]));
+                } else {
+                    assert_eq!(times.len(), 1);
+                }
+            }
         }
         Ok(())
     }

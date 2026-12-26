@@ -25,15 +25,15 @@ mod search;
 mod vault;
 
 use crate::link::*;
-use damson_core::{history::Key, sqlite::Cursor};
+use damson_core::{MessageKey, history::Key, sqlite::Cursor};
 use damson_transport::{
     Session,
     pairing::{self, Contact},
 };
-use delivery::{Check, problem};
+use delivery::{Check, Queue, problem};
 use network::{Dial, Offer, deadline};
 use profile::{Catalog, Opened};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::thread;
@@ -129,37 +129,7 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
     let Ok(catalog) = catalog else { return };
     out.emit(Tell::Appearance(opened.appearance()));
     out.emit(Tell::Opened(opened.profile(id)));
-    let mut worker = Worker {
-        profile: opened,
-        search: None,
-        root: &catalog.root,
-        out,
-        talks: Vec::new(),
-        online: true,
-        offer: None,
-        joining: None,
-        request_id: 0,
-        turn: 0,
-    };
-    for i in 0..worker.profile.friends().len() {
-        let id = ChatId(i as u64);
-        let mut talk = Talk::new();
-        if worker.profile.friend(id).bond.is_some() {
-            worker.load_draft(id);
-            match worker
-                .profile
-                .history
-                .ordered_page(worker.profile.friend(id).peer, None)
-            {
-                Ok(page) => talk.last = page.rows.last().map(|r| RowId(r.0)),
-                Err(e) => out.emit(Tell::NoHistory {
-                    chat: id,
-                    why: problem(e),
-                }),
-            }
-        }
-        worker.talks.push(talk);
-    }
+    let mut worker = Worker::new(opened, &catalog.root, out);
     out.emit(Tell::Connection(Connection::Online));
     worker.chats();
     let mut delay = Duration::ZERO;
@@ -222,7 +192,10 @@ struct Talk {
     paged: bool,
     older: Option<Cursor>,
     unread: VecDeque<RowId>,
-    sending: HashSet<Key>,
+    sending: Option<MessageKey>,
+    queued: VecDeque<MessageKey>,
+    queue: Queue,
+    retry_text: Option<delivery::Retry>,
     checking: Option<Check>,
     saved: Option<Ticket>,
     failed_receive: Option<ReceiveFailure>,
@@ -266,7 +239,10 @@ impl Talk {
             paged: false,
             older: None,
             unread: VecDeque::new(),
-            sending: HashSet::new(),
+            sending: None,
+            queued: VecDeque::new(),
+            queue: Queue::Ready,
+            retry_text: None,
             checking: None,
             saved: None,
             failed_receive: None,
@@ -287,7 +263,44 @@ struct Worker<'a> {
     turn: usize,
 }
 
-impl Worker<'_> {
+impl<'a> Worker<'a> {
+    fn new(profile: Opened, root: &'a Path, out: &'a Output) -> Self {
+        let mut worker = Self {
+            profile,
+            search: None,
+            root,
+            out,
+            talks: Vec::new(),
+            online: true,
+            offer: None,
+            joining: None,
+            request_id: 0,
+            turn: 0,
+        };
+        for i in 0..worker.profile.friends().len() {
+            let id = ChatId(i as u64);
+            let mut talk = Talk::new();
+            if worker.profile.friend(id).bond.is_some() {
+                worker.load_draft(id);
+                match worker
+                    .profile
+                    .history
+                    .ordered_page(worker.profile.friend(id).peer, None)
+                {
+                    Ok(page) => talk.last = page.rows.last().map(|r| RowId(r.0)),
+                    Err(e) => out.emit(Tell::NoHistory {
+                        chat: id,
+                        why: problem(e),
+                    }),
+                }
+            }
+            worker.talks.push(talk);
+            worker.reload_queue(i);
+        }
+
+        worker
+    }
+
     fn chats(&self) {
         let mut list = Vec::new();
         for (i, f) in self.profile.friends().iter().enumerate() {
@@ -389,6 +402,7 @@ impl Worker<'_> {
                     .is_some_and(|f| !f.can_connect())
                 {
                     self.disconnect(chat.0 as usize);
+                    self.retire_queue(chat, result.is_ok());
                 }
                 self.refresh_requests();
                 self.chats();
@@ -439,11 +453,14 @@ impl Worker<'_> {
             Ask::Reconnect(id) if self.online => {
                 let t = &mut self.talks[id.0 as usize];
                 t.retry = Instant::now();
-                t.reconnecting = true;
+                t.retry_text = None;
+                t.reconnecting = t.session.is_none();
+                self.reload_queue(id.0 as usize);
                 self.chats();
             }
             Ask::Open(id) => {
                 self.talks[id.0 as usize].viewed();
+                self.reload_queue(id.0 as usize);
                 self.recheck(id);
                 self.page(id, false);
             }
@@ -470,7 +487,7 @@ impl Worker<'_> {
             Ask::Join { ticket, code } => {
                 let dial = if !self.online || self.joining.is_some() {
                     Err(CodeProblem::NotConnected)
-                } else if code.len() > 256 {
+                } else if code.len() > pairing::MAX_CODE_BYTES {
                     Err(CodeProblem::NotValid)
                 } else {
                     Dial::new(&code.replace(' ', ""), &self.profile.identity)
@@ -578,7 +595,14 @@ impl Worker<'_> {
         let session = contact
             .start_chat(self.profile.friend(id).peer, deadline())
             .map_err(|_| CodeProblem::Uncertain)?;
+        let prior = replacement
+            .as_ref()
+            .map(|_| self.profile.friend(id).route.clone());
         let activation = self.profile.activate(id, replacement);
+        if prior.is_some_and(|route| route != self.profile.friend(id).route) {
+            self.retire_queue(id, activation.is_ok());
+        }
+        self.reload_queue(id.0 as usize);
         self.refresh_requests();
         if activation.is_err() {
             self.chats();
@@ -647,6 +671,14 @@ impl Worker<'_> {
                 self.retry_check(ChatId(i as u64));
                 checking |= self.talks[i].checking.is_some();
             }
+            // Temporary storage errors can clear even while the friend or
+            // this profile is offline. A damaged record stays paused.
+            if let Queue::Retry(when, _) = self.talks[i].queue {
+                if Instant::now() >= when {
+                    self.reload_queue(i);
+                }
+                checking |= matches!(self.talks[i].queue, Queue::Retry(..));
+            }
         }
         if !self.online {
             return Duration::from_secs(if checking { 1 } else { 60 });
@@ -671,27 +703,24 @@ impl Worker<'_> {
         }
         let count = self.talks.len();
         let mut active = false;
-        for offset in 0..count {
-            let i = (self.turn + offset) % count;
-            if self.talks[i].session.is_some() {
-                if self.receive(i) {
-                    self.turn = i + 1;
-                    return Duration::ZERO;
-                }
-                active = true;
-            }
-        }
-        // A quiet friend must not delay another friend's handshake. Return
-        // to the command queue after any expensive reconnect operation.
+        // Give reconnects a turn even when another chat has continuous traffic.
         let budget = Instant::now() + Duration::from_millis(5);
         for _ in 0..count {
             let i = self.turn % count;
             self.turn = i + 1;
-            if self.talks[i].session.is_none() {
-                self.reconnect(i);
-                if Instant::now() >= budget {
+            if self.talks[i].session.is_some() {
+                // Incoming file progress must not starve queued text.
+                let received = self.receive(i);
+                if self.dispatch(i) || received {
                     return Duration::ZERO;
                 }
+                active = true;
+            } else {
+                self.reconnect(i);
+                active |= self.talks[i].session.is_some();
+            }
+            if Instant::now() >= budget {
+                return Duration::ZERO;
             }
         }
         if active

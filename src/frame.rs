@@ -37,6 +37,11 @@ pub struct Decoder {
 }
 
 impl Decoder {
+    /// Whether a partial frame is waiting for more bytes from this stream.
+    pub fn started(&self) -> bool {
+        self.filled != 0
+    }
+
     /// Resume on the same stream after WouldBlock. Discard this decoder and
     /// close the connection on any other error.
     pub fn read(&mut self, stream: &mut impl Read) -> io::Result<Frame> {

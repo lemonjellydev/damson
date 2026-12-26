@@ -7,12 +7,15 @@
 //! transaction. A mismatch blocks reuse of the key. This detects one-sided
 //! damage, but cannot detect removal of both records or a database rollback.
 //! The first draft upgrades schema 3 to 4. The first file upgrades either to 5.
+//! The first queued text upgrades the store to schema 6.
 //! SQLite may still checkpoint the write-ahead log when the connection closes.
 
 #[cfg(feature = "encrypted-history")]
 mod drafts;
 #[cfg(feature = "encrypted-history")]
 mod files;
+#[cfg(feature = "encrypted-history")]
+mod outbox;
 #[cfg(feature = "encrypted-history")]
 mod protection;
 #[cfg(feature = "encrypted-history")]
@@ -47,6 +50,18 @@ pub trait RecordProtection {
     fn key_tag(&self, key: Key) -> Result<Tag, ProtectionError>;
     fn seal(&self, position: i64, entry: &Entry) -> Result<Vec<u8>, ProtectionError>;
     fn open(&self, position: i64, sealed: &[u8]) -> Result<Entry, ProtectionError>;
+
+    /// Return the updated sealed queue, or None for a message outside it.
+    /// Providers that cannot authenticate a queue must refuse the transaction.
+    #[cfg(feature = "encrypted-history")]
+    fn acknowledge(
+        &self,
+        _key: MessageKey,
+        _position: i64,
+        _sealed: &[u8],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        Err(Error::Unavailable)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -66,6 +81,7 @@ pub enum Error {
     DamagedRecord,
     InvalidCursor,
     MissingOutgoing,
+    OutboxFull,
     MismatchedReceipt,
     Unavailable,
 }
@@ -104,6 +120,12 @@ const MAX_STORED_TEXT: usize = 64 * 1024;
 const MAX_RECORD_BYTES: usize = MAX_STORED_TEXT + 4096;
 const DRAFT_SCHEMA: i64 = 4;
 const FILE_SCHEMA: i64 = 5;
+#[cfg(feature = "encrypted-history")]
+const OUTBOX_SCHEMA: i64 = 6;
+#[cfg(feature = "encrypted-history")]
+const LATEST_SCHEMA: i64 = OUTBOX_SCHEMA;
+#[cfg(not(feature = "encrypted-history"))]
+const LATEST_SCHEMA: i64 = FILE_SCHEMA;
 // Keep older records readable even if the limit on new transfers is lowered.
 const MAX_STORED_FILE: u64 = 100_000_000;
 const _: () = assert!(crate::file::MAX_FILE_BYTES <= MAX_STORED_FILE);
@@ -114,6 +136,8 @@ fn schema(db: &Connection) -> Result<i64, Error> {
 
 fn drafts_ready(db: &Connection) -> Result<bool, Error> {
     match schema(db)? {
+        #[cfg(feature = "encrypted-history")]
+        OUTBOX_SCHEMA => Ok(true),
         DRAFT_SCHEMA | FILE_SCHEMA => Ok(true),
         3 => {
             let exists: bool = db.query_one(
@@ -129,7 +153,7 @@ fn drafts_ready(db: &Connection) -> Result<bool, Error> {
         }
         0 => Err(Error::IncompleteStore),
         1 | 2 => Err(Error::OlderSchema),
-        version if version > FILE_SCHEMA => Err(Error::NewerSchema),
+        version if version > LATEST_SCHEMA => Err(Error::NewerSchema),
         _ => Err(Error::InvalidStore),
     }
 }
@@ -243,6 +267,19 @@ impl<P: RecordProtection> SqliteHistory<P> {
         }
         if !create {
             drafts_ready(&db)?;
+            #[cfg(feature = "encrypted-history")]
+            {
+                let tables: i64 = db.query_one(
+                    "SELECT count(*) FROM sqlite_schema
+                     WHERE name COLLATE NOCASE IN ('outboxes', 'outbox_tags') AND type='table'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let expected = if schema(&db)? == OUTBOX_SCHEMA { 2 } else { 0 };
+                if tables != expected {
+                    return Err(Error::InvalidStore);
+                }
+            }
         } else {
             db.execute_batch("PRAGMA page_size=8192;")?;
             let mode: String = db.query_one("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
@@ -323,6 +360,14 @@ impl<P: RecordProtection> SqliteHistory<P> {
     }
 
     fn insert_entry(&mut self, entry: Entry) -> Result<Option<Content>, Error> {
+        self.insert_with(entry, |_, _, _| Ok(()))
+    }
+
+    fn insert_with(
+        &mut self,
+        entry: Entry,
+        on_insert: impl FnOnce(&rusqlite::Transaction<'_>, &P, i64) -> Result<(), Error>,
+    ) -> Result<Option<Content>, Error> {
         let key = entry.key;
         let tx = self
             .db
@@ -338,7 +383,7 @@ impl<P: RecordProtection> SqliteHistory<P> {
                 add_drafts(&tx)?;
             }
             // Make older readers stop at open rather than show broken text.
-            if schema(&tx)? != FILE_SCHEMA {
+            if schema(&tx)? < FILE_SCHEMA {
                 tx.pragma_update(None, "user_version", FILE_SCHEMA)?;
             }
         }
@@ -376,6 +421,7 @@ impl<P: RecordProtection> SqliteHistory<P> {
                 [protection.peer_tag(key.peer())?],
             )?;
         }
+        on_insert(&tx, protection, position)?;
         tx.commit()?;
         Ok(None)
     }
@@ -421,7 +467,7 @@ fn decode(
         Content::File(file) => {
             file.size <= MAX_STORED_FILE
                 && entry.confirmation.is_none()
-                && schema(db)? == FILE_SCHEMA
+                && (FILE_SCHEMA..=LATEST_SCHEMA).contains(&schema(db)?)
         }
     };
     if !valid
@@ -498,6 +544,8 @@ impl<P: RecordProtection> History for SqliteHistory<P> {
                 }
             }
         }
+        #[cfg(feature = "encrypted-history")]
+        outbox::acknowledge(&tx, &self.protection, key, position)?;
         tx.commit()?;
         Ok(())
     }

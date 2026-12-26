@@ -48,10 +48,20 @@ Open **Search** in a chat to find text in that conversation on this device,
 including while offline. Search shows up to 50 matches, newest first.
 It tells you if it skipped an unreadable message.
 
-Messages can be sent while both friends are online. A check mark means
-the other app saved the message and this app saved its receipt.
-If confirmation is missing, the message may have arrived. Reconnecting
-does not send it again.
+You can send a text while either person is offline. **Queued** means
+Damson saved it on your device for delivery when you both connect.
+Each chat can hold up to 256 queued texts. Removing or blocking a
+friend ends retries. Pairing again with a new code starts a new
+queue. Earlier messages stay in history.
+
+After repeated interruptions, Damson waits longer between attempts.
+If it can't read a queued text, it pauses delivery to that friend
+and keeps the later texts in order. **Try Now** checks the queue again.
+
+A check mark means the other app saved the message and this app
+saved its receipt. If a receipt gets lost, Damson tries again with
+the same message ID so the recipient sees one copy. Older texts
+marked **Not confirmed** stay in history without being sent again.
 
 ### Files
 
@@ -86,8 +96,11 @@ still exposes record sizes, order and which records belong together.
 Schema 3 histories upgrade to schema 4 on the first saved draft.
 The first file record upgrades schema 3 or 4 to schema 5. It stores the
 offered name, size and completion state in encrypted history. File bytes
-and local paths stay outside the database. Older builds cannot open an
-upgraded history. Versions before schema 3 are unsupported.
+and local paths stay outside the database. The first queued text upgrades
+the store to schema 6. The [encrypted outbox](src/sqlite/outbox.rs)
+records retry permission separately for each friendship. Saving the
+receipt removes that permission in the same transaction. Older builds
+cannot open an upgraded history. Versions before schema 3 are unsupported.
 
 ## Transport
 

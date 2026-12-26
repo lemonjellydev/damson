@@ -19,6 +19,10 @@ mod encrypted;
 #[path = "history/files.rs"]
 mod files;
 
+#[cfg(feature = "encrypted-history")]
+#[path = "history/outbox.rs"]
+mod outbox;
+
 const A: PeerId = PeerId(1);
 const B: PeerId = PeerId(2);
 const ID: u128 = u128::MAX;

@@ -146,6 +146,7 @@ fn malformed_or_unapproved_routes_never_become_local_codes() -> io::Result<()> {
     assert!(code.starts_with("06"));
     assert!(RelayCode::parse(&format!("04{}", &code[2..]), |_| true).is_err());
     assert_eq!(code.len(), 2 * RELAY_SIZE);
+    assert_eq!(code.len(), MAX_CODE_BYTES);
     assert!(Code::parse(&code).is_err());
     assert!(RelayCode::parse(&local.code()?, |_| true).is_err());
     assert!(RelayCode::parse(&code, |_| false).is_err());
@@ -156,6 +157,7 @@ fn malformed_or_unapproved_routes_never_become_local_codes() -> io::Result<()> {
         assert!(RelayCode::parse(&hex(&bad), |_| true).is_err());
     }
     for bad in [
+        format!("{code}0"),
         format!("{code}00"),
         code[2..].to_owned(),
         format!("0X{}", &code[2..]),
@@ -509,3 +511,60 @@ fn reconnect_bounds_the_first_operation_in_either_role() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn an_expired_receipt_interrupts_the_relay_and_keeps_the_message_pending() -> io::Result<()> {
+    let north = profile("North");
+    let south = profile("South");
+    let mut secret = [0; 32];
+    rand::fill(&mut secret).unwrap();
+    let route = PAIR[0];
+    for poll in [true, false] {
+        let until = Instant::now() + REQUEST_TIMEOUT;
+        let (left, right) = streams()?;
+        // A second handle distinguishes explicit shutdown from simply dropping the link.
+        let witness = left.try_clone()?;
+        let mut observer = right.try_clone()?;
+        std::thread::scope(|scope| -> io::Result<()> {
+            let job = scope.spawn(|| {
+                Session::reconnect_relayed(
+                    TestStream(right, route),
+                    route,
+                    Role::Client,
+                    &south,
+                    saved(2, &north, &secret),
+                    until,
+                )
+            });
+            let mut server = Session::reconnect_relayed(
+                TestStream(left, route),
+                route,
+                Role::Server,
+                &north,
+                saved(1, &south, &secret),
+                until,
+            )?;
+            let client = job.join().unwrap()?;
+            observer.set_read_timeout(Some(Duration::from_millis(300)))?;
+            let key = server
+                .pending
+                .start(41, "pending", Instant::now(), |_, _| Ok::<_, ()>(true))
+                .unwrap();
+            let result = if poll {
+                server.readable_now()
+            } else {
+                server.wait_readable(until)
+            };
+            assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+            assert!(server.link.is_none());
+            assert_eq!(server.finish().collect::<Vec<_>>(), [key]);
+            assert_eq!(observer.read(&mut [0u8; 1])?, 0);
+            drop(witness);
+            assert_eq!(client.finish().count(), 0);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+mod timeouts;

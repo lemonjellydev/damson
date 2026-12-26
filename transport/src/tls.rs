@@ -170,10 +170,73 @@ fn validate(tls: &Connection, protocol: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+// rustls handles the contents and validates each record. We only need to
+// know whether a read ended between records, since a complete control record
+// can leave a quiet chat with no application bytes to decode.
+#[derive(Default)]
+struct RecordProgress {
+    header: [u8; 5],
+    filled: usize,
+    remaining: usize,
+    deadline: Option<Instant>,
+}
+
+impl RecordProgress {
+    fn partial(&self) -> bool {
+        self.filled != 0 || self.remaining != 0
+    }
+
+    // One socket read can finish a frame and begin a new record. Draining
+    // other buffered frames must not extend that record's own deadline.
+    fn deadline(&mut self, until: Instant) -> Option<Instant> {
+        if !self.partial() {
+            return None;
+        }
+        self.deadline = Some(self.deadline.map_or(until, |prior| prior.min(until)));
+        self.deadline
+    }
+
+    fn observe(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if self.remaining > 0 {
+                let n = self.remaining.min(bytes.len());
+                self.remaining -= n;
+                bytes = &bytes[n..];
+                continue;
+            }
+            if self.filled == 0 {
+                self.deadline = None;
+            }
+            let n = (self.header.len() - self.filled).min(bytes.len());
+            self.header[self.filled..self.filled + n].copy_from_slice(&bytes[..n]);
+            self.filled += n;
+            bytes = &bytes[n..];
+            if self.filled == self.header.len() {
+                self.remaining = u16::from_be_bytes([self.header[3], self.header[4]]) as usize;
+                self.filled = 0;
+            }
+        }
+    }
+}
+
+struct ReadyTcp<'a> {
+    stream: &'a mut TcpStream,
+    records: &'a mut RecordProgress,
+}
+
+impl Read for ReadyTcp<'_> {
+    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        let n = self.stream.read(data)?;
+        self.records.observe(&data[..n]);
+        Ok(n)
+    }
+}
+
 // Reset the socket timeout to the remaining budget before every operation.
 // A slow trickle of partial records must not extend an absolute deadline.
 struct TimedSocket {
     stream: Wire,
+    records: RecordProgress,
     deadline: Instant,
 }
 impl TimedSocket {
@@ -185,7 +248,11 @@ impl TimedSocket {
             }
             tcp.set_nonblocking(false)?;
         }
-        let socket = Self { stream, deadline };
+        let socket = Self {
+            stream,
+            deadline,
+            records: RecordProgress::default(),
+        };
         socket.remaining()?;
         Ok(socket)
     }
@@ -243,7 +310,10 @@ fn normalize_timeout(e: io::Error) -> io::Error {
 
 impl Read for TimedSocket {
     fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
-        self.read_or_peek(data, false)
+        let n = self.read_or_peek(data, false)?;
+        self.records
+            .observe(data.get(..n).ok_or(io::ErrorKind::InvalidData)?);
+        Ok(n)
     }
 }
 
@@ -279,6 +349,15 @@ fn exact_peer(chain: Option<&[CertificateDer<'_>]>, expected: &CertificateDer<'_
 }
 
 impl Link {
+    /// A receipt or a partial read missed its final deadline. The session
+    /// cannot process any more frames, even if a relay later recovers.
+    pub(super) fn interrupt_relay(self) {
+        if let Wire::Relay(stream) = &self.socket.stream {
+            let interrupt = stream.interrupt();
+            interrupt();
+        }
+    }
+
     pub(super) fn open(
         stream: TcpStream,
         role: Role,
@@ -352,6 +431,10 @@ impl Link {
         Ok(value)
     }
 
+    pub(super) fn partial_record(&mut self, until: Instant) -> Option<Instant> {
+        self.socket.records.deadline(until)
+    }
+
     /// Drain buffered plaintext first. Limit the number of socket operations
     /// so even a stream of TLS control records must yield to other sessions.
     pub(super) fn poll_frame(
@@ -378,7 +461,10 @@ impl Link {
             let read = match &mut self.socket.stream {
                 Wire::Local(tcp) => {
                     tcp.set_nonblocking(true)?;
-                    let result = self.tls.read_tls(tcp);
+                    let result = self.tls.read_tls(&mut ReadyTcp {
+                        stream: tcp,
+                        records: &mut self.socket.records,
+                    });
                     tcp.set_nonblocking(false)?;
                     result
                 }
@@ -399,6 +485,33 @@ impl Link {
             self.tls.process_new_packets().map_err(|_| refused())?;
             self.flush_records()?;
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn renew(&mut self) -> io::Result<()> {
+        match &mut self.tls {
+            rustls::Connection::Client(c) => c.refresh_traffic_keys(),
+            rustls::Connection::Server(c) => c.refresh_traffic_keys(),
+        }
+        .map_err(|_| refused())?;
+        self.flush_records()
+    }
+
+    #[cfg(test)]
+    pub(super) fn split_record(
+        &mut self,
+        n: usize,
+        deadline: Instant,
+    ) -> io::Result<impl FnOnce(&mut Self) -> io::Result<()> + use<>> {
+        self.socket.deadline = deadline;
+        let mut bytes = Vec::new();
+        damson_core::frame::Frame::Receipt { id: 8 }.write_to(&mut bytes)?;
+        self.tls.writer().write_all(&bytes)?;
+        let mut record = Vec::new();
+        self.tls.write_tls(&mut record)?;
+        assert!(n < record.len());
+        self.socket.write_all(&record[..n])?;
+        Ok(move |link: &mut Self| link.socket.write_all(&record[n..]))
     }
 
     fn flush_records(&mut self) -> io::Result<()> {
@@ -449,12 +562,49 @@ mod tests {
 
         let mut socket = TimedSocket {
             stream: stream.into(),
+            records: RecordProgress::default(),
             deadline: Instant::now() + timeout,
         };
         let mut received = [0];
         socket.read_exact(&mut received)?;
         assert_eq!(received, [1]);
         Ok(())
+    }
+
+    #[test]
+    fn tracking_survives_fragmented_headers_and_combined_reads() {
+        let bytes = [23, 3, 3, 0, 3, 1, 2, 3, 23, 3, 3, 0, 1, 4];
+        for i in 0..=bytes.len() {
+            for j in i..=bytes.len() {
+                let mut progress = RecordProgress::default();
+                for (part, end) in [
+                    (&bytes[..i], i),
+                    (&bytes[i..j], j),
+                    (&bytes[j..], bytes.len()),
+                ] {
+                    progress.observe(part);
+                    assert_eq!(progress.partial(), !matches!(end, 0 | 8 | 14));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_new_record_can_restart_the_clock() {
+        let first = Instant::now() + Duration::from_secs(2);
+        let later = first + Duration::from_secs(1);
+        let mut records = RecordProgress::default();
+        for part in [&[23, 3][..], &[3, 0, 3], &[1, 2]] {
+            records.observe(part);
+            assert_eq!(records.deadline(first), Some(first));
+            assert_eq!(records.deadline(later), Some(first));
+        }
+        records.observe(&[3, 23, 3, 3, 0, 2, 1]);
+        assert_eq!(records.deadline(later), Some(later));
+        assert_eq!(records.deadline(first), Some(first));
+        assert_eq!(records.deadline(later), Some(first));
+        records.observe(&[2]);
+        assert_eq!(records.deadline(later), None);
     }
 
     #[test]

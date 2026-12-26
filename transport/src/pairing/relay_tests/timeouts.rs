@@ -1,0 +1,261 @@
+use super::*;
+use crate::{Event, FileEvent, ReceiveError, Session};
+use damson_core::file::FileName;
+use damson_core::history::{Entry, History, Key, Page};
+use damson_core::{IncomingKey, MessageKey};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+
+struct Store;
+impl History for Store {
+    type Error = ();
+    type Cursor = ();
+    fn insert_outgoing(&mut self, _: MessageKey, _: &str) -> Result<bool, ()> {
+        Ok(true)
+    }
+    fn insert_incoming(&mut self, _: IncomingKey, _: &str) -> Result<Option<String>, ()> {
+        Ok(None)
+    }
+    fn save_confirmation(&mut self, _: MessageKey) -> Result<(), ()> {
+        Ok(())
+    }
+    fn find(&self, _: Key) -> Result<Option<Entry>, ()> {
+        unreachable!()
+    }
+    fn page(&mut self, _: PeerId, _: Option<&()>) -> Result<Page<()>, ()> {
+        unreachable!()
+    }
+}
+
+#[derive(Default)]
+struct Line {
+    /// Written, but not sent yet.
+    waiting: Mutex<Vec<u8>>,
+    hold: AtomicBool,
+    /// Nothing can be written at all.
+    full: AtomicBool,
+    interrupted: AtomicUsize,
+    dropped: AtomicUsize,
+}
+
+/// Model a relay that drains on drop and discards buffered data on interruption.
+struct Buffered(TestStream, Arc<Line>);
+impl RelayStream for Buffered {
+    fn route(&self) -> RelayRoute {
+        self.0.route()
+    }
+    fn read_until(&mut self, data: &mut [u8], until: Instant) -> io::Result<usize> {
+        self.0.read_until(data, until)
+    }
+    fn write_until(&mut self, data: &[u8], until: Instant) -> io::Result<usize> {
+        if self.1.full.load(SeqCst) {
+            std::thread::sleep(until.saturating_duration_since(Instant::now()));
+            return Err(timeout());
+        }
+        if self.1.hold.load(SeqCst) {
+            self.1.waiting.lock().unwrap().extend_from_slice(data);
+            return Ok(data.len());
+        }
+        self.0.write_until(data, until)
+    }
+    fn readable(&mut self, until: Option<Instant>) -> io::Result<bool> {
+        self.0.readable(until)
+    }
+    fn interrupt(&self) -> Box<dyn FnOnce() + Send> {
+        let (line, close) = (self.1.clone(), self.0.interrupt());
+        Box::new(move || {
+            line.interrupted.fetch_add(1, SeqCst);
+            line.waiting.lock().unwrap().clear();
+            close();
+        })
+    }
+}
+impl Drop for Buffered {
+    fn drop(&mut self) {
+        self.1.dropped.fetch_add(1, SeqCst);
+        let TestStream(stream, _) = &mut self.0;
+        let _ = stream.write_all(&self.1.waiting.lock().unwrap());
+    }
+}
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(2)
+}
+
+fn both() -> (Session, Session, Arc<Line>) {
+    let (north, south) = (profile("North"), profile("South"));
+    let mut secret = [0; 32];
+    rand::fill(&mut secret).unwrap();
+    let (left, right) = streams().unwrap();
+    let line = Arc::new(Line::default());
+    let until = Instant::now() + REQUEST_TIMEOUT;
+    let route = PAIR[0];
+    let mine = Buffered(TestStream(left, route), line.clone());
+    let sessions = std::thread::scope(|s| {
+        let friend = s.spawn(|| {
+            let saved = saved(2, &north, &secret);
+            Session::reconnect_relayed(
+                TestStream(right, route),
+                route,
+                Role::Client,
+                &south,
+                saved,
+                until,
+            )
+        });
+        let saved = saved(1, &south, &secret);
+        let mine = Session::reconnect_relayed(mine, route, Role::Server, &north, saved, until);
+        (mine.unwrap(), friend.join().unwrap().unwrap())
+    });
+    (sessions.0, sessions.1, line)
+}
+
+/// Start a text whose receipt is already due.
+fn overdue(mine: &mut Session) {
+    mine.pending
+        .start(41, "mine", Instant::now(), |_, _| Ok::<_, ()>(true))
+        .unwrap();
+}
+
+#[test]
+fn expired_work_interrupts_an_idle_relay_but_normal_shutdown_does_not() {
+    type Step = fn(&mut Session, &Line);
+    let steps: [(&str, usize, Step); 11] = [
+        ("overdue, readable_now", 1, |s, _| {
+            overdue(s);
+            assert!(s.readable_now().is_err());
+        }),
+        ("overdue, wait_readable", 1, |s, _| {
+            overdue(s);
+            assert!(s.wait_readable(soon()).is_err());
+        }),
+        ("overdue, poll_event", 1, |s, _| {
+            overdue(s);
+            assert!(s.poll_event(soon(), &mut Store).is_err());
+        }),
+        ("overdue, next_event", 1, |s, _| {
+            overdue(s);
+            assert!(s.next_event(soon(), &mut Store).is_err());
+        }),
+        ("overdue, send", 1, |s, _| {
+            overdue(s);
+            assert!(s.send("next".into(), soon(), &mut Store).is_err());
+        }),
+        ("overdue, offer_file", 1, |s, _| {
+            overdue(s);
+            assert!(
+                s.offer_file(FileName::new("a").unwrap(), 0, soon())
+                    .is_err()
+            );
+        }),
+        ("line full, send", 1, |s, l| {
+            l.full.store(true, SeqCst);
+            let until = Instant::now() + Duration::from_millis(50);
+            assert!(s.send("next".into(), until, &mut Store).is_err());
+        }),
+        ("line full, offer_file", 1, |s, l| {
+            l.full.store(true, SeqCst);
+            let until = Instant::now() + Duration::from_millis(50);
+            assert!(s.offer_file(FileName::new("a").unwrap(), 0, until).is_err());
+        }),
+        ("quiet, next_event with its own limit", 0, |s, _| {
+            let until = Instant::now() + Duration::from_millis(50);
+            assert!(s.next_event(until, &mut Store).is_err());
+        }),
+        ("line full, receipt", 1, |s, l| {
+            l.full.store(true, SeqCst);
+            let until = Instant::now() + Duration::from_millis(50);
+            assert!(matches!(
+                s.next_event(until, &mut Store),
+                Err(ReceiveError::ReceiptLost(..))
+            ));
+        }),
+        ("finish", 0, |_, _| {}),
+    ];
+    for (name, interrupted, step) in steps {
+        let (mut mine, mut friend, line) = both();
+        if name == "line full, receipt" {
+            friend.send("theirs".into(), soon(), &mut Store).unwrap();
+        }
+        step(&mut mine, &line);
+        let _ = mine.finish().count();
+        assert_eq!(line.interrupted.load(SeqCst), interrupted, "{name}");
+        assert_eq!(line.dropped.load(SeqCst), 1, "{name}");
+    }
+}
+
+/// The friend's text is saved and the receipt written, then my own text is overdue.
+fn receipt_before(end: fn(&mut Session)) -> Result<Event, ReceiveError<()>> {
+    let (mut mine, mut friend, line) = both();
+    let key = friend.send("theirs".into(), soon(), &mut Store).unwrap();
+    line.hold.store(true, SeqCst);
+    assert!(matches!(
+        mine.next_event(soon(), &mut Store),
+        Ok(Event::Received { .. })
+    ));
+    overdue(&mut mine);
+    end(&mut mine);
+    assert_eq!(mine.finish().map(|k| k.message).collect::<Vec<_>>(), [41]);
+    let seen = friend.next_event(soon(), &mut Store);
+    let open: Vec<_> = friend.finish().collect();
+    assert_eq!(
+        open.contains(&key),
+        !matches!(seen, Ok(Event::Delivered(_)))
+    );
+    seen
+}
+
+#[test]
+fn a_text_stays_pending_until_its_receipt_was_read() {
+    let blocked = receipt_before(|s| assert!(s.send("next".into(), soon(), &mut Store).is_err()));
+    assert!(matches!(blocked, Ok(Event::Delivered(_))));
+    let expired = receipt_before(|s| assert!(s.readable_now().is_err()));
+    assert!(matches!(expired, Ok(Event::Delivered(_))));
+    let lost = receipt_before(|s| s.link.take().unwrap().interrupt_relay());
+    assert!(matches!(lost, Err(ReceiveError::Closed(_))));
+    let kept = receipt_before(|s| drop(s.link.take()));
+    assert!(matches!(kept, Ok(Event::Delivered(_))));
+}
+
+/// The friend's file is published and confirmed, then my own text is overdue.
+fn file_before(end: fn(&mut Session)) -> Result<Event, ReceiveError<()>> {
+    let (mut mine, mut friend, line) = both();
+    let next = |s: &mut Session| match s.next_event(soon(), &mut Store) {
+        Ok(Event::File(e)) => e,
+        other => panic!("{other:?}"),
+    };
+    let theirs = friend
+        .offer_file(FileName::new("a").unwrap(), 0, soon())
+        .unwrap();
+    let FileEvent::Offered { file, .. } = next(&mut mine) else {
+        panic!()
+    };
+    mine.accept_file(file, soon()).unwrap();
+    assert!(matches!(next(&mut friend), FileEvent::Accepted(_)));
+    friend.end_file(theirs, soon()).unwrap();
+    assert!(matches!(next(&mut mine), FileEvent::Complete { .. }));
+    line.hold.store(true, SeqCst);
+    mine.confirm_file(file, Duration::from_secs(2), || Ok(()))
+        .unwrap();
+    overdue(&mut mine);
+    end(&mut mine);
+    assert_eq!(mine.finish().map(|k| k.message).collect::<Vec<_>>(), [41]);
+    friend.next_event(soon(), &mut Store)
+}
+
+#[test]
+fn a_recent_file_receipt_can_drain_but_a_lost_receipt_never_confirms() {
+    let expired = file_before(|s| assert!(s.readable_now().is_err()));
+    assert!(matches!(expired, Ok(Event::File(FileEvent::Saved(_)))));
+    let blocked = file_before(|s| assert!(s.next_event(soon(), &mut Store).is_err()));
+    assert!(matches!(blocked, Ok(Event::File(FileEvent::Saved(_)))));
+    let stale = file_before(|s| {
+        s.pending.last_receipt = Some(Instant::now() - crate::RECEIPT_DRAIN);
+        assert!(s.readable_now().is_err());
+    });
+    assert!(matches!(stale, Err(ReceiveError::Closed(_))));
+    let lost = file_before(|s| s.link.take().unwrap().interrupt_relay());
+    assert!(matches!(lost, Err(ReceiveError::Closed(_))));
+    let kept = file_before(|s| drop(s.link.take()));
+    assert!(matches!(kept, Ok(Event::File(FileEvent::Saved(_)))));
+}

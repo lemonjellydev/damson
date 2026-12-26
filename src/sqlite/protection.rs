@@ -61,29 +61,68 @@ impl EncryptedRecords {
         })
     }
 
-    // Drafts have no message position. Bind each to its purpose, profile
+    // Drafts and queues have no message position. Bind each to its purpose, profile
     // and conversation so moving a sealed value to another row fails.
-    fn draft_binding(&self, peer: &Tag) -> Aad<Vec<u8>> {
-        let mut bytes = b"damson/draft/v1".to_vec();
+    fn auxiliary_binding(&self, purpose: &[u8], peer: &Tag) -> Aad<Vec<u8>> {
+        let mut bytes = purpose.to_vec();
         bytes.extend_from_slice(&self.profile);
         bytes.extend_from_slice(peer);
         Aad::from(bytes)
     }
 
     pub(super) fn seal_draft(&self, peer: &Tag, text: &str) -> Result<Vec<u8>, ProtectionError> {
-        let mut record = vec![0; PREFIX];
+        self.seal_auxiliary(b"damson/draft/v1", peer, text.as_bytes())
+    }
+
+    pub(super) fn seal_auxiliary(
+        &self,
+        purpose: &[u8],
+        peer: &Tag,
+        data: &[u8],
+    ) -> Result<Vec<u8>, ProtectionError> {
+        let mut record = Zeroizing::new(vec![0; PREFIX]);
         record[0] = VERSION;
-        record.extend_from_slice(text.as_bytes());
+        record.extend_from_slice(data);
         let (nonce, tag) = self
             .cipher
-            .seal_in_place_separate_tag(self.draft_binding(peer), &mut record[PREFIX..])
+            .seal_in_place_separate_tag(
+                self.auxiliary_binding(purpose, peer),
+                &mut record[PREFIX..],
+            )
             .map_err(|_| Unavailable)?;
         record[1..PREFIX].copy_from_slice(nonce.as_ref());
         record.extend_from_slice(tag.as_ref());
-        Ok(record)
+        Ok(std::mem::take(&mut *record))
+    }
+
+    pub(super) fn association(&self, secret: &[u8; 32]) -> Tag {
+        let mut binding = hmac::Context::with_key(&self.index);
+        binding.update(b"damson/outbox/association/v1");
+        binding.update(secret);
+        binding
+            .sign()
+            .as_ref()
+            .try_into()
+            .expect("SHA256 tag length")
     }
 
     pub(super) fn open_draft(&self, peer: &Tag, sealed: &[u8]) -> Result<String, super::Error> {
+        let bytes = self.open_auxiliary(b"damson/draft/v1", peer, sealed)?;
+        std::str::from_utf8(&bytes)
+            .map(str::to_owned)
+            .map_err(|_| super::Error::DamagedRecord)
+    }
+
+    pub(super) fn authentication_size() -> usize {
+        AES_256_GCM_SIV.tag_len()
+    }
+
+    pub(super) fn open_auxiliary(
+        &self,
+        purpose: &[u8],
+        peer: &Tag,
+        sealed: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, super::Error> {
         use super::Error::DamagedRecord;
         let overhead = PREFIX + AES_256_GCM_SIV.tag_len();
         if !(overhead + 1..=overhead + MAX_STORED_TEXT).contains(&sealed.len())
@@ -94,13 +133,13 @@ impl EncryptedRecords {
         let nonce =
             Nonce::try_assume_unique_for_key(&sealed[1..PREFIX]).map_err(|_| DamagedRecord)?;
         let mut bytes = Zeroizing::new(sealed[PREFIX..].to_vec());
-        let text = self
+        let len = self
             .cipher
-            .open_in_place(nonce, self.draft_binding(peer), &mut bytes)
-            .map_err(|_| DamagedRecord)?;
-        std::str::from_utf8(text)
-            .map(str::to_owned)
-            .map_err(|_| DamagedRecord)
+            .open_in_place(nonce, self.auxiliary_binding(purpose, peer), &mut bytes)
+            .map_err(|_| DamagedRecord)?
+            .len();
+        bytes.truncate(len);
+        Ok(bytes)
     }
 
     fn binding(&self, position: i64) -> Result<Aad<[u8; 41]>, ProtectionError> {
@@ -147,6 +186,15 @@ impl RecordProtection for EncryptedRecords {
 
     fn key_tag(&self, key: Key) -> Result<Tag, ProtectionError> {
         Ok(tag(&self.index, &identity(key)))
+    }
+
+    fn acknowledge(
+        &self,
+        key: MessageKey,
+        position: i64,
+        sealed: &[u8],
+    ) -> Result<Option<Vec<u8>>, super::Error> {
+        self.remove_queued(key, position, sealed)
     }
 
     fn seal(&self, position: i64, entry: &Entry) -> Result<Vec<u8>, ProtectionError> {

@@ -1,0 +1,682 @@
+use super::*;
+use crate::link::{Ask, Body, Delivery, Tell, Ticket};
+use crate::runtime::{Output, Talk, Worker};
+use damson_core::history::{History, Key};
+use damson_transport::{Event, Role, Session};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::sync::mpsc::{Receiver, sync_channel};
+
+struct Profiles {
+    root: PathBuf,
+    account: Id,
+    dir: PathBuf,
+    secret: Secret,
+    remote: Identity,
+    out: Output,
+}
+fn until() -> Instant {
+    Instant::now() + Duration::from_secs(5)
+}
+fn send(ticket: u64, text: &str) -> Ask {
+    Ask::Send {
+        chat: ChatId(0),
+        ticket: Ticket(ticket),
+        text: text.into(),
+    }
+}
+impl Profiles {
+    fn new() -> (Self, Book, Receiver<Tell>) {
+        let (root, account, dir, secret, mut book) = profile_with_friend();
+        let signing = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
+            .unwrap()
+            .to_pkcs8v1()
+            .unwrap();
+        let remote = Identity::from_pkcs8(signing.as_ref(), "Receiver").unwrap();
+        book.friends[0].public = remote.public_key().to_vec();
+        let (events, rx) = sync_channel(128);
+        let out = Output {
+            events,
+            wake: Box::new(|| {}),
+        };
+        (
+            Self {
+                root,
+                account,
+                dir,
+                secret,
+                remote,
+                out,
+            },
+            book,
+            rx,
+        )
+    }
+    fn open(&self, first: Option<Book>) -> Worker<'_> {
+        let create = first.is_some();
+        let book =
+            first.unwrap_or_else(|| read_book(&self.dir, &self.account, &self.secret).unwrap());
+        let profile = Opened::start(
+            self.account,
+            self.dir.clone(),
+            lock(&self.dir).unwrap(),
+            self.secret.clone(),
+            book,
+            create,
+        )
+        .unwrap();
+        let mut worker = Worker::new(profile, &self.root, &self.out);
+        worker.online = false;
+        worker
+    }
+    fn connect(&self, worker: &mut Worker<'_>) -> Session {
+        let friend = worker.profile.friend(ChatId(0));
+        let peer = friend.peer;
+        let route = friend.route.clone();
+        assert!(worker.talks[0].session.is_none());
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client =
+            TcpStream::connect_timeout(&listener.local_addr().unwrap(), Duration::from_secs(2))
+                .unwrap();
+        let server = listener.accept().unwrap().0;
+        let me = &worker.profile.identity;
+        let public = self.remote.public_key();
+        let (own, other) = std::thread::scope(|scope| {
+            let job = scope.spawn(|| {
+                Session::reconnect(client, Role::Client, me, peer, public, &route, until()).unwrap()
+            });
+            let other = Session::reconnect(
+                server,
+                Role::Server,
+                &self.remote,
+                PeerId(7),
+                me.public_key(),
+                &route,
+                until(),
+            )
+            .unwrap();
+            (job.join().unwrap(), other)
+        });
+        worker.talks[0].session = Some(own);
+        worker.online = true;
+
+        other
+    }
+}
+
+#[test]
+fn offline_text_survives_restart_and_a_lost_receipt_without_duplicates() {
+    let (pair, book, rx) = Profiles::new();
+    let chat = ChatId(0);
+    let peer = book.friends[0].peer;
+    let route = book.friends[0].route.clone();
+    let mut worker = pair.open(Some(book));
+    worker.command(send(1, "first"));
+    worker.command(send(2, "second"));
+    let keys = worker.profile.history.pending(peer, &route).unwrap();
+    assert_eq!(keys.len(), 2);
+    let count = |state| {
+        rx.try_iter().filter(|e| {
+                matches!(e, Tell::Row { row, .. } if matches!(row.body, Body::Mine(_, status) if status == state))
+            }).count()
+    };
+    assert_eq!(count(Delivery::Queued), 2);
+    worker
+        .profile
+        .history
+        .save_draft(peer, "newer draft")
+        .unwrap();
+    worker.profile.close().unwrap();
+    drop(worker);
+
+    let mut other_store = Store::create(
+        &pair.root.join("other"),
+        EncryptedRecords::new(&random().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let mut worker = pair.open(None);
+    let mut other = pair.connect(&mut worker);
+    // A different conversation must never accept this outbox item.
+    let item = worker
+        .profile
+        .history
+        .queued_text(keys[0], &route)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        other.send_queued(item, until()).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    worker.poll();
+    assert_eq!(worker.talks[0].sending, Some(keys[0]));
+    let first = other.next_event(until(), &mut other_store).unwrap();
+    assert!(
+        matches!(first, Event::Received { key, is_new: true } if key.message == keys[0].message)
+    );
+    // Disconnect while the peer's receipt is waiting in the socket.
+    worker.command(Ask::GoOffline);
+    assert!(worker.talks[0].session.is_none());
+    assert_eq!(worker.profile.history.pending(peer, &route).unwrap(), keys);
+    assert!(
+        worker
+            .profile
+            .history
+            .find(Key::Outgoing(keys[0]))
+            .unwrap()
+            .unwrap()
+            .confirmation
+            .is_none()
+    );
+    assert_eq!(count(Delivery::Delivered), 0);
+    drop(other);
+    drop(worker);
+    let mut worker = pair.open(None);
+    let mut other = pair.connect(&mut worker);
+    // Keep a second friend's reconnect due throughout the first send.
+    let mut second = friend(19);
+    second.bond = Some(Bond::Friend);
+    worker.profile.book.friends.push(second);
+    worker.talks.push(Talk::new());
+    let due = worker.talks[1].retry;
+    for (i, key) in keys.iter().enumerate() {
+        worker.poll();
+        assert_eq!(worker.talks[0].sending, Some(*key));
+        let event = other.next_event(until(), &mut other_store).unwrap();
+        let Event::Received { key: got, is_new } = event else {
+            panic!("expected text")
+        };
+        assert_eq!(got.message, key.message);
+        assert_eq!(is_new, i == 1);
+        let limit = until();
+        if i == 0 {
+            // Both the receipt and another queued text are ready. Neither
+            // should prevent the worker from visiting the second friend.
+            assert!(
+                worker.talks[0]
+                    .session
+                    .as_mut()
+                    .unwrap()
+                    .wait_readable(limit)
+                    .unwrap()
+            );
+            worker.poll();
+            assert!(
+                worker.talks[1].retry > due,
+                "reconnect starved by queued delivery"
+            );
+        }
+        while worker.talks[0].sending == Some(*key) {
+            worker.poll();
+            assert!(Instant::now() < limit);
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            worker
+                .profile
+                .history
+                .find(Key::Outgoing(*key))
+                .unwrap()
+                .unwrap()
+                .confirmation,
+            Some(*key)
+        );
+    }
+    assert_eq!(count(Delivery::Delivered), 2);
+    let rows = other_store.page(PeerId(7), None).unwrap().entries;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].as_ref().unwrap().text(), Some("first"));
+    assert_eq!(rows[1].as_ref().unwrap().text(), Some("second"));
+    drop(other);
+    drop(other_store);
+    drop(worker);
+    let mut worker = pair.open(None);
+    assert!(worker.talks[0].queued.is_empty());
+    assert_eq!(
+        worker.profile.history.draft(peer).unwrap().as_deref(),
+        Some("newer draft")
+    );
+    worker.command(send(3, "stay here"));
+    let former = worker.profile.friend(chat).route.clone();
+    worker.command(Ask::Manage {
+        chat,
+        ticket: Ticket(4),
+        change: Management::Block,
+    });
+    assert!(worker.talks[0].queued.is_empty());
+    drop(worker);
+    let worker = pair.open(None);
+    assert!(worker.talks[0].queued.is_empty());
+    assert!(worker.profile.friend(chat).bond == Some(Bond::Blocked));
+    assert!(
+        worker
+            .profile
+            .history
+            .pending(peer, &former)
+            .unwrap()
+            .is_empty()
+    );
+    drop(worker);
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
+fn a_repeatedly_interrupted_send_waits_while_the_connection_stays_usable() {
+    let (pair, book, _rx) = Profiles::new();
+    let mut worker = pair.open(Some(book));
+    worker.command(send(1, "hello"));
+    let key = worker.talks[0].queued[0];
+    for delay in [0, 5, 10, 20, 40, 80, 80] {
+        let other = pair.connect(&mut worker);
+        worker.poll();
+        assert_eq!(worker.talks[0].sending, Some(key));
+        drop(other);
+        let before = Instant::now();
+        let end = until();
+        while worker.talks[0].session.is_some() {
+            worker.poll();
+            assert!(Instant::now() < end);
+            std::thread::yield_now();
+        }
+        let talk = &mut worker.talks[0];
+        let retry = talk.retry_text.as_mut().unwrap();
+        let wait = Duration::from_secs(delay);
+        assert!(retry.after >= before + wait && retry.after <= Instant::now() + wait);
+        assert_eq!(talk.queued.len(), 1);
+        retry.after = Instant::now();
+    }
+    worker.talks[0].retry_text.as_mut().unwrap().after = until();
+    let mut other = pair.connect(&mut worker);
+    worker.poll();
+    assert!(worker.talks[0].sending.is_none());
+    let mut store = Store::create(
+        &pair.root.join("other"),
+        EncryptedRecords::new(&random().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let incoming = other.send("reply".into(), until(), &mut store).unwrap();
+    assert!(
+        worker.talks[0]
+            .session
+            .as_mut()
+            .unwrap()
+            .wait_readable(until())
+            .unwrap()
+    );
+    worker.poll();
+    assert!(matches!(other.next_event(until(),&mut store),Ok(Event::Delivered(k)) if k==incoming));
+    assert!(worker.talks[0].sending.is_none());
+    worker.command(Ask::Reconnect(ChatId(0)));
+    worker.poll();
+    assert_eq!(worker.talks[0].sending, Some(key));
+    assert!(matches!(
+        other.next_event(until(), &mut store),
+        Ok(Event::Received { is_new: true, .. })
+    ));
+    let end = until();
+    while worker.talks[0].sending.is_some() {
+        worker.poll();
+        assert!(Instant::now() < end);
+    }
+    assert!(worker.talks[0].retry_text.is_none() && worker.talks[0].queued.is_empty());
+    drop((other, worker, store));
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
+fn a_second_queued_text_cannot_overtake_a_receipt_or_use_an_expired_session() {
+    let (pair, book, _rx) = Profiles::new();
+    let route = book.friends[0].route.clone();
+    let mut worker = pair.open(Some(book));
+    worker.command(send(1, "first"));
+    worker.command(send(2, "second"));
+    let second = worker.talks[0].queued[1];
+    let other = pair.connect(&mut worker);
+    worker.poll();
+    let session = worker.talks[0].session.as_mut().unwrap();
+    for (limit, error) in [
+        (until(), std::io::ErrorKind::WouldBlock),
+        (Instant::now(), std::io::ErrorKind::TimedOut),
+    ] {
+        let item = worker
+            .profile
+            .history
+            .queued_text(second, &route)
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.send_queued(item, limit).unwrap_err().kind(), error);
+    }
+    assert!(session.readable_now().is_err());
+    drop((other, worker));
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
+fn an_uncertain_contact_change_leaves_the_previous_queue_recoverable() {
+    let (pair, book, _rx) = Profiles::new();
+    let mut worker = pair.open(Some(book));
+    let chat = ChatId(0);
+    worker.command(send(1, "keep this"));
+    let key = worker.talks[0].queued[0];
+    let former = worker.profile.friend(chat).route.clone();
+    worker.profile.close().unwrap();
+
+    // A replacement may be visible even when the directory sync failed.
+    // If the previous book returns on restart it still owns its queue.
+    worker.profile.book.friends[0].route = Zeroizing::new(random().unwrap());
+    worker.retire_queue(chat, false);
+    worker.reload_queue(0);
+    assert!(worker.talks[0].queued.is_empty());
+    assert_eq!(
+        worker
+            .profile
+            .history
+            .pending(key.recipient, &former)
+            .unwrap(),
+        [key]
+    );
+    drop(worker);
+
+    let worker = pair.open(None);
+    assert_eq!(worker.talks[0].queued, [key]);
+    drop(worker);
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
+fn a_paused_queue_recovers_without_a_connection() {
+    use crate::link::Problem;
+    use crate::runtime::Queue;
+    let (pair, book, rx) = Profiles::new();
+    let mut worker = pair.open(Some(book));
+    worker.command(send(1, "first"));
+    for online in [false, true] {
+        worker.online = online;
+        worker.talks[0].retry = until() + Duration::from_secs(60);
+        worker.talks[0].queue = Queue::Retry(until(), Problem::StorageBusy);
+        assert!(worker.poll() <= Duration::from_secs(1));
+        assert!(matches!(worker.talks[0].queue, Queue::Retry(..)));
+        worker.talks[0].queue = Queue::Retry(Instant::now(), Problem::StorageBusy);
+        rx.try_iter().for_each(drop);
+        worker.poll();
+        assert!(matches!(worker.talks[0].queue, Queue::Ready));
+        assert!(
+            rx.try_iter()
+                .any(|t| matches!(t, Tell::OutboxPaused { why: None, .. }))
+        );
+    }
+    assert_eq!(worker.talks[0].queued.len(), 1);
+    drop(worker);
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+fn shown(rx: &Receiver<Tell>) -> Vec<(String, Delivery)> {
+    let row = |t| match t {
+        Tell::Row { row, .. } => match row.body {
+            Body::Mine(text, state) => Some((text, state)),
+            _ => None,
+        },
+        _ => None,
+    };
+    rx.try_iter().filter_map(row).collect()
+}
+
+#[test]
+fn dispatch_requires_a_friend_online_and_a_readable_outbox() {
+    use crate::link::Problem;
+    use crate::runtime::{Check, Queue};
+    let (pair, book, rx) = Profiles::new();
+    let mut worker = pair.open(Some(book));
+    worker.command(send(1, "first"));
+    let key = worker.talks[0].queued[0];
+    let _other = pair.connect(&mut worker);
+    let state = |queue| Queue::Retry(queue, Problem::StorageBusy);
+    let block: [fn(&mut Worker); 4] = [
+        |w| w.online = false,
+        |w| w.profile.book.friends[0].bond = Some(Bond::Removed),
+        |w| w.talks[0].queue = Queue::Paused(Problem::DamagedRecord),
+        |w| {
+            let key = Key::Outgoing(w.talks[0].queued[0]);
+            let why = Problem::StorageBusy;
+            w.talks[0].checking = Some(Check::new(key, Ticket(2), "x".into(), why));
+        },
+    ];
+    for block in block {
+        block(&mut worker);
+        assert!(!worker.dispatch(0) && worker.talks[0].sending.is_none());
+        worker.online = true;
+        worker.profile.book.friends[0].bond = Some(Bond::Friend);
+        worker.talks[0].queue = Queue::Ready;
+        worker.talks[0].checking = None;
+    }
+    worker.profile.book.friends[0].bond = Some(Bond::Removed);
+    worker.command(send(3, "nobody is there"));
+    assert_eq!(worker.talks[0].queued, [key]);
+    worker.profile.book.friends[0].bond = Some(Bond::Friend);
+    worker.talks[0].queue = state(until());
+    assert!(!worker.dispatch(0));
+    worker.talks[0].queue = Queue::Ready;
+    assert_eq!(shown(&rx), [("first".into(), Delivery::Queued)]);
+    assert!(worker.dispatch(0) && worker.talks[0].sending == Some(key));
+    assert_eq!(shown(&rx), [("first".into(), Delivery::Sending)]);
+    worker.command(send(2, "second"));
+    assert_eq!(shown(&rx), [("second".into(), Delivery::Queued)]);
+    drop(worker);
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
+fn a_failed_attempt_ends_the_connection_and_stays_queued() {
+    let (pair, book, rx) = Profiles::new();
+    let route = book.friends[0].route.clone();
+    let mut worker = pair.open(Some(book));
+    worker.command(send(1, "first"));
+    let key = worker.talks[0].queued[0];
+    let _other = pair.connect(&mut worker);
+    let item = worker.profile.history.queued_text(key, &route);
+    let session = worker.talks[0].session.as_mut().unwrap();
+    // This closes the connection, which the worker doesn't know yet.
+    let item = item.unwrap().unwrap();
+    assert!(session.send_queued(item, Instant::now()).is_err());
+    rx.try_iter().for_each(drop);
+    worker.dispatch(0);
+    let talk = &worker.talks[0];
+    assert!(talk.session.is_none() && talk.sending.is_none() && talk.retry_text.is_some());
+    assert_eq!(talk.queued, [key]);
+    assert!(
+        shown(&rx)
+            .iter()
+            .all(|(_, state)| *state == Delivery::Queued)
+    );
+    drop(worker);
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
+fn a_reconciled_save_still_reaches_the_recipient() {
+    use crate::link::Problem;
+    use crate::runtime::Check;
+    let (pair, book, rx) = Profiles::new();
+    let (peer, route) = (book.friends[0].peer, book.friends[0].route.clone());
+    let mut worker = pair.open(Some(book));
+    let key = damson_core::MessageKey {
+        recipient: peer,
+        message: 5,
+    };
+    assert!(
+        worker
+            .profile
+            .history
+            .enqueue(key, "first", &route)
+            .unwrap()
+    );
+    let (ticket, why) = (Ticket(1), Problem::StorageBusy);
+    worker.talks[0].checking = Some(Check::new(Key::Outgoing(key), ticket, "first".into(), why));
+    let mut other = pair.connect(&mut worker);
+    worker.poll();
+    assert!(rx.try_iter().any(|t| matches!(
+        t,
+        Tell::Saved {
+            ticket: Ticket(1),
+            ..
+        }
+    )));
+    assert_eq!(worker.talks[0].sending, Some(key));
+    let cipher = EncryptedRecords::new(&random().unwrap()).unwrap();
+    let mut store = Store::create(&pair.root.join("other"), cipher).unwrap();
+    let Event::Received {
+        key: got,
+        is_new: true,
+    } = other.next_event(until(), &mut store).unwrap()
+    else {
+        panic!("expected a new message")
+    };
+    assert_eq!(got.message, key.message);
+    assert_eq!(
+        store.find(Key::Incoming(got)).unwrap().unwrap().text(),
+        Some("first")
+    );
+    let limit = until();
+    while worker.talks[0].sending.is_some() {
+        worker.poll();
+        assert!(Instant::now() < limit);
+        std::thread::yield_now();
+    }
+    assert!(worker.talks[0].queued.is_empty());
+    assert!(shown(&rx).contains(&("first".into(), Delivery::Delivered)));
+    drop((worker, store));
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
+fn incoming_traffic_cannot_hold_back_a_queued_text() {
+    let (pair, book, _rx) = Profiles::new();
+    let mut worker = pair.open(Some(book));
+    worker.command(send(1, "first"));
+    let mut other = pair.connect(&mut worker);
+    let cipher = EncryptedRecords::new(&random().unwrap()).unwrap();
+    let mut store = Store::create(&pair.root.join("other"), cipher).unwrap();
+    other.send("hello".into(), until(), &mut store).unwrap();
+    let session = worker.talks[0].session.as_mut().unwrap();
+    assert!(session.wait_readable(until()).unwrap());
+    let before = worker.talks[0].last;
+    worker.poll();
+    assert!(worker.talks[0].last > before, "nothing came in");
+    assert!(worker.talks[0].sending.is_some());
+    drop((worker, store));
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
+fn a_retired_permission_is_noticed_before_sending() {
+    let (pair, book, rx) = Profiles::new();
+    let peer = book.friends[0].peer;
+    let mut worker = pair.open(Some(book));
+    worker.command(send(1, "first"));
+    let _other = pair.connect(&mut worker);
+    worker.profile.history.discard_outbox(peer).unwrap();
+    rx.try_iter().for_each(drop);
+    assert!(!worker.dispatch(0));
+    assert!(worker.talks[0].queued.is_empty() && worker.talks[0].sending.is_none());
+    assert_eq!(shown(&rx), [("first".into(), Delivery::Unconfirmed)]);
+    drop(worker);
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
+fn pairing_again_ends_the_earlier_queue_on_disk() {
+    use damson_transport::pairing::{Code, Invitation};
+    let (pair, book, rx) = Profiles::new();
+    let (peer, old) = (book.friends[0].peer, book.friends[0].route.clone());
+    let mut worker = pair.open(Some(book));
+    worker.command(send(1, "first"));
+    let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut invitation = Invitation::create(&pair.remote, &socket).unwrap();
+    let code = Code::parse(&invitation.code().unwrap()).unwrap();
+    let me = worker.profile.identity.clone();
+    let job = std::thread::spawn(move || {
+        let request = code.send_request(&me, until()).unwrap();
+        request.decision(until()).unwrap().unwrap()
+    });
+    let stream = socket.accept().unwrap().0;
+    let id = invitation.receive(stream, until()).unwrap();
+    let other = invitation.approve(id, until()).unwrap();
+    let contact = job.join().unwrap();
+    let job = std::thread::spawn(move || other.start_chat(PeerId(7), until()).unwrap());
+    rx.try_iter().for_each(drop);
+    assert_eq!(worker.connect(contact, None), Ok(ChatId(0)));
+    let _other = job.join().unwrap();
+    assert!(worker.talks[0].queued.is_empty());
+    assert_eq!(shown(&rx), [("first".into(), Delivery::Unconfirmed)]);
+    // Also the stored one, or a damaged queue would outlive the friendship.
+    assert!(
+        worker
+            .profile
+            .history
+            .pending(peer, &old)
+            .unwrap()
+            .is_empty()
+    );
+    drop(worker);
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
+fn a_paused_chat_refuses_texts_until_the_queue_can_be_read_again() {
+    use crate::link::Problem;
+    use crate::runtime::Queue;
+    let (pair, book, rx) = Profiles::new();
+    let chat = ChatId(0);
+    let mut worker = pair.open(Some(book));
+    worker.command(send(1, "first"));
+    worker.online = true;
+    for look in [Ask::Open(chat), Ask::Reconnect(chat)] {
+        worker.talks[0].queue = Queue::Paused(Problem::DamagedRecord);
+        worker.command(send(2, "second"));
+        assert!(rx.try_iter().any(|t| matches!(
+            t,
+            Tell::Refused {
+                ticket: Ticket(2),
+                why: Problem::DamagedRecord,
+                ..
+            }
+        )));
+        assert_eq!(worker.talks[0].queued.len(), 1);
+        worker.command(look);
+        assert!(matches!(worker.talks[0].queue, Queue::Ready));
+    }
+    drop(worker);
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
+fn only_a_lost_connection_delays_a_text_and_only_that_text() {
+    let (pair, book, _rx) = Profiles::new();
+    let peer = book.friends[0].peer;
+    let mut worker = pair.open(Some(book));
+    worker.command(send(1, "first"));
+    let _first = pair.connect(&mut worker);
+    assert!(worker.dispatch(0));
+    worker.command(Ask::GoOffline);
+    assert!(worker.talks[0].retry_text.is_none());
+    for _ in 0..2 {
+        let _other = pair.connect(&mut worker);
+        assert!(worker.dispatch(0));
+        worker.disconnect(0);
+    }
+    let _other = pair.connect(&mut worker);
+    assert!(!worker.dispatch(0), "the second loss has to wait");
+    worker.profile.history.discard_outbox(peer).unwrap();
+    worker.command(send(2, "second"));
+    assert!(worker.talks[0].retry_text.is_some());
+    assert_eq!(
+        worker.talks[0].sending,
+        worker.talks[0].queued.front().copied()
+    );
+    assert!(worker.talks[0].sending.is_some());
+    worker.disconnect(0);
+    // The second text has lost only one attempt. It can retry immediately.
+    assert!(worker.talks[0].retry_text.as_ref().unwrap().after <= Instant::now());
+    let _reopened = pair.connect(&mut worker);
+    assert!(worker.dispatch(0));
+    drop(worker);
+    fs::remove_dir_all(pair.root).unwrap();
+}

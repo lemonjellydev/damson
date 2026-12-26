@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Trouble {
     Sending(Problem),
+    Outbox(Problem),
     /// A message of the friend couldn't be saved.
     Receiving(Problem),
     /// My unsent text is only in the window.
@@ -134,6 +135,7 @@ pub struct Talk {
     /// Why the last text wasn't sent.
     refused: Option<Problem>,
     not_received: Option<Problem>,
+    pub paused: Option<Problem>,
     /// Why messages can't be shown.
     no_history: Option<Problem>,
     /// My value, which the friend enters on their side. Empty until core sends it.
@@ -176,6 +178,7 @@ impl Talk {
     /// The friendship is over. What belonged to its connection doesn't matter anymore.
     fn part(&mut self) {
         (self.refused, self.not_received) = (None, None);
+        self.paused = None;
         (self.parcel, self.offer) = (None, None);
         self.compared = Compared::Idle;
         self.value.clear();
@@ -186,6 +189,7 @@ impl Talk {
         let refused = self.refused.map(Trouble::Sending);
         refused
             .or(self.not_received.map(Trouble::Receiving))
+            .or(self.paused.map(Trouble::Outbox))
             .or(self.stored_trouble())
     }
 
@@ -1049,6 +1053,10 @@ impl Talks {
                     }
                     change.kept = Some(chat);
                 }
+            }
+            Tell::OutboxPaused { chat, why } => {
+                change.talk = Some(chat);
+                self.talk(chat).paused = why;
             }
             Tell::NoHistory { chat, why } => {
                 change.talk = Some(chat);

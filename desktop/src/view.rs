@@ -179,9 +179,16 @@ pub fn lines(rows: &[Row], now: i64, zone: &impl TimeZone) -> Vec<Line> {
             }
         };
         let (mark, note) = match delivery {
+            Some(Delivery::Queued) => {
+                let more = matches!(
+                    rows.get(i + 1).map(|r| &r.body),
+                    Some(Body::Mine(_, Delivery::Queued))
+                );
+                ("queued", if more { "" } else { "Queued" })
+            }
             Some(Delivery::Sending) => ("sending", ""),
             Some(Delivery::Delivered) if newest == Some(i) => ("delivered", ""),
-            Some(Delivery::Unconfirmed) => ("", "Not confirmed. It may have arrived."),
+            Some(Delivery::Unconfirmed) => ("", "Not confirmed."),
             Some(Delivery::Mismatched) => {
                 ("", "Not confirmed. The saved confirmation doesn't match.")
             }
@@ -237,7 +244,7 @@ fn file(mine: bool, name: &FileName, size: u64, state: &FileState) -> Line {
         FileState::Stopped(None) => detail = format!("{whole}, stopped"),
         FileState::Stopped(Some(why)) => {
             detail = format!("{whole}, stopped");
-            note = file_problem(*why).into();
+            note = transfer_outcome(*why).into();
         }
         FileState::Unconfirmed(why) => {
             note = if mine {
@@ -246,7 +253,7 @@ fn file(mine: bool, name: &FileName, size: u64, state: &FileState) -> Line {
                 "Not confirmed. It may be in your folder.".into()
             };
             if let Some(why) = why {
-                note = format!("Not confirmed. {}", file_problem(*why));
+                note = format!("Not confirmed. {}", transfer_outcome(*why));
             }
         }
     }
@@ -313,6 +320,14 @@ fn bytes(size: u64, whole: u64) -> String {
         format!("{}.{} {name}", tenths / 10, tenths % 10)
     } else {
         format!("{} {name}", (size + unit / 2) / unit)
+    }
+}
+
+// A file row can outlive the connection that carried it.
+fn transfer_outcome(problem: FileProblem) -> &'static str {
+    match problem {
+        FileProblem::NotConnected => "The connection ended.",
+        other => file_problem(other),
     }
 }
 
@@ -446,6 +461,7 @@ pub fn asked(at: i64, zone: &impl TimeZone) -> String {
 fn why(problem: Problem) -> &'static str {
     match problem {
         Problem::NotConnected => "There is no connection.",
+        Problem::OutboxFull => "The queue is full. Wait for a message to be delivered.",
         Problem::Empty => "Enter some text first.",
         Problem::TooLong => "The text is too long. Please split it.",
         Problem::DiskFull => "The disk is full.",
@@ -511,6 +527,19 @@ pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) ->
             };
             return say("Not sent", &detail, "");
         }
+        Some(Trouble::Outbox(problem)) => {
+            let detail = match problem {
+                Problem::DamagedRecord => "A queued text can't be read.",
+                Problem::StorageBusy => "Storage is busy. Retrying.",
+                _ => why(problem),
+            };
+            let action = if connection == Connection::Offline {
+                GO_ONLINE
+            } else {
+                TRY_NOW
+            };
+            return say("Delivery paused", detail, action);
+        }
         Some(Trouble::Receiving(problem)) => {
             let headline = "A message can't be received";
             let detail = format!("{} It isn't confirmed to {}.", why(problem), chat.name);
@@ -553,10 +582,14 @@ pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) ->
     }
     match (connection, chat.presence) {
         (Connection::Offline, _) => {
-            return say("You are offline", "You can keep writing.", GO_ONLINE);
+            return say(
+                "You are offline",
+                "Texts wait here until you both connect.",
+                GO_ONLINE,
+            );
         }
         (Connection::Online, Presence::Reconnecting) => {
-            let detail = "Trying again. You can keep writing.";
+            let detail = "Queued texts will go out when you reconnect.";
             return say("Connection lost", detail, TRY_NOW);
         }
         _ => {}
@@ -573,9 +606,14 @@ pub fn reachable(broken: bool, connection: Connection, chat: &Chat, talk: &Talk)
     !broken && there && !talk.parting()
 }
 
-/// Whether a text can go out right now.
+/// Texts can wait in the local outbox. Attachments need a live connection.
 pub fn ready(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) -> bool {
-    reachable(broken, connection, chat, talk) && !talk.saving()
+    !broken
+        && chat.bond == Bond::Friend
+        && !talk.parting()
+        && !talk.saving()
+        && (talk.paused.is_none() || talk.parcel.is_some())
+        && (talk.parcel.is_none() || reachable(broken, connection, chat, talk))
 }
 
 pub fn connection(connection: Connection) -> &'static str {
@@ -883,6 +921,11 @@ mod tests {
         assert_eq!(marks[3], "delivered");
         let sending = self::rows(&[(0, mine(Delivery::Sending))]);
         assert_eq!(self::marks(&sending), ["Today", "sending"]);
+        let queued = self::rows(&[(0, mine(Delivery::Queued)), (1, mine(Delivery::Queued))]);
+        let waiting = lines(&queued, NOW, &chrono::Utc);
+        let texts = waiting.iter().filter(|line| line.kind == "text");
+        let shown: Vec<_> = texts.map(|t| (t.mark.as_str(), t.note.as_str())).collect();
+        assert_eq!(shown, [("queued", ""), ("queued", "Queued")]);
     }
 
     #[test]
@@ -1193,15 +1236,62 @@ mod tests {
     }
 
     #[test]
-    fn nothing_goes_out_without_both_connections() {
+    fn reloading_history_cannot_hide_a_paused_outbox() {
+        let mut talks = Talks::default();
+        let friend = chat(1, "Alpha", Presence::Online, None);
+        let id = friend.id;
+        talks.hear(Tell::OutboxPaused {
+            chat: id,
+            why: Some(Problem::DamagedRecord),
+        });
+        talks.hear(Tell::Page {
+            chat: id,
+            rows: Vec::new(),
+            older: false,
+            more: false,
+        });
+        let talk = talks.talk(id);
+        assert!(!ready(false, Connection::Online, &friend, talk));
+        let banner = notice(false, Connection::Online, &friend, talk);
+        assert_eq!(banner.headline, "Delivery paused");
+        assert_eq!(banner.detail, "A queued text can't be read.");
+        assert_eq!(banner.action, TRY_NOW);
+        assert_eq!(
+            notice(false, Connection::Offline, &friend, talk).action,
+            GO_ONLINE
+        );
+        talks.hear(Tell::OutboxPaused {
+            chat: id,
+            why: Some(Problem::StorageBusy),
+        });
+        let busy = notice(false, Connection::Online, &friend, talks.talk(id));
+        assert_eq!(busy.detail, "Storage is busy. Retrying.");
+        talks.hear(Tell::OutboxPaused {
+            chat: id,
+            why: None,
+        });
+        assert!(ready(false, Connection::Online, &friend, talks.talk(id)));
+    }
+
+    #[test]
+    fn offline_text_can_queue_but_files_still_need_both_connections() {
         let mut talks = Talks::default();
         let talk = talks.talk(ChatId(1));
         let mut friend = chat(1, "Alpha", Presence::Online, None);
         assert!(ready(false, Connection::Online, &friend, talk));
         assert!(!ready(true, Connection::Online, &friend, talk));
-        assert!(!ready(false, Connection::Offline, &friend, talk));
+        assert!(ready(false, Connection::Offline, &friend, talk));
+        assert!(!reachable(false, Connection::Offline, &friend, talk));
         friend.presence = Presence::Reconnecting;
+        assert!(ready(false, Connection::Online, &friend, talk));
+        assert!(!reachable(false, Connection::Online, &friend, talk));
+        talks.hear(Tell::Chats(vec![friend.clone()]));
+        assert!(talks.attach(friend.id, "file".into()));
+        let talk = talks.talk(friend.id);
         assert!(!ready(false, Connection::Online, &friend, talk));
+        friend.presence = Presence::Online;
+        assert!(ready(false, Connection::Online, &friend, talk));
+        assert!(!ready(false, Connection::Offline, &friend, talk));
     }
 
     #[test]
@@ -1393,6 +1483,20 @@ mod tests {
                 "2.0 MB, stopped",
                 "2.0 MB, stopped",
                 "",
+                false,
+            ),
+            (
+                FileState::Stopped(Some(FileProblem::NotConnected)),
+                "2.0 MB, stopped",
+                "2.0 MB, stopped",
+                "The connection ended.",
+                false,
+            ),
+            (
+                FileState::Unconfirmed(Some(FileProblem::NotConnected)),
+                "2.0 MB",
+                "2.0 MB",
+                "Not confirmed. The connection ended.",
                 false,
             ),
             (

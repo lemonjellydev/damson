@@ -214,6 +214,7 @@ pub(super) struct Transfers {
     discarding: Option<Writer>,
     offers: std::collections::VecDeque<Instant>,
     sent_offers: std::collections::VecDeque<Instant>,
+    awaiting_reply: bool,
 }
 
 impl Transfers {
@@ -228,6 +229,11 @@ impl Transfers {
     }
     pub fn active(&self) -> bool {
         self.upload.is_some() || self.download.is_some()
+    }
+    // A receipt can wait behind a full window of file data. The timeout
+    // starts once per text and cannot be extended by later file activity.
+    pub(super) fn text_timeout(&self) -> Duration {
+        Duration::from_secs(if self.queued_bytes() { 45 } else { 5 })
     }
     /// A stop can be waiting behind a full window even after its row is terminal.
     /// An unanswered offer cannot have any content in flight.
@@ -333,7 +339,7 @@ impl Transfers {
             receipt.stop(c, Some(FileProblem::NotConnected));
             return Err(());
         };
-        self.sent_offers.push_back(Instant::now());
+        self.awaiting_reply = true;
         self.upload = Some(Upload {
             file,
             receipt,
@@ -342,6 +348,14 @@ impl Transfers {
             written: 0,
         });
         Ok(())
+    }
+
+    // Count from the first reply. A slow offer followed by a fast one can
+    // otherwise fit more offers into the receiver's window than our own.
+    fn count_offer(&mut self) {
+        if std::mem::take(&mut self.awaiting_reply) {
+            self.sent_offers.push_back(Instant::now());
+        }
     }
 
     fn answer(&mut self, c: &mut Context, id: OfferId, answer: FileAnswer) -> ConnectionResult {
@@ -478,6 +492,7 @@ impl Transfers {
                 });
             }
             Accepted(file) => {
+                self.count_offer();
                 let u = self.upload.as_mut().filter(|u| u.file == file).ok_or(())?;
                 if !u.source.as_mut().ok_or(())?.start() {
                     return self.cancel(c, Some(FileProblem::Read));
@@ -529,10 +544,12 @@ impl Transfers {
             }
             Stopped(file) => {
                 if self.canceled.is_some_and(|(id, _)| id == file) {
+                    self.count_offer();
                     self.canceled = None;
                 } else if self.refused.is_some_and(|(id, _)| id == file) {
                     self.refused = None;
                 } else if self.upload.as_ref().is_some_and(|u| u.file == file) {
+                    self.count_offer();
                     self.upload.take().unwrap().receipt.stop(c, None);
                 } else if self.incoming.as_ref().is_some_and(|o| o.file == file) {
                     self.close_offer(c);
@@ -675,6 +692,7 @@ impl Transfers {
     }
 
     fn disconnected(&mut self, c: &mut Context) {
+        self.count_offer();
         if let Some((ticket, _)) = self.selecting.take() {
             c.refused(ticket, FileProblem::NotConnected);
         }
