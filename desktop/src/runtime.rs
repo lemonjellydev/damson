@@ -575,6 +575,7 @@ impl<'a> Worker<'a> {
             Ask::SetVoice { call, voice } => self.set_voice(call, voice),
             Ask::EndCall(id) => self.end_call(id),
             Ask::Invite => self.invite(),
+            Ask::StopInviting => self.stop_inviting(),
             Ask::Revoke => self.revoke(),
             Ask::Join { ticket, code } => self.join(ticket, code),
             Ask::StopJoining { ticket } => self.cancel_join(ticket),

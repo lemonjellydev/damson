@@ -562,6 +562,9 @@ pub enum Ask {
         row: RowId,
     },
     Invite,
+    /// Cancel code creation. `Tell::InvitationCanceled` always follows, even
+    /// if the code was published or creation failed in the meantime.
+    StopInviting,
     Revoke,
     Join {
         ticket: Ticket,
@@ -724,7 +727,7 @@ pub enum Tell {
         offer: OfferId,
     },
     Invitation(Option<Invitation>),
-    /// A deferred code creation ended without publishing a replacement.
+    /// Code creation ended without a code. Also confirms `Ask::StopInviting`.
     InvitationCanceled,
     NoInvitation(Problem),
     Requests(Vec<Request>),

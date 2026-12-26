@@ -261,3 +261,52 @@ fn a_lost_connection_is_not_a_user_request() {
         assert!(!worker.talks[0].requested);
     });
 }
+
+#[test]
+fn creating_a_code_can_be_canceled_and_repeated() {
+    with_routes(Vec::new(), |_, worker, rx| {
+        let creating = |w: &Worker<'_>| w.routes.as_ref().unwrap().creating.is_some();
+        worker.command(Ask::GoOnline);
+        for _ in 0..3 {
+            worker.command(Ask::Invite);
+            assert!(creating(worker));
+            // Creation reports its result without another command.
+            assert!(worker.poll() <= Duration::from_millis(32));
+            worker.command(Ask::StopInviting);
+            assert!(!creating(worker) && worker.offer.is_none());
+            worker.poll();
+            let events: Vec<_> = rx
+                .try_iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        Tell::Invitation(_) | Tell::InvitationCanceled | Tell::NoInvitation(_)
+                    )
+                })
+                .collect();
+            assert!(matches!(events[..], [Tell::InvitationCanceled]));
+        }
+    });
+}
+
+#[test]
+fn a_second_click_passes_its_priority_to_the_next_attempt() {
+    let mut searched = listened_for(1);
+    // A key below every DER-encoded profile key selects the searching role.
+    searched[0].public = vec![0, 1];
+    with_routes(searched, |_, worker, _| {
+        worker.command(Ask::GoOnline);
+        worker.command(Ask::Reconnect(ChatId(0)));
+        worker.poll();
+        // Admission to the directory schedule serves the first click.
+        std::thread::sleep(Duration::from_millis(200));
+        worker.command(Ask::Reconnect(ChatId(0)));
+        let job = worker.talks[0].routed.as_mut().unwrap();
+        // End the attempt without waiting for its deadline.
+        job.original.peer = PeerId(u128::MAX);
+        worker.reconnect(0, Instant::now());
+        assert!(worker.talks[0].routed.is_none() && worker.talks[0].requested);
+        worker.reconnect(0, Instant::now());
+        assert!(worker.talks[0].routed.is_some() && !worker.talks[0].requested);
+    });
+}

@@ -167,6 +167,11 @@ impl App {
         show_scale(self);
         place(self.chat.window(), chat);
         self.chat.window().with_winit_window(finish);
+        // Slint applies the lower limit for the list after this call returns.
+        // Windows would clamp the resize below to the limit still in effect.
+        self.main
+            .window()
+            .with_winit_window(|w| w.set_min_inner_size(None::<winit::dpi::PhysicalSize<u32>>));
         place(self.main.window(), list);
     }
 

@@ -288,6 +288,21 @@ impl Worker<'_> {
         }
     }
     pub(super) fn revoke(&mut self) {
+        if self.end_invitation() {
+            self.out.emit(Tell::InvitationCanceled);
+        }
+    }
+
+    /// The result of creation can already be on its way to the window, so
+    /// confirm the cancellation in every case. The window waits for it.
+    pub(super) fn stop_inviting(&mut self) {
+        self.end_invitation();
+        self.out.emit(Tell::InvitationCanceled);
+    }
+
+    /// Withdraw the current code and end any creation in progress. Returns
+    /// whether a creation had not finished yet.
+    fn end_invitation(&mut self) -> bool {
         if self.offer.take().is_some() {
             self.out.emit(Tell::Requests(Vec::new()));
             self.out.emit(Tell::Invitation(None));
@@ -297,9 +312,7 @@ impl Worker<'_> {
             .as_mut()
             .and_then(|r| r.creating.take())
             .is_some();
-        if std::mem::take(&mut self.commits.create_after_answer) || creating {
-            self.out.emit(Tell::InvitationCanceled);
-        }
+        std::mem::take(&mut self.commits.create_after_answer) || creating
     }
 
     pub(super) fn poll_pairing(&mut self) {

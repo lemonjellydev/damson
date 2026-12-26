@@ -95,7 +95,11 @@ export component AddPage inherits Rectangle {
                 text: Invite.capacity != "" ? Invite.capacity : "Send a code any way you like. It works once.";
                 color: Invite.capacity != "" ? Skin.problem : Skin.dim;
             }
-            if Invite.code == "": HorizontalLayout { alignment: start; TextButton { height: 28px; label: Invite.creating ? "Creating a code…" : "Create Code"; enabled: root.online && !Invite.creating; clicked => { Invite.create(); } } }
+            if Invite.code == "": HorizontalLayout {
+                spacing: 6px; alignment: start;
+                TextButton { height: 28px; label: Invite.creating ? "Creating a code…" : "Create Code"; enabled: root.online && !Invite.creating; clicked => { Invite.create(); } }
+                if Invite.creating: TextButton { height: 28px; label: "Cancel"; enabled: !Invite.stopping-creation; clicked => { Invite.stop-creating(); } }
+            }
             if Invite.code != "": Rectangle {
                 height: code.preferred-height + 16px;
                 border-radius: 4px;

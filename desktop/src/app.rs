@@ -12,7 +12,7 @@ use crate::link::{
     OfferId, Profile, ProfileId, RequestId, RequestMatch, RowId, Tell,
 };
 use crate::runtime::{self, Handle};
-use crate::talks::{Change, Compared, Finding, Joining, Talks, too_long};
+use crate::talks::{Change, Compared, Finding, Inviting, Joining, Talks, too_long};
 use crate::windows::{Drag, Place, Which, center, show_scale};
 use crate::{
     CallItem, ChatItem, ChatWindow, Invite, Line, Lookup, MainWindow, Mine, Options, Person,
@@ -1413,7 +1413,8 @@ impl App {
             invite.set_expires(expires.as_deref().unwrap_or_default().into());
             invite.set_news(news.as_str().into());
             invite.set_alarming(alarming);
-            invite.set_creating(self.talks.inviting);
+            invite.set_creating(self.talks.inviting != Inviting::Idle);
+            invite.set_stopping_creation(self.talks.inviting == Inviting::Stopping);
             invite.set_asked(asked.as_deref().unwrap_or_default().into());
             invite.set_advice(advice.as_deref().unwrap_or_default().into());
             invite.set_doubtful(doubtful);
@@ -1438,6 +1439,12 @@ impl App {
 
     pub fn invite(&mut self) {
         let ask = self.talks.invite();
+        self.ask(ask);
+        self.show_invite();
+    }
+
+    pub fn stop_inviting(&mut self) {
+        let ask = self.talks.stop_inviting();
         self.ask(ask);
         self.show_invite();
     }

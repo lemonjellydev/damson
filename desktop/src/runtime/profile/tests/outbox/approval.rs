@@ -422,6 +422,41 @@ fn an_outbound_request_cannot_undo_a_later_removal() {
 
 #[test]
 fn canceling_a_deferred_invitation_keeps_the_approval_separate() {
+    for stop in [Ask::Revoke, Ask::StopInviting] {
+        cancel_deferred_invitation(stop);
+    }
+}
+
+#[test]
+fn a_code_finished_before_its_cancellation_is_withdrawn() {
+    let (p, b, rx) = Profiles::new();
+    let mut w = p.open(Some(b));
+    w.online = true;
+    w.command(Ask::Invite);
+    assert!(w.offer.is_some());
+    w.command(Ask::StopInviting);
+    assert!(w.offer.is_none());
+    let events: Vec<_> = rx
+        .try_iter()
+        .filter(|e| matches!(e, Tell::Invitation(_) | Tell::InvitationCanceled))
+        .collect();
+    assert!(matches!(
+        events[..],
+        [
+            Tell::Invitation(Some(_)),
+            Tell::Invitation(None),
+            Tell::InvitationCanceled
+        ]
+    ));
+    // The confirmation is also due when nothing is left to cancel.
+    w.command(Ask::StopInviting);
+    assert!(matches!(rx.try_recv(), Ok(Tell::InvitationCanceled)));
+    assert!(rx.try_recv().is_err());
+    drop(w);
+    fs::remove_dir_all(p.root).unwrap();
+}
+
+fn cancel_deferred_invitation(stop: Ask) {
     let (p, mut b, rx) = Profiles::new();
     b.friends.clear();
     let mut w = p.open(Some(b));
@@ -433,7 +468,7 @@ fn canceling_a_deferred_invitation_keeps_the_approval_separate() {
     assert!(w.poll() <= Duration::from_millis(32));
     w.command(Ask::Invite);
     assert!(w.offer.is_none());
-    w.command(Ask::Revoke);
+    w.command(stop);
     assert!(rx.try_iter().any(|e| matches!(e, Tell::InvitationCanceled)));
     let contact = guest.decision(until()).unwrap().unwrap();
     wait(|| {

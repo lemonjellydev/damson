@@ -433,6 +433,17 @@ fn bare(text: &str) -> String {
     letters.map(|c| c.to_ascii_lowercase()).collect()
 }
 
+/// Progress of the local user's own code.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Inviting {
+    #[default]
+    Idle,
+    Creating,
+    /// Canceled by the user. Results sent before the worker confirms the
+    /// cancellation are obsolete.
+    Stopping,
+}
+
 #[derive(Default)]
 pub struct Talks {
     pub me: Me,
@@ -442,8 +453,7 @@ pub struct Talks {
     talks: HashMap<ChatId, Talk>,
     pub invitation: Option<Invitation>,
     pub contact_limit: Option<usize>,
-    /// Invitation generation is pending.
-    pub inviting: bool,
+    pub inviting: Inviting,
     /// Failure from the most recent invitation attempt.
     pub no_invitation: Option<Problem>,
     pub requests: Vec<Request>,
@@ -732,12 +742,20 @@ impl Talks {
     }
 
     pub fn invite(&mut self) -> Option<Ask> {
-        if self.inviting {
+        if self.inviting != Inviting::Idle {
             return None;
         }
         (self.no_invitation, self.unmade) = (None, None);
-        self.inviting = true;
+        self.inviting = Inviting::Creating;
         Some(Ask::Invite)
+    }
+
+    pub fn stop_inviting(&mut self) -> Option<Ask> {
+        if self.inviting != Inviting::Creating {
+            return None;
+        }
+        self.inviting = Inviting::Stopping;
+        Some(Ask::StopInviting)
     }
 
     /// Flag duplicate display names without treating them as proof of identity.
@@ -945,7 +963,7 @@ impl Talks {
             }
         }
         self.search = Search::default();
-        (self.inviting, self.joining) = (false, Joining::Idle);
+        (self.inviting, self.joining) = (Inviting::Idle, Joining::Idle);
         self.calls.lose();
     }
 
@@ -989,7 +1007,10 @@ impl Talks {
             Tell::Connection(connection) => {
                 self.me.connection = connection;
                 change.me = true;
-                change.invite = !self.unfinished.is_empty();
+                // The page already says that the profile is offline.
+                let failed =
+                    connection == Connection::Offline && self.no_invitation.take().is_some();
+                change.invite = failed || !self.unfinished.is_empty();
             }
             Tell::Unfinished(answered, people) => {
                 // The report for one click can arrive while another is still queued.
@@ -1184,19 +1205,24 @@ impl Talks {
                     change.search = true;
                 }
             }
+            // The worker withdraws this code when it handles the cancellation.
+            Tell::Invitation(Some(_)) | Tell::NoInvitation(_)
+                if self.inviting == Inviting::Stopping => {}
             Tell::Invitation(invitation) => {
                 // Expiry of the previous invitation does not finish a pending replacement.
-                self.inviting &= invitation.is_none();
+                if invitation.is_some() {
+                    self.inviting = Inviting::Idle;
+                }
                 self.no_invitation = None;
                 self.invitation = invitation;
                 change.invite = true;
             }
             Tell::InvitationCanceled => {
-                self.inviting = false;
+                self.inviting = Inviting::Idle;
                 change.invite = true;
             }
             Tell::NoInvitation(why) => {
-                (self.inviting, self.no_invitation) = (false, Some(why));
+                (self.inviting, self.no_invitation) = (Inviting::Idle, Some(why));
                 change.invite = true;
             }
             Tell::Requests(requests) => {
@@ -1741,7 +1767,47 @@ mod tests {
         assert!(talks.hear(Tell::InvitationCanceled).invite);
         assert!(talks.invite().is_some());
         talks.lose_core();
-        assert!(!talks.inviting);
+        assert_eq!(talks.inviting, Inviting::Idle);
+    }
+
+    #[test]
+    fn a_canceled_code_never_appears() {
+        let code = || {
+            let (code, expires) = ("0a1b".into(), 0);
+            Tell::Invitation(Some(Invitation { code, expires }))
+        };
+        // The worker can finish creation before it receives the cancellation.
+        for late in [
+            vec![],
+            vec![code(), Tell::Invitation(None)],
+            vec![Tell::NoInvitation(Problem::NotConnected)],
+        ] {
+            let mut talks = Talks::default();
+            assert!(talks.stop_inviting().is_none(), "nothing to cancel");
+            assert!(talks.invite().is_some());
+            assert!(talks.stop_inviting() == Some(Ask::StopInviting));
+            assert!(talks.stop_inviting().is_none(), "once is enough");
+            for tell in late {
+                talks.hear(tell);
+                assert!(talks.invitation.is_none() && talks.no_invitation.is_none());
+                assert!(talks.invite().is_none(), "the worker has not confirmed yet");
+            }
+            assert!(talks.hear(Tell::InvitationCanceled).invite);
+            assert!(talks.invite().is_some());
+            talks.hear(code());
+            assert!(talks.invitation.is_some());
+        }
+    }
+
+    #[test]
+    fn going_offline_replaces_the_failure_to_create_a_code() {
+        let mut talks = Talks::default();
+        talks.hear(Tell::Connection(Connection::Online));
+        assert!(talks.invite().is_some());
+        talks.hear(Tell::NoInvitation(Problem::NotConnected));
+        assert!(talks.no_invitation.is_some());
+        assert!(talks.hear(Tell::Connection(Connection::Offline)).invite);
+        assert!(talks.no_invitation.is_none());
     }
 
     #[test]

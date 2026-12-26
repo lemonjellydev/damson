@@ -322,3 +322,48 @@ pub(crate) async fn probe_saved(
         received: Instant::now(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SEEDS: &[SocketAddrV4] = &[SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1)];
+
+    /// Creating the connectors sends nothing. Endpoints start on first use.
+    #[test]
+    fn a_deployment_needs_four_https_relays_and_a_bootstrap_address() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let relays = [
+            "https://a.invalid/",
+            "https://b.invalid/",
+            "https://c.invalid/",
+            "https://d.invalid/",
+        ];
+        assert!(
+            Deployment {
+                relays,
+                seeds: SEEDS
+            }
+            .open()
+            .is_ok()
+        );
+        assert!(Deployment { relays, seeds: &[] }.open().is_err());
+        for wrong in ["http://127.0.0.1/", "https://a.invalid/", "a.invalid", ""] {
+            let mut relays = relays;
+            relays[3] = wrong;
+            assert!(
+                Deployment {
+                    relays,
+                    seeds: SEEDS
+                }
+                .open()
+                .is_err()
+            );
+        }
+        // A malformed table would keep every profile of a release closed.
+        if let Some(table) = DEPLOYMENT {
+            assert!(table.open().is_ok());
+        }
+    }
+}

@@ -246,6 +246,8 @@ export global Invite {
     in property <string> code;
     in property <string> expires;
     in property <bool> creating;
+    // The user canceled creation and the worker has not confirmed it yet.
+    in property <bool> stopping-creation;
     // Invitation creation failure or outcome of the last invitation.
     in property <string> news;
     in property <bool> alarming;
@@ -263,6 +265,7 @@ export global Invite {
     in property <string> advice;
     in property <bool> doubtful;
     callback create();
+    callback stop-creating();
     callback revoke();
     callback join(string);
     callback stop();

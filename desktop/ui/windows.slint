@@ -290,8 +290,10 @@ export component MainWindow inherits Window {
     background: Skin.edge;
     preferred-width: 860px;
     preferred-height: 620px;
-    min-width: 220px;
-    min-height: 134px + root.call;
+    // Beside or below the list, the chat keeps the room it has in its own window
+    // at the minimum size of `ChatWindow`. Smaller pages hide their buttons.
+    min-width: !root.joined ? 220px : root.layout == 2 ? 280px : 340px;
+    min-height: (!root.joined ? 134px : root.layout == 2 ? 344px : 240px) + root.call;
     default-font-family: "Scada";
     default-font-size: 12px;
 

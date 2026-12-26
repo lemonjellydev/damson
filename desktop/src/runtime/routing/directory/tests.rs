@@ -134,3 +134,145 @@ fn only_the_expected_signer_and_a_durable_checkpoint_can_authorize_contact() {
     );
     assert!(store.saved.is_none());
 }
+
+fn at(id: EndpointId, sequence: i64) -> Store {
+    Store {
+        saved: Some((
+            id,
+            Checkpoint {
+                sequence,
+                signature: None,
+            },
+        )),
+        ..Store::default()
+    }
+}
+
+#[test]
+fn sequences_outside_the_valid_range_never_authorize_contact() {
+    let key = SecretKey::generate();
+    let id = key.public();
+    let mut store = Store::default();
+    for sequence in [-1, 0] {
+        assert_eq!(
+            select(&mut store, id, [record(&key, sequence, 1)], Ok(())),
+            Err(Error::InvalidRecord)
+        );
+        assert!(store.saved.is_none());
+        assert_eq!(
+            select(&mut at(id, sequence), id, [record(&key, 2, 1)], Ok(())),
+            Err(Error::Storage)
+        );
+    }
+    // The last sequence has no successor. Record it so that an older signed
+    // route stays rejected.
+    assert_eq!(
+        select(&mut store, id, [record(&key, i64::MAX, 1)], Ok(())),
+        Err(Error::Exhausted)
+    );
+    assert!(store.saved.unwrap().1.sequence == i64::MAX);
+    assert_eq!(
+        select(&mut store, id, [record(&key, 2, 1)], Ok(())),
+        Err(Error::Exhausted)
+    );
+}
+
+#[test]
+fn excess_answers_advance_the_checkpoint_without_authorizing_contact() {
+    let key = SecretKey::generate();
+    let id = key.public();
+    let mut store = Store::default();
+    let mut answers = Answers::default();
+    for sequence in 1..=MAX_ANSWERS as i64 {
+        answers.push(id, record(&key, sequence, 1)).unwrap();
+    }
+    let newest = MAX_ANSWERS as i64 + 1;
+    let outcome = answers.push(id, record(&key, newest, 1));
+    assert_eq!(outcome, Err(Error::TooManyAnswers));
+    let result = answers.finish(id, &mut store, None, outcome);
+    assert!(matches!(result, Err(Error::TooManyAnswers)));
+    assert!(store.saved.unwrap().1.sequence == newest);
+}
+
+#[test]
+fn bootstrap_addresses_are_distinct_usable_and_limited() {
+    use std::net::Ipv4Addr;
+    let seed = |port| SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    let full: Vec<_> = (1..=MAX_SEEDS as u16).map(seed).collect();
+    assert_eq!(validate_seeds(&full), Ok(()));
+    let excess: Vec<_> = (1..=MAX_SEEDS as u16 + 1).map(seed).collect();
+    for list in [
+        vec![],
+        excess,
+        vec![seed(0)],
+        vec![seed(1), seed(1)],
+        vec![SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1)],
+        vec![SocketAddrV4::new(Ipv4Addr::BROADCAST, 1)],
+        vec![SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 1), 1)],
+    ] {
+        assert_eq!(validate_seeds(&list), Err(Error::Configuration));
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// A failed save must end the attempt before the network sees a sequence that
+/// a restart could reuse for a different route.
+#[test]
+fn publication_requires_a_saved_reservation_of_the_next_sequence() {
+    let key = SecretKey::generate();
+    let id = key.public();
+    let silent = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let std::net::SocketAddr::V4(seed) = silent.local_addr().unwrap() else {
+        unreachable!()
+    };
+    runtime().block_on(async {
+        let client = Client::open(&[seed]).unwrap();
+        for (last, next) in [(None, 1), (Some(7), 8)] {
+            let mut store = last.map_or_else(Store::default, |n| at(id, n));
+            store.fail_write = true;
+            let mut reserved = None;
+            let result = client
+                .attach(store)
+                .post(&key, |sequence| {
+                    reserved = Some(sequence);
+                    Ok(vec![1])
+                })
+                .await;
+            assert_eq!((result, reserved), (Err(Error::Storage), Some(next)));
+        }
+        let last = client
+            .attach(at(id, i64::MAX - 1))
+            .post(&key, |_| panic!("no sequence is left"))
+            .await;
+        assert_eq!(last, Err(Error::Exhausted));
+        for size in [0, MAX_BYTES + 1] {
+            let mut directory = client.attach(Store::default());
+            let result = directory.post(&key, |_| Ok(vec![1; size])).await;
+            assert_eq!(result, Err(Error::InvalidRecord));
+            assert!(directory.store.saved.is_none());
+        }
+    });
+}
+
+#[test]
+fn an_oversized_record_is_remembered_but_never_returned() {
+    let key = SecretKey::generate();
+    let id = key.public();
+    let mut store = Store::default();
+    for (sequence, len, expected) in [
+        (1, MAX_BYTES, Ok(1)),
+        (2, MAX_BYTES + 1, Err(Error::InvalidRecord)),
+        (1, MAX_BYTES, Err(Error::Rollback)),
+    ] {
+        let item = MutableItem::new(key.as_signing_key(), &vec![1; len], sequence, None);
+        assert_eq!(select(&mut store, id, [item], Ok(())), expected);
+    }
+    assert!(store.saved.unwrap().1.sequence == 2);
+}

@@ -182,6 +182,7 @@ impl Worker<'_> {
                 Err(_) if requested => {
                     talk.retry = now;
                     talk.reconnecting = true;
+                    talk.requested = true;
                 }
                 Err(_) => self.retry_failed(i, Resume::Failed),
             }

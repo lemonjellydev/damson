@@ -45,6 +45,7 @@ fn wake() {
 fn connect_invite(invite: Invite, internet: bool) {
     invite.set_internet(internet);
     invite.on_create(|| with_app(App::invite));
+    invite.on_stop_creating(|| with_app(App::stop_inviting));
     invite.on_revoke(|| with_app(|app| app.ask(Ask::Revoke)));
     invite.on_join(|code| with_app(|app| app.join_with(&code)));
     invite.on_stop(|| with_app(App::stop_joining));

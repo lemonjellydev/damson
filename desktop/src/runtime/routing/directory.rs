@@ -156,6 +156,11 @@ impl Answers {
         }
         // A partial response may advance the checkpoint but cannot authorize a dial.
         outcome?;
+        // Preserve the checkpoint even for malformed records. An older
+        // advertisement must stay rejected after restart.
+        if item.value().is_empty() || item.value().len() > MAX_BYTES {
+            return Err(Error::InvalidRecord);
+        }
         Ok(item)
     }
 }
@@ -282,11 +287,6 @@ impl<J: Journal> Directory<J> {
             .map_err(|_| Error::Timeout)
             .and_then(|r| r);
         let winner = answers.finish(id, &mut self.store, last, outcome)?;
-        // Preserve the checkpoint even for malformed records. An older
-        // advertisement must stay rejected after restart.
-        if winner.value().is_empty() || winner.value().len() > MAX_BYTES {
-            return Err(Error::InvalidRecord);
-        }
         Ok((winner.seq(), winner.value().to_vec()))
     }
 }

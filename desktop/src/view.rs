@@ -872,7 +872,10 @@ pub fn unfinished(talks: &Talks) -> Vec<UnfinishedItem> {
 }
 
 pub fn no_code(problem: Problem) -> String {
-    format!("There is no code. {}", why(problem))
+    match problem {
+        Problem::NotConnected => "Damson couldn't create a code. Try again.".into(),
+        problem => format!("There is no code. {}", why(problem)),
+    }
 }
 
 pub fn contact_limit(limit: Option<usize>) -> String {
