@@ -5,6 +5,7 @@
 //! Authenticate the contact separately with damson-transport.
 
 mod endpoint;
+mod names;
 mod selection;
 mod stream;
 #[cfg(test)]
@@ -74,6 +75,7 @@ struct Pool {
     limit: u32,
     stopped: watch::Sender<bool>,
     close_failed: AtomicBool,
+    names: iroh::dns::DnsResolver,
 }
 
 impl Pool {
@@ -171,6 +173,7 @@ impl Connector {
                 limit: limit.into(),
                 stopped: watch::channel(false).0,
                 close_failed: AtomicBool::new(false),
+                names: names::resolver(),
             }),
         })
     }

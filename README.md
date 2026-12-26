@@ -146,9 +146,10 @@ request starts, sending it again requires a new user action.
 
 [`damson-relay`](relay/src/lib.rs) implements the relay stream over Iroh.
 The caller supplies the approved operators and selects a route. The
-connector has no built-in operators. It resolves relay hostnames using
-the system DNS configuration and disables Iroh's fallback nameservers
-and endpoint discovery. The desktop app does not use this library yet.
+connector has no built-in operators. It asks the operating system to
+resolve relay hostnames, so system DNS policy applies. Iroh's fallback
+nameservers and endpoint discovery are disabled. The desktop app does
+not use this library yet.
 
 Profile sessions also support file offers up to 100 MB. The recipient
 must accept before content is sent. A file receipt follows a successful
