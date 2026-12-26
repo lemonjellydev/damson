@@ -49,7 +49,9 @@ If a change can't be saved, it stays visible for the session. Use **Try Again**
 in Appearance to save it.
 
 The app keeps friendships and encrypted history on this computer.
-macOS stores each profile key in Keychain. Windows uses the current
+On macOS, the picker lists profiles by number and creation time. Names
+stay encrypted until you open a profile. Only the selected profile requests
+its key from Keychain. Windows uses the current
 user's Data Protection API to protect the key in local app data.
 Anyone who can open a profile in the same operating system account can
 read its conversations. There is no account recovery or backup service.

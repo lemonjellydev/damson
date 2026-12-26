@@ -359,6 +359,44 @@ impl Catalog {
         Ok(Self { root, ids })
     }
 
+    // Each Keychain read can prompt independently. The picker may inspect
+    // directory metadata, but only opening the selected profile may read its key.
+    #[cfg(target_os = "macos")]
+    pub fn list(&self) -> Vec<Profile> {
+        let mut entries: Vec<_> = self
+            .ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                let created = location(&self.root, id)
+                    .symlink_metadata()
+                    .ok()
+                    .filter(|m| m.is_dir())
+                    .and_then(|m| m.created().ok());
+                (ProfileId(index as u64), created)
+            })
+            .collect();
+        // Keep the catalog ID paired with the directory when changing display order.
+        entries.sort_by_key(|(_, created)| (created.is_none(), *created));
+        entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, (id, created))| {
+                let number = index + 1;
+                let date = created
+                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                    .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+                    .and_then(|at| crate::clock::Moment::new(&chrono::Local, at));
+                let name = match date {
+                    Some(at) => format!("Profile {number} · {}", at.profile_date()),
+                    None => format!("Profile {number}"),
+                };
+                Profile { id, name }
+            })
+            .collect()
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub fn list(&self) -> Vec<Profile> {
         self.ids
             .iter()
@@ -771,6 +809,48 @@ mod tests {
     mod capacity;
     mod outbox;
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn locked_profiles_keep_their_catalog_ids_in_creation_order() {
+        let root = std::env::temp_dir().join(hex(&random::<16>().unwrap()));
+        private_directory(&root, true).unwrap();
+        let first = [b'2'; 32];
+        let second = [b'1'; 32];
+        for id in [first, second] {
+            let dir = location(&root, &id);
+            private_directory(&dir, true).unwrap();
+            fs::write(dir.join("profile"), b"locked").unwrap();
+        }
+        let catalog = Catalog::load(root.clone()).unwrap();
+        let entries = catalog.list();
+        assert_eq!(entries.len(), 2);
+        let created = |id| {
+            location(&root, &id)
+                .symlink_metadata()
+                .unwrap()
+                .created()
+                .unwrap()
+        };
+        let expected = if created(first) < created(second) {
+            [first, second]
+        } else {
+            [second, first]
+        };
+        for (i, entry) in entries.iter().enumerate() {
+            assert_eq!(catalog.ids[entry.id.0 as usize], expected[i]);
+            assert!(entry.name.starts_with(&format!("Profile {} · ", i + 1)));
+        }
+        // A missing directory remains selectable so that open can report the error.
+        let missing = location(&root, &second);
+        fs::remove_file(missing.join("profile")).unwrap();
+        fs::remove_dir(missing).unwrap();
+        let after = catalog.list();
+        assert_eq!(after[1].name, "Profile 2");
+        assert_eq!(catalog.ids[after[1].id.0 as usize], second);
+        assert!(matches!(catalog.open(after[1].id), Err(StorageUnavailable)));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn one_damaged_directory_cannot_block_other_profiles() {
         let root = std::env::temp_dir().join(hex(&random::<16>().unwrap()));

@@ -723,9 +723,7 @@ pub fn profile_problem(problem: ProfileProblem) -> &'static str {
         }
         ProfileProblem::DiskFull => "The disk is full.",
         ProfileProblem::StorageUnavailable => "The files of this profile can't be reached.",
-        ProfileProblem::KeysUnavailable => {
-            "The key of this profile can't be reached. Unlock your computer's password store."
-        }
+        ProfileProblem::KeysUnavailable => "Damson couldn't access the key for this profile.",
         ProfileProblem::OlderHistory => {
             "An older version of Damson saved this profile, and this one can't read it."
         }

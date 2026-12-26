@@ -38,6 +38,11 @@ impl Moment {
         self.utc - earlier.utc
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn profile_date(self) -> String {
+        self.local.format("%b %-d, %Y %H:%M").to_string()
+    }
+
     pub fn time(self) -> String {
         self.local.format("%-I:%M %p").to_string()
     }
