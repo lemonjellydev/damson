@@ -1155,6 +1155,7 @@ impl Talks {
                 self.calls.hear(state);
                 change.call = true;
             }
+            Tell::CallClosing(call) => change.call = self.calls.closing(call),
             Tell::Sound { call, mic, speaker } => {
                 change.call = self.calls.hear_sound(call, mic, speaker);
             }

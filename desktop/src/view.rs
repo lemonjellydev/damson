@@ -659,7 +659,7 @@ pub fn call(call: &Call, chat: &Chat, again: bool) -> CallItem {
         Stage::Live(Ringing) => ("asks", "is calling"),
         Stage::Live(Connecting) => ("starting", "Connecting"),
         Stage::Live(Talking) => ("on", "In a call"),
-        Stage::Ending => ("ending", "Ending"),
+        Stage::Ending | Stage::Closing => ("ending", "Ending"),
         // Reuse the buttonless ending state until restart so a device warning cannot be dismissed.
         Stage::Over(why) => (
             if call.stuck() { "ending" } else { "over" },
@@ -669,6 +669,7 @@ pub fn call(call: &Call, chat: &Chat, again: bool) -> CallItem {
                 CallEnd::Declined => "Can't talk now",
                 CallEnd::NoAnswer => "No answer",
                 CallEnd::Crossed => "You called each other",
+                CallEnd::AudioBusy => "Audio still closing",
                 CallEnd::NotConnected => "Not connected",
                 CallEnd::Lost => "Connection lost",
                 // Treat an unconfirmed microphone shutdown as potentially active capture.
@@ -683,11 +684,12 @@ pub fn call(call: &Call, chat: &Chat, again: bool) -> CallItem {
     };
     let wrong = match call.stage {
         Stage::Live(Talking) => unclosed(call).or(trouble(call)),
-        Stage::Live(_) | Stage::Ending => unclosed(call),
+        Stage::Live(_) | Stage::Ending | Stage::Closing => unclosed(call),
         Stage::Over(_) => None,
     };
     let doing = wrong.unwrap_or(doing);
-    let silent = wrong.is_some() || matches!(call.stage, Stage::Ending | Stage::Over(_));
+    let silent =
+        wrong.is_some() || matches!(call.stage, Stage::Ending | Stage::Closing | Stage::Over(_));
     let voice = call.voice();
     CallItem {
         id: call_id(call.id).into(),
@@ -1025,6 +1027,75 @@ mod tests {
             calls.hear_sound(CALL, Device::Off, Device::Off);
             assert_eq!(strip(&calls).doing, "Ending");
         }
+    }
+
+    #[test]
+    fn a_speaker_fault_survives_the_final_microphone_update() {
+        let mut calls = talking(OPEN, Device::On, Device::Stuck);
+        assert!(calls.closing(CALL));
+        calls.hear_sound(CALL, Device::Stopping, Device::Stuck);
+        assert_eq!(strip(&calls).doing, "Sound may be on");
+        calls.hear_sound(CALL, Device::Off, Device::Stuck);
+        assert!(calls.hear_end(CALL, CallEnd::DeviceStuck));
+        assert_eq!(strip(&calls).doing, "Sound may be on. Restart Damson");
+        assert!(!calls.free());
+    }
+
+    #[test]
+    fn closing_after_remote_hangup_preserves_the_final_reason() {
+        let mut calls = talking(OPEN, Device::On, Device::On);
+        assert!(!calls.closing(CallId::Theirs(2)));
+        assert!(calls.closing(CALL));
+        assert!(!calls.closing(CALL));
+        assert!(calls.end(CALL).is_none());
+        assert!(calls.deafen(CALL).is_none());
+        assert!(calls.mute(CALL).is_none());
+        calls.hear(CallState {
+            id: CALL,
+            chat: ChatId(1),
+            phase: CallPhase::Talking,
+            voice: OPEN,
+        });
+        let item = strip(&calls);
+        assert_eq!(item.stage, "ending");
+        assert!(item.silent && !item.again);
+        calls.hear_sound(CALL, Device::Stopping, Device::Off);
+        calls.linger(CALL);
+        assert_eq!(strip(&calls).doing, "Closing the mic");
+        calls.hear_sound(CALL, Device::Off, Device::Off);
+        assert!(calls.hear_end(CALL, CallEnd::Theirs));
+        assert_eq!(strip(&calls).doing, "Call ended");
+        assert!(!calls.closing(CALL));
+    }
+
+    #[test]
+    fn local_hangup_during_shutdown_keeps_a_failed_stop_visible() {
+        for failed in [false, true] {
+            let mut calls = talking(OPEN, Device::On, Device::On);
+            assert!(calls.end(CALL).is_some());
+            assert!(!calls.closing(CALL));
+            if failed {
+                calls.hear_sound(CALL, Device::Stuck, Device::Off);
+                assert!(calls.hear_end(CALL, CallEnd::DeviceStuck));
+                assert!(!calls.free());
+                assert_eq!(strip(&calls).doing, "Mic may be on. Restart Damson");
+            } else {
+                assert!(calls.hear_end(CALL, CallEnd::Theirs));
+                assert!(calls.now.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_pending_device_does_not_imply_a_disconnected_friend() {
+        let mut calls = Calls::default();
+        let call = CallId::Mine(crate::link::Ticket(7));
+        calls.start(call, ChatId(1));
+        assert!(calls.hear_end(call, CallEnd::AudioBusy));
+        let item = strip(&calls);
+        assert_eq!(item.doing, "Audio still closing");
+        assert_eq!(item.stage, "over");
+        assert!(item.silent);
     }
 
     #[test]

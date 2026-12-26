@@ -267,7 +267,13 @@ impl Direction {
         }
         if state.device == Device::Stopping || (state.turn.is_some() && state.turn != want) {
             let Some(started) = state.started else {
-                return Device::Stopping;
+                // A canceled preparation cannot start the stream. If the
+                // device is wanted again, the old open still delays its replacement.
+                return match want {
+                    None => Device::Off,
+                    Some(_) if state.since.elapsed() >= START => Device::Missing,
+                    Some(_) => Device::Opening,
+                };
             };
             if self.stopping.is_none_or(|(id, _)| id != started) {
                 self.stopping = Some((started, Instant::now()));
@@ -311,6 +317,12 @@ impl Devices {
         [&self.mic, &self.speaker]
             .iter()
             .all(|d| d.job.as_ref().is_none_or(|j| j.is_finished()))
+    }
+
+    // A thread can exit between the last status sample and the worker's
+    // next poll. Keep its handle until the shutdown result has been checked.
+    pub(super) fn joined(&self) -> bool {
+        self.mic.job.is_none() && self.speaker.job.is_none()
     }
 
     pub(super) fn finish(&mut self, until: Instant) -> (Device, Device) {

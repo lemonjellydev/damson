@@ -10,6 +10,25 @@ use std::time::{Duration, Instant};
 fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(2)
 }
+pub(super) struct Closing {
+    devices: Devices,
+    status: (Device, Device),
+    until: Instant,
+    // A canceled preparation can outlive the final call report. Retain the
+    // device owners to prevent a second call from starting in that interval.
+    report: Option<(CallId, CallEnd)>,
+}
+
+// A failed stop on either path requires a restart even when that thread
+// eventually exits. Preserve the affected path across the final sample.
+fn closing_status(previous: (Device, Device), current: (Device, Device)) -> (Device, Device) {
+    let preserve = |old, new| if old == Device::Stuck { old } else { new };
+    (
+        preserve(previous.0, current.0),
+        preserve(previous.1, current.1),
+    )
+}
+
 pub(super) struct Media {
     pub(super) state: CallState,
     token: Token,
@@ -54,18 +73,21 @@ impl Worker<'_> {
         let id = CallId::Mine(ticket);
         let i = chat.0 as usize;
         let canceled = self.out.audio.ending(id);
+        let busy = self.draining.is_some();
         let unavailable = Tell::CallEnded {
             call: id,
             why: if self.device_fault {
                 CallEnd::DeviceStuck
             } else if canceled {
                 CallEnd::Mine
+            } else if busy {
+                CallEnd::AudioBusy
             } else {
                 CallEnd::NotConnected
             },
         };
         if self.device_fault
-            || self.draining.is_some()
+            || busy
             || self.media.is_some()
             || !self.out.audio.permitted(id, chat)
             || !self.online
@@ -188,22 +210,53 @@ impl Worker<'_> {
     }
     fn finish_devices(&mut self, m: Media, why: CallEnd, until: Instant) {
         let call = m.state.id;
-        if let Some(mut devices) = m.devices {
-            let (mic, speaker) = devices.finish(until);
-            self.device_fault |= mic == Device::Stuck || speaker == Device::Stuck;
-            if !devices.done() {
-                self.draining = Some(devices);
-            }
-            if !self.device_fault || mic == Device::Stuck || speaker == Device::Stuck {
-                self.out.emit(Tell::Sound { call, mic, speaker });
-            }
-        }
-        let why = if self.device_fault {
-            CallEnd::DeviceStuck
-        } else {
-            why
+        let Some(mut devices) = m.devices else {
+            self.out.emit(Tell::CallEnded { call, why });
+            return;
         };
-        self.out.emit(Tell::CallEnded { call, why });
+        let (mic, speaker) = closing_status(m.reported.unwrap_or_default(), devices.status());
+        let now = Instant::now();
+        let pending = [mic, speaker].contains(&Device::Stopping) && now < until;
+        let stuck = [mic, speaker].contains(&Device::Stuck);
+        self.device_fault |= stuck;
+        self.draining = Some(Closing {
+            devices,
+            status: (mic, speaker),
+            until: if pending { until } else { now },
+            report: Some((call, why)),
+        });
+        if pending {
+            self.out.emit(Tell::CallClosing(call));
+        }
+        if pending || stuck {
+            self.out.emit(Tell::Sound { call, mic, speaker });
+        }
+        if !pending {
+            self.finish_closing();
+        }
+    }
+
+    // Only process exit waits for the remaining deadline. During normal
+    // operation the worker must still receive and acknowledge messages.
+    pub(super) fn finish_closing(&mut self) {
+        let Some(mut closing) = self.draining.take() else {
+            return;
+        };
+        let (mic, speaker) = closing_status(closing.status, closing.devices.finish(closing.until));
+        let stuck = mic == Device::Stuck || speaker == Device::Stuck;
+        self.device_fault |= stuck;
+        if let Some((call, why)) = closing.report.take() {
+            self.out.emit(Tell::Sound { call, mic, speaker });
+            let why = if self.device_fault {
+                CallEnd::DeviceStuck
+            } else {
+                why
+            };
+            self.out.emit(Tell::CallEnded { call, why });
+        }
+        if !closing.devices.joined() {
+            self.draining = Some(closing);
+        }
     }
     pub(super) fn close_audio(&mut self, chat: ChatId) {
         if self.media.as_ref().is_some_and(|m| m.state.chat == chat) {
@@ -307,9 +360,17 @@ impl Worker<'_> {
         }
     }
     pub(super) fn pump_audio(&mut self) -> bool {
-        if self.draining.as_ref().is_some_and(|d| d.done()) {
-            let (mic, speaker) = self.draining.take().unwrap().finish(Instant::now());
-            self.device_fault |= mic == Device::Stuck || speaker == Device::Stuck;
+        if let Some(closing) = &self.draining {
+            if !closing.devices.done() {
+                if closing.report.is_none() {
+                    return false;
+                }
+                if Instant::now() < closing.until {
+                    return true;
+                }
+            }
+            self.finish_closing();
+            return false;
         }
         let Some(m) = self.media.as_mut() else {
             return false;
@@ -349,5 +410,23 @@ impl Worker<'_> {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::closing_status;
+    use crate::link::Device::{Off, On, Stopping, Stuck};
+
+    #[test]
+    fn closing_preserves_each_failed_stop_across_hangup() {
+        let pending = closing_status((On, Stuck), (Stopping, Off));
+        assert_eq!(pending, (Stopping, Stuck));
+        assert_eq!(closing_status(pending, (Off, Off)), (Off, Stuck));
+        assert_eq!(closing_status(pending, (Stuck, Off)), (Stuck, Stuck));
+
+        let pending = closing_status((On, On), (Stuck, Stopping));
+        assert_eq!(closing_status(pending, (Off, Off)), (Stuck, Off));
+        assert_eq!(closing_status((Stopping, Stopping), (Off, Off)), (Off, Off));
     }
 }

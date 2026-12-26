@@ -10,6 +10,9 @@ pub enum Stage {
     /// Local cancellation, decline or hangup is pending. Keep the call visible
     /// until the worker reports the outcome, since capture may still be active.
     Ending,
+    /// The peer or worker ended the call. Keep the final reason visible
+    /// after device shutdown unless the local user already hung up.
+    Closing,
     Over(CallEnd),
 }
 
@@ -123,7 +126,7 @@ impl Calls {
     pub fn end(&mut self, id: CallId) -> Option<Ask> {
         let call = self.named(id)?;
         let ringing = call.stage == Stage::Live(CallPhase::Ringing);
-        if call.stage == Stage::Ending || (ringing && !call.ready) {
+        if matches!(call.stage, Stage::Ending | Stage::Closing) || (ringing && !call.ready) {
             return None;
         }
         call.stage = Stage::Ending;
@@ -189,9 +192,20 @@ impl Calls {
         // event nor a delayed phase update may undo a local hangup.
         let answered = call.stage == Stage::Live(CallPhase::Connecting);
         let old = answered && state.phase == CallPhase::Ringing;
-        if call.stage != Stage::Ending && !old {
+        if !matches!(call.stage, Stage::Ending | Stage::Closing) && !old {
             call.stage = stage;
         }
+    }
+
+    pub fn closing(&mut self, id: CallId) -> bool {
+        let Some(call) = self.named(id) else {
+            return false;
+        };
+        if !matches!(call.stage, Stage::Live(_)) {
+            return false;
+        }
+        call.stage = Stage::Closing;
+        true
     }
 
     /// Device reports update the indicators independently of call signaling.

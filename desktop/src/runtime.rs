@@ -152,6 +152,7 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
         match rx.recv_timeout(delay) {
             Ok(Ask::Shutdown) => {
                 worker.leave_call();
+                worker.finish_closing();
                 // Persist verification before a locked history can delay shutdown.
                 if worker.profile.close().is_err() {
                     for (i, _) in worker
@@ -173,6 +174,7 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
             }
             Err(RecvTimeoutError::Disconnected) => {
                 worker.leave_call();
+                worker.finish_closing();
                 worker.finish_drafts();
                 worker.finish_files();
                 break;
@@ -273,7 +275,7 @@ struct Worker<'a> {
     media: Option<media::Media>,
     incoming_id: u64,
     device_fault: bool,
-    draining: Option<devices::Devices>,
+    draining: Option<media::Closing>,
     search: Option<search::Search>,
     out: &'a Output,
     talks: Vec<Talk>,

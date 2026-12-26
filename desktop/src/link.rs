@@ -144,6 +144,8 @@ pub enum CallEnd {
     NoAnswer,
     /// Both peers initiated calls concurrently.
     Crossed,
+    /// The previous call still owns local audio resources.
+    AudioBusy,
     NotConnected,
     /// The connection or call liveness check failed.
     Lost,
@@ -712,6 +714,8 @@ pub enum Tell {
         mic: Device,
         speaker: Device,
     },
+    /// The session has stopped carrying voice. A device may still be closing.
+    CallClosing(CallId),
     /// Final event emitted once per call attempt, including failed starts. Hangup and
     /// device shutdown share a two-second deadline. Keep the restart warning visible
     /// if a device failed to stop.

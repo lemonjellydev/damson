@@ -131,6 +131,28 @@ fn a_delayed_grant_cannot_open_an_ended_call() {
     assert_eq!(c.mic.prompts.load(SeqCst), 1);
 }
 #[test]
+fn canceled_preparation_does_not_report_active_capture() {
+    let c = Call::new();
+    c.mic.opening.store(true, SeqCst);
+    let mut devices = c.devices();
+    wait_until(|| c.mic.opens.load(SeqCst) == 1);
+    c.mute(true);
+    assert_eq!(devices.status().0, Device::Off);
+    c.mute(false);
+    assert_eq!(devices.status().0, Device::Opening);
+    devices.mic.owner.state.lock().unwrap().since = Instant::now() - START;
+    assert_eq!(devices.status().0, Device::Missing);
+    assert_eq!(c.mic.starts.load(SeqCst), 0);
+    c.port.close();
+    c.mic.opening.store(false, SeqCst);
+    assert_eq!(
+        devices.finish(Instant::now() + CLOSE),
+        (Device::Off, Device::Off)
+    );
+    assert_eq!(c.mic.starts.load(SeqCst), 0);
+}
+
+#[test]
 fn an_old_open_cannot_start_after_mute_and_unmute() {
     let c = Call::new();
     c.mic.opening.store(true, SeqCst);
@@ -138,7 +160,8 @@ fn an_old_open_cannot_start_after_mute_and_unmute() {
     wait_until(|| c.mic.opens.load(SeqCst) == 1);
     c.mute(true);
     c.mute(false);
-    assert_eq!(devices.status().0, Device::Stopping);
+    assert_eq!(devices.status().0, Device::Opening);
+    assert_eq!(c.mic.starts.load(SeqCst), 0);
     c.mic.opening.store(false, SeqCst);
     wait_until(|| devices.status().0 == Device::On);
     assert_eq!(c.mic.closes.load(SeqCst), 1);
@@ -271,11 +294,13 @@ fn slow_preparation_after_cancel_never_started_a_device() {
     wait_until(|| devices.speaker.job.as_ref().unwrap().is_finished());
     assert_eq!(devices.finish(Instant::now()), (Device::Off, Device::Off));
     assert!(!devices.done());
+    assert!(!devices.joined());
     c.mic.opening.store(false, SeqCst);
     assert_eq!(
         devices.finish(Instant::now() + CLOSE),
         (Device::Off, Device::Off)
     );
+    assert!(devices.joined());
     assert_eq!(c.mic.starts.load(SeqCst), 0);
 }
 
