@@ -31,6 +31,48 @@ fn call(a: &mut Session, b: &mut Session) -> (CallId, CallId) {
     (x, y)
 }
 
+fn upload_with_two_chunks_in_flight(a: &mut Session, b: &mut Session) -> io::Result<FileId> {
+    let (file, _) = start(a, b, 3 * CHUNK_BYTES as u64)?;
+    for _ in 0..2 {
+        a.send_file_chunk(file, vec![7; CHUNK_BYTES], deadline())?;
+        assert!(matches!(next(b), FileEvent::Chunk { .. }));
+    }
+    assert_eq!(a.file_allowance(file), CHUNK_BYTES);
+    Ok(file)
+}
+
+#[test]
+fn dialing_limits_the_upload_until_decline_or_cancellation() -> io::Result<()> {
+    let (mut a, mut b) = sessions()?;
+    let file = upload_with_two_chunks_in_flight(&mut a, &mut b)?;
+    let (x, y) = ring_pair(&mut a, &mut b);
+    assert_eq!(a.file_allowance(file), 0);
+    b.hang_up(y, deadline())?;
+    assert_eq!(listen(&mut a), V::Ended(x));
+    assert_eq!(a.file_allowance(file), CHUNK_BYTES);
+
+    let redial = a.ring(deadline())?;
+    assert_eq!(a.file_allowance(file), 0);
+    a.hang_up(redial, deadline())?;
+    assert_eq!(a.file_allowance(file), CHUNK_BYTES);
+    Ok(())
+}
+
+#[test]
+fn an_incoming_call_only_limits_uploads_after_local_acceptance() -> io::Result<()> {
+    let (mut a, mut b) = sessions()?;
+    let (x, y) = ring_pair(&mut a, &mut b);
+    let file = upload_with_two_chunks_in_flight(&mut b, &mut a)?;
+    b.answer(y, deadline())?;
+    assert_eq!(b.file_allowance(file), 0);
+    assert_eq!(listen(&mut a), V::Connected(x));
+    assert_eq!(listen(&mut b), V::Connected(y));
+    assert_eq!(b.file_allowance(file), 0);
+    b.hang_up(y, deadline())?;
+    assert_eq!(b.file_allowance(file), CHUNK_BYTES);
+    Ok(())
+}
+
 #[test]
 fn voice_reduces_the_window_even_when_a_file_was_already_going() -> io::Result<()> {
     let (mut a, mut b) = sessions()?;

@@ -334,7 +334,7 @@ impl Session {
                 (t.sent - t.written < 2 * CHUNK_BYTES as u64
                     && t.sent_at
                         .is_none_or(|sent| sent.elapsed() >= Duration::from_millis(40)))
-                    || !self.calls.as_ref().is_some_and(|c| c.connected())
+                    || !self.calls.as_ref().is_some_and(|c| c.should_pace_files())
             })
             .map_or(0, Transfer::allowance)
     }

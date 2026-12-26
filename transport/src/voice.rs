@@ -283,11 +283,13 @@ impl Calls {
             rings: Default::default(),
         }
     }
-    pub(super) fn connected(&self) -> bool {
+    // Bound the file backlog ahead of the first audio frame as soon as the
+    // local user calls or answers. An incoming ring alone leaves uploads unchanged.
+    pub(super) fn should_pace_files(&self) -> bool {
         self.slots
             .iter()
             .flatten()
-            .any(|c| c.phase == Phase::Active && !c.closing)
+            .any(|c| !c.closing && c.phase != Phase::Ringing)
     }
     fn active(&mut self, id: CallId) -> io::Result<&mut Call> {
         self.slots
