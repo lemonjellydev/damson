@@ -117,6 +117,10 @@ answers. **Mute** turns off your microphone. **Deafen** silences both
 directions and remembers your mute setting. A disconnect ends the call.
 Damson does not save call audio or automatically restart a call.
 
+Each friend can ring you up to four times in 30 seconds. Reconnecting
+does not reset the limit. While the limit applies, Damson declines extra
+calls from that friend and keeps the chat open.
+
 On macOS, microphone input requires an app bundle with a microphone usage
 description. A standalone executable without that description can only
 listen. If you decline microphone access, you can still hear the other

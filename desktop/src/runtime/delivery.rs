@@ -553,6 +553,7 @@ impl Worker<'_> {
         let Some(mut session) = t.session.take() else {
             return;
         };
+        session.swap_ring_history(&mut t.rings);
         if !self.profile.friend(ChatId(i as u64)).can_connect() {
             session.interrupt();
         } else if !self.online {

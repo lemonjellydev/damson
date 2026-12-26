@@ -212,6 +212,7 @@ struct Talk {
     routed: Option<network::Reconnect>,
     /// The user asked to reconnect while no relay job was running.
     requested: bool,
+    rings: damson_transport::voice::RingHistory,
     files: files::Transfers,
     session: Option<Session>,
     listener: Option<Offer>,
@@ -265,6 +266,7 @@ impl Talk {
             resuming: None,
             routed: None,
             requested: false,
+            rings: Default::default(),
             files: files::Transfers::default(),
             session: None,
             listener: None,

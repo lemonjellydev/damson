@@ -34,6 +34,23 @@ mod tests {
         assert!(v.receive(2, Packet::Ring, now).is_err());
     }
     #[test]
+    fn only_admitted_rings_count_toward_the_rolling_window() {
+        let mut v = Calls::new(Role::Client);
+        let start = Instant::now();
+        for (i, seconds) in [0, 1, 2, 3, 29, 30, 30, 31].into_iter().enumerate() {
+            let at = start + Duration::from_secs(seconds);
+            let wire = 2 * (i as u128 + 1);
+            let reply = v.receive(wire, Packet::Ring, at).unwrap();
+            if i == 4 || i == 6 {
+                assert!(matches!(reply, (CallEvent::Ignored, Some(Packet::End))));
+                v.receive(wire, Packet::Ended, at).unwrap();
+            } else {
+                assert!(matches!(reply, (CallEvent::Incoming(_), None)));
+                v.receive(wire, Packet::End, at).unwrap();
+            }
+        }
+    }
+    #[test]
     fn late_answer_is_ended_instead_of_starting_the_microphone() {
         let mut v = Calls::new(Role::Server);
         let now = Instant::now();
@@ -224,6 +241,27 @@ impl Call {
         Ok(CallEvent::Playback(self.token, samples))
     }
 }
+/// Incoming ring times for a single friendship. Keep them in memory across
+/// reconnects without carrying over the previous session's call state.
+#[derive(Default)]
+pub struct RingHistory {
+    recent: std::collections::VecDeque<Instant>,
+}
+
+impl RingHistory {
+    fn admit(&mut self, now: Instant) -> bool {
+        const LIMIT: usize = 4;
+        const WINDOW: Duration = Duration::from_secs(30);
+        self.recent
+            .retain(|&at| now.saturating_duration_since(at) < WINDOW);
+        if self.recent.len() >= LIMIT {
+            return false;
+        }
+        self.recent.push_back(now);
+        true
+    }
+}
+
 // A crossed offer can be refused without confusing its Ended response
 // with the user's own cancellation. Each side can have one outstanding offer.
 pub(super) struct Calls {
@@ -231,7 +269,7 @@ pub(super) struct Calls {
     // of ended calls. A delayed acknowledgment cannot suspend chat.
     slots: [Option<Call>; 4],
     next: [u128; 2],
-    rings: std::collections::VecDeque<Instant>,
+    rings: RingHistory,
 }
 impl Calls {
     pub(super) fn new(role: Role) -> Self {
@@ -298,15 +336,8 @@ impl Calls {
             }
             self.next[1] = wire.checked_add(2).ok_or_else(invalid)?;
             let mut call = Call::new(wire, Phase::Ringing, now)?;
-            while self
-                .rings
-                .front()
-                .is_some_and(|&t| now.saturating_duration_since(t) >= LIVE_WAIT)
-            {
-                self.rings.pop_front();
-            }
             let reply =
-                if self.slots[0].as_ref().is_some_and(|c| !c.closing) || self.rings.len() >= 4 {
+                if self.slots[0].as_ref().is_some_and(|c| !c.closing) || !self.rings.admit(now) {
                     call.close();
                     let event = match &self.slots[0] {
                         Some(m) if m.phase == Phase::Offering && !m.closing => Crossed(m.token),
@@ -314,7 +345,6 @@ impl Calls {
                     };
                     (event, Some(P::End))
                 } else {
-                    self.rings.push_back(now);
                     (Incoming(call.token), None)
                 };
             self.slots[1] = Some(call);
@@ -384,6 +414,14 @@ impl Calls {
     }
 }
 impl Session {
+    /// Swap in the friend's history before reading the first event. Swap it
+    /// back out before finishing the session, even if the link has closed.
+    pub fn swap_ring_history(&mut self, history: &mut RingHistory) {
+        if let Some(calls) = &mut self.calls {
+            std::mem::swap(&mut calls.rings, history);
+        }
+    }
+
     fn calls(&mut self) -> io::Result<&mut Calls> {
         if self.link.is_none() {
             return Err(io::ErrorKind::NotConnected.into());

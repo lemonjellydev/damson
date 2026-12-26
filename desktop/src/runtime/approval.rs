@@ -821,6 +821,7 @@ impl Worker<'_> {
             });
         }
         let talk = &mut self.talks[id.0 as usize];
+        session.swap_ring_history(&mut talk.rings);
         talk.session = Some(session);
         talk.stop_reconnect();
         talk.reconnecting = false;

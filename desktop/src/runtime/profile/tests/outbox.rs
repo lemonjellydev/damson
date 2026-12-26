@@ -76,25 +76,32 @@ impl Profiles {
         worker
     }
     fn connect(&self, worker: &mut Worker<'_>) -> Session {
-        let friend = worker.profile.friend(ChatId(0));
+        let (own, other) = self.sessions(worker, 0, &self.remote);
+        worker.talks[0].session = Some(own);
+        worker.online = true;
+
+        other
+    }
+    fn sessions(&self, worker: &Worker<'_>, index: usize, remote: &Identity) -> (Session, Session) {
+        let friend = worker.profile.friend(ChatId(index as u64));
         let peer = friend.peer;
         let route = friend.route.clone();
-        assert!(worker.talks[0].session.is_none());
+        assert!(worker.talks[index].session.is_none());
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let client =
             TcpStream::connect_timeout(&listener.local_addr().unwrap(), Duration::from_secs(2))
                 .unwrap();
         let server = listener.accept().unwrap().0;
         let me = &worker.profile.identity;
-        let public = self.remote.public_key();
-        let (own, other) = std::thread::scope(|scope| {
+        let public = remote.public_key();
+        std::thread::scope(|scope| {
             let job = scope.spawn(|| {
                 Session::reconnect(client, Role::Client, me, peer, public, &route, until()).unwrap()
             });
             let other = Session::reconnect(
                 server,
                 Role::Server,
-                &self.remote,
+                remote,
                 PeerId(7),
                 me.public_key(),
                 &route,
@@ -102,11 +109,7 @@ impl Profiles {
             )
             .unwrap();
             (job.join().unwrap(), other)
-        });
-        worker.talks[0].session = Some(own);
-        worker.online = true;
-
-        other
+        })
     }
 }
 
@@ -759,5 +762,75 @@ fn a_live_call_needs_an_answer_and_hangup_keeps_the_chat() {
     receive(&mut worker);
     assert!(worker.talks[0].queued.is_empty());
     drop((worker, store, other));
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
+fn reconnecting_keeps_the_ring_limit_for_only_that_friend() {
+    use crate::link::CallPhase;
+    use damson_transport::voice::CallEvent;
+    use invitations::wait;
+
+    let (pair, mut book, rx) = Profiles::new();
+    let second = super::capacity::identity();
+    let mut contact = friend(9);
+    contact.bond = Some(Bond::Friend);
+    contact.public = second.public_key().to_vec();
+    book.friends.push(contact);
+    let mut worker = pair.open(Some(book));
+    worker.online = true;
+    let mut store = Store::create(
+        &pair.root.join("peer"),
+        EncryptedRecords::new(&random().unwrap()).unwrap(),
+    )
+    .unwrap();
+
+    let connect = |w: &mut Worker<'_>, index: usize, identity: &Identity| {
+        let chat = ChatId(index as u64);
+        let friend = w.profile.friend(chat).clone();
+        let (ours, other) = pair.sessions(w, index, identity);
+        assert!(w.install_retry(chat, friend, ours));
+        other
+    };
+    let mut caller = connect(&mut worker, 0, &pair.remote);
+    for attempt in 0..5 {
+        if attempt == 2 || attempt == 4 {
+            worker.disconnect(0);
+            drop(caller);
+            caller = connect(&mut worker, 0, &pair.remote);
+        }
+        let token = caller.ring(until()).unwrap();
+        wait(|| worker.receive(0));
+        let ring = rx.try_iter().find_map(|e| match e {
+            Tell::Call(s) if s.phase == CallPhase::Ringing => Some(s.id),
+            _ => None,
+        });
+        if attempt < 4 {
+            worker.command(Ask::EndCall(ring.unwrap()));
+        } else {
+            assert!(ring.is_none());
+            assert!(worker.media.is_none());
+        }
+        assert!(matches!(
+            caller.next_event(until(), &mut store),
+            Ok(Event::Call(CallEvent::Ended(id))) if id == token
+        ));
+        wait(|| worker.receive(0));
+    }
+    worker.command(send(7, "still connected"));
+    assert!(matches!(
+        caller.next_event(until(), &mut store),
+        Ok(Event::Received { is_new: true, .. })
+    ));
+    wait(|| worker.receive(0));
+    assert!(worker.talks[0].queued.is_empty());
+
+    let mut other = connect(&mut worker, 1, &second);
+    other.ring(until()).unwrap();
+    wait(|| worker.receive(1));
+    assert!(rx.try_iter().any(|e| matches!(e,
+        Tell::Call(s) if s.chat == ChatId(1) && s.phase == CallPhase::Ringing
+    )));
+    drop((caller, other, worker, store));
     fs::remove_dir_all(pair.root).unwrap();
 }
