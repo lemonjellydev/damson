@@ -59,6 +59,30 @@ fn dialing_limits_the_upload_until_decline_or_cancellation() -> io::Result<()> {
 }
 
 #[test]
+fn a_call_on_another_session_limits_only_this_upload() -> io::Result<()> {
+    let (mut a, mut b) = sessions()?;
+    let file = upload_with_two_chunks_in_flight(&mut a, &mut b)?;
+    a.limit_upload(true);
+    assert_eq!(a.file_allowance(file), 0);
+    assert!(
+        a.send_file_chunk(file, vec![7; CHUNK_BYTES], deadline())
+            .is_err()
+    );
+    // Ending a call on this session leaves the other limit in place.
+    let call = a.ring(deadline())?;
+    a.hang_up(call, deadline())?;
+    assert_eq!(a.file_allowance(file), 0);
+    a.limit_upload(false);
+    assert_eq!(a.file_allowance(file), CHUNK_BYTES);
+    // The peer sees ordinary file traffic throughout.
+    a.send_file_chunk(file, vec![7; CHUNK_BYTES], deadline())?;
+    assert!(matches!(listen(&mut b), V::Incoming(_)));
+    assert!(matches!(listen(&mut b), V::Ended(_)));
+    assert!(matches!(next(&mut b), FileEvent::Chunk { .. }));
+    Ok(())
+}
+
+#[test]
 fn an_incoming_call_only_limits_uploads_after_local_acceptance() -> io::Result<()> {
     let (mut a, mut b) = sessions()?;
     let (x, y) = ring_pair(&mut a, &mut b);

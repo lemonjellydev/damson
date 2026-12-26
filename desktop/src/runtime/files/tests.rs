@@ -40,6 +40,7 @@ struct Side {
     events: Receiver<Tell>,
     last: Option<RowId>,
     counter: u64,
+    limited: bool,
     texts: usize,
 }
 fn profile(name: &str) -> Identity {
@@ -109,6 +110,7 @@ impl Side {
             events: rx,
             last: None,
             counter: 0,
+            limited: false,
             texts: 0,
         }
     }
@@ -121,6 +123,7 @@ impl Side {
             store: &mut self.store,
             last: &mut self.last,
             counter: &mut self.counter,
+            limited: self.limited,
             out: &self.out,
         };
         if act(&mut self.files, &mut c).is_err() {
@@ -316,6 +319,77 @@ fn cancel_or_disconnect_before_the_end_never_publishes() {
         assert!(a.reopen() == [FileStatus::Stopped]);
         assert!(b.reopen() == [FileStatus::Stopped]);
         assert_eq!(out.count(), 0);
+    }
+}
+
+#[test]
+fn a_call_elsewhere_on_either_side_or_both_never_blocks_a_file() {
+    let source = Folder::new();
+    let path = source.0.join("file");
+    for (sender, recipient) in [(true, false), (false, true), (true, true)] {
+        for size in [1, 4096, 65_536, 131_073] {
+            let (mut a, mut b) = pair();
+            (a.limited, b.limited) = (sender, recipient);
+            let out = Folder::new();
+            let bytes: Vec<u8> = (0..size).map(|n| (n % 251) as u8).collect();
+            fs::write(&path, &bytes).unwrap();
+            a.send(&path);
+            drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+            b.accept(&out.0);
+            drive(&mut a, &mut b, |a, b| {
+                if let Some(u) = a.files.upload.as_ref().filter(|_| sender) {
+                    assert!(u.sent - u.written <= 2 * 4096, "upload ignored the limit");
+                }
+                all_done(a, b)
+            });
+            assert!(a.reopen() == [FileStatus::Complete]);
+            assert!(b.reopen() == [FileStatus::Complete]);
+            assert!(fs::read(out.0.join("file")).unwrap() == bytes);
+        }
+    }
+}
+
+#[test]
+fn pending_progress_is_discarded_on_stop_or_disconnect_and_flushed_on_hangup() {
+    let source = Folder::new();
+    let path = source.0.join("file");
+    fs::write(&path, vec![42; 1_234_567]).unwrap();
+    for stop in 0..4 {
+        let (mut a, mut b) = pair();
+        b.limited = true;
+        let out = Folder::new();
+        a.send(&path);
+        drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+        b.accept(&out.0);
+        drive(&mut a, &mut b, |a, b| {
+            let told = a.files.upload.as_ref().unwrap().written;
+            b.files.download.as_ref().is_some_and(|d| {
+                matches!(d.receipt.state, FileState::Transferring(n) if told > 0 && n > told + 32_768)
+            })
+        });
+        match stop {
+            0 => a.run(|f, c| f.stop(c, c.last.unwrap())),
+            1 => b.run(|f, c| f.stop(c, c.last.unwrap())),
+            2 => {
+                a.disconnect();
+                b.disconnect();
+            }
+            _ => b.limited = false,
+        }
+        drive(&mut a, &mut b, all_done);
+        let (status, files) = if stop == 3 {
+            (FileStatus::Complete, 1)
+        } else {
+            (FileStatus::Stopped, 0)
+        };
+        assert!(a.reopen() == [status]);
+        assert!(b.reopen() == [status]);
+        assert_eq!(out.count(), files);
+        if stop < 2 {
+            // Stopping a transfer leaves the session available for a new offer.
+            a.send(&path);
+            drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+        }
     }
 }
 

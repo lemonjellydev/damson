@@ -1,6 +1,7 @@
 //! File offers live only on the current authenticated session. A history row
 //! belongs to one local attempt and is never used to restart a transfer.
 mod io;
+mod reports;
 mod save;
 #[cfg(test)]
 mod tests;
@@ -11,6 +12,7 @@ use damson_core::{IncomingKey, MessageKey, PeerId, history::Key};
 use damson_transport::{FileConfirmationError, FileEvent, FileId, Session};
 pub(crate) use io::measure;
 use io::{ReadEvent, Reader, WriteEvent, Writer};
+use reports::Reports;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
@@ -36,6 +38,8 @@ struct Context<'a> {
     store: &'a mut Store,
     last: &'a mut Option<RowId>,
     counter: &'a mut u64,
+    /// A local call in a different chat shares this link.
+    limited: bool,
     out: &'a Output,
 }
 
@@ -196,9 +200,25 @@ struct Download {
     file: FileId,
     receipt: Receipt,
     writer: Writer,
+    reports: Reports,
     // If contact ended after End, finish saving without sending a receipt.
     detached: bool,
     canceling: bool,
+}
+
+impl Download {
+    fn report_progress(&mut self, c: &mut Context) -> ConnectionResult {
+        if self.detached || self.canceling {
+            return Ok(());
+        }
+        let now = Instant::now();
+        while let Some(n) = self.reports.next(c.limited, now) {
+            c.session()?
+                .file_written(self.file, n, until())
+                .map_err(|_| ())?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -418,6 +438,7 @@ impl Transfers {
         c.gone(id);
         self.download = Some(Download {
             file,
+            reports: Reports::new(row.size, Instant::now()),
             receipt: row,
             writer: preparing.unwrap(),
             detached: false,
@@ -613,15 +634,14 @@ impl Transfers {
                 if !d.detached && d.receipt.active.elapsed() >= IDLE {
                     return Err(());
                 }
-                return Ok(());
+                return d.report_progress(c);
             }
             Err(TryRecvError::Disconnected) => WriteEvent::Failed(FileProblem::Leftover),
         };
         if let WriteEvent::Written(n) = event {
             if !d.canceling {
-                c.session()?
-                    .file_written(d.file, n, until())
-                    .map_err(|_| ())?;
+                d.reports.written(n, Instant::now());
+                d.report_progress(c)?;
                 d.receipt.progress(c, n);
             }
             return Ok(());
@@ -684,6 +704,9 @@ impl Transfers {
         {
             return Err(());
         }
+        if let Some(session) = c.session.as_deref_mut() {
+            session.limit_upload(c.limited);
+        }
         self.poll_discard();
         self.selected(c)?;
         self.prepared(c)?;
@@ -723,6 +746,7 @@ impl Worker<'_> {
         action: impl FnOnce(&mut Transfers, &mut Context) -> ConnectionResult,
     ) {
         let index = chat.0 as usize;
+        let limited = self.in_call_elsewhere(chat);
         let talk = &mut self.talks[index];
         let last = talk.last;
         let mut c = Context {
@@ -733,6 +757,7 @@ impl Worker<'_> {
             last: &mut talk.last,
             counter: &mut self.request_id,
             session: talk.session.as_mut(),
+            limited,
             out: self.out,
         };
         let result = action(&mut talk.files, &mut c);

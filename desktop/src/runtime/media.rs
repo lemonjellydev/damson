@@ -52,6 +52,13 @@ impl Media {
     }
 }
 impl Worker<'_> {
+    /// Only dialing or accepting a call reserves bandwidth in other chats.
+    /// An unanswered incoming call cannot slow a transfer.
+    pub(super) fn in_call_elsewhere(&self, chat: ChatId) -> bool {
+        self.media
+            .as_ref()
+            .is_some_and(|m| m.state.chat != chat && m.state.phase != CallPhase::Ringing)
+    }
     fn show_call(&mut self, chat: ChatId, id: CallId, token: Token, phase: CallPhase) {
         let state = CallState {
             id,

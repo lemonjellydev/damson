@@ -123,6 +123,9 @@ answers. **Mute** turns off your microphone. **Deafen** silences both
 directions and remembers your mute setting. A disconnect ends the call.
 Damson does not save call audio or automatically restart a call.
 
+When you make or answer a call, Damson slows file transfers to leave
+bandwidth for audio. This also applies to files in other chats.
+
 Each friend can ring you up to four times in 30 seconds. Reconnecting
 does not reset the limit. While the limit applies, Damson declines extra
 calls from that friend and keeps the chat open.

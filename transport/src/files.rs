@@ -190,6 +190,8 @@ impl Direction {
 pub(super) struct Files {
     outgoing: Direction,
     incoming: Direction,
+    /// Another session is using the local connection for a call.
+    limited: bool,
 }
 
 impl Files {
@@ -321,20 +323,38 @@ impl Session {
         self.send_packet(id, Packet::Accept, until)
     }
 
+    /// Maximum outstanding file chunks while a call uses the connection.
+    pub const CALL_FILE_CHUNKS: u64 = 2;
+    /// Minimum interval between file chunks during a call.
+    pub const CALL_FILE_INTERVAL: Duration = Duration::from_millis(40);
+
+    /// Reserve bandwidth for a call on a different session. Clearing this flag
+    /// leaves pacing for a call on the current session in effect.
+    pub fn limit_upload(&mut self, limited: bool) {
+        if let Some(files) = &mut self.files {
+            files.limited = limited;
+        }
+    }
+
     /// Exact size of the next permitted chunk. Zero means wait or finish.
     pub fn file_allowance(&self, file: FileId) -> usize {
         if self.link.is_none() {
             return 0;
         }
-        self.files
+        let Some(files) = &self.files else {
+            return 0;
+        };
+        let limited = files.limited || self.calls.as_ref().is_some_and(|c| c.should_pace_files());
+        files
+            .outgoing
+            .active
             .as_ref()
-            .and_then(|f| f.outgoing.active.as_ref())
             .filter(|t| t.file == file && !t.stopping)
             .filter(|t| {
-                (t.sent - t.written < 2 * CHUNK_BYTES as u64
+                (t.sent - t.written < Self::CALL_FILE_CHUNKS * CHUNK_BYTES as u64
                     && t.sent_at
-                        .is_none_or(|sent| sent.elapsed() >= Duration::from_millis(40)))
-                    || !self.calls.as_ref().is_some_and(|c| c.should_pace_files())
+                        .is_none_or(|sent| sent.elapsed() >= Self::CALL_FILE_INTERVAL))
+                    || !limited
             })
             .map_or(0, Transfer::allowance)
     }

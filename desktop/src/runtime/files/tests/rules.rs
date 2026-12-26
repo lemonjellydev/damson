@@ -12,6 +12,7 @@ impl Side {
             store: &mut self.store,
             last: &mut self.last,
             counter: &mut self.counter,
+            limited: self.limited,
             out: &self.out,
         };
         self.files.poll(&mut c).is_ok()

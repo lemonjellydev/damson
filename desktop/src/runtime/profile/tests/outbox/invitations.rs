@@ -63,6 +63,87 @@ pub(super) fn answer_call(
 }
 
 #[test]
+fn only_dialing_or_answering_limits_transfers_in_other_chats() {
+    let (p, b, rx) = Profiles::new();
+    let mut w = p.open(Some(b));
+    let mut other = p.connect(&mut w);
+    let mut store = Store::create(
+        &p.root.join("peer"),
+        EncryptedRecords::new(&random().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let limits = |w: &Worker| [0, 1].map(|chat| w.in_call_elsewhere(ChatId(chat)));
+    let state = |rx: &Receiver<Tell>| {
+        rx.try_iter()
+            .filter_map(|e| match e {
+                Tell::Call(state) => Some(state.id),
+                _ => None,
+            })
+            .last()
+            .unwrap()
+    };
+    assert_eq!(limits(&w), [false, false]);
+
+    // Ringing, then declined.
+    other.ring(until()).unwrap();
+    wait(|| w.receive(0));
+    assert_eq!(limits(&w), [false, false]);
+    w.command(Ask::EndCall(state(&rx)));
+    assert_eq!(limits(&w), [false, false]);
+    assert!(matches!(
+        other.next_event(until(), &mut store),
+        Ok(Event::Call(CallEvent::Ended(_)))
+    ));
+    wait(|| w.receive(0));
+
+    // Answered here, then ended by the other side.
+    let token = other.ring(until()).unwrap();
+    wait(|| w.receive(0));
+    w.command(Ask::AnswerCall(state(&rx)));
+    assert_eq!(limits(&w), [false, true]);
+    assert!(matches!(
+        other.next_event(until(), &mut store),
+        Ok(Event::Call(CallEvent::Connected(_)))
+    ));
+    wait(|| w.receive(0));
+    assert_eq!(limits(&w), [false, true]);
+    other.hang_up(token, until()).unwrap();
+    wait(|| {
+        w.receive(0);
+        w.media.is_none()
+    });
+    assert_eq!(limits(&w), [false, false]);
+    wait(|| {
+        w.pump_audio();
+        w.draining.is_none()
+    });
+
+    // Called from here, then declined by the other side.
+    let ask = Ask::Call {
+        chat: ChatId(0),
+        ticket: Ticket(9),
+    };
+    p.out.audio.stop_if_needed(&ask);
+    w.command(ask);
+    assert_eq!(limits(&w), [false, true]);
+    let theirs = loop {
+        match other.next_event(until(), &mut store).unwrap() {
+            Event::Call(CallEvent::Incoming(token)) => break token,
+            Event::Call(_) => {}
+            _ => panic!("unexpected event"),
+        }
+    };
+    other.hang_up(theirs, until()).unwrap();
+    wait(|| {
+        w.receive(0);
+        w.media.is_none()
+    });
+    assert_eq!(limits(&w), [false, false]);
+    drop((w, other, store));
+    fs::remove_dir_all(&p.root).unwrap();
+}
+
+#[test]
 fn a_late_accept_keeps_the_call_and_the_outstanding_receipt() {
     let (p, b, rx) = Profiles::new();
     let mut w = p.open(Some(b));
