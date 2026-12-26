@@ -1357,7 +1357,7 @@ impl App {
         let code = invitation.filter(|_| expires.is_some());
         let code = code.map_or("", |i| &i.code);
         let asked = match self.page {
-            Page::Request(id) => self.talks.requests.iter().find(|r| r.id == id),
+            Page::Request(id) => self.talks.displayed_request(id),
             _ => None,
         };
         let rival = asked.is_some_and(|r| self.talks.has_rival(r));

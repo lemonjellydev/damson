@@ -1,5 +1,6 @@
 //! Serial ownership of the open profile and its connections. The window
 //! exchanges bounded commands and events without blocking on storage or I/O.
+mod approval;
 mod audio;
 mod devices;
 mod media;
@@ -150,11 +151,12 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
     let mut delay = Duration::ZERO;
     loop {
         match rx.recv_timeout(delay) {
-            Ok(Ask::Shutdown) => {
+            final_command @ (Ok(Ask::Shutdown) | Err(RecvTimeoutError::Disconnected)) => {
                 worker.leave_call();
+                let retired = worker.stop_pairing();
                 worker.finish_closing();
                 // Persist verification before a locked history can delay shutdown.
-                if worker.profile.close().is_err() {
+                if final_command.is_ok() && worker.profile.close().is_err() {
                     for (i, _) in worker
                         .profile
                         .friends()
@@ -168,13 +170,9 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
                         });
                     }
                 }
-                worker.finish_drafts();
-                worker.finish_files();
-                break;
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                worker.leave_call();
-                worker.finish_closing();
+                for id in retired {
+                    worker.retire_queue(id, true);
+                }
                 worker.finish_drafts();
                 worker.finish_files();
                 break;
@@ -275,6 +273,7 @@ impl Talk {
 const REPAIR_BUDGET: Duration = Duration::from_millis(100);
 
 struct Worker<'a> {
+    commits: approval::Commitments,
     root: &'a Path,
     profile: Opened,
     media: Option<media::Media>,
@@ -306,6 +305,7 @@ impl<'a> Worker<'a> {
             online: true,
             offer: None,
             joining: None,
+            commits: Default::default(),
             request_id: 0,
             turn: 0,
         };
@@ -436,6 +436,9 @@ impl<'a> Worker<'a> {
                 // A failed hang-up can drain buffered messages. Resolve the
                 // contact change first so revocation can interrupt the stream.
                 let revoking = matches!(change, Management::Block | Management::Remove);
+                if revoking {
+                    self.withdraw(chat);
+                }
                 let result = self.profile.manage(chat, change);
                 if self
                     .profile
@@ -474,15 +477,7 @@ impl<'a> Worker<'a> {
                 self.online = ask == Ask::GoOnline;
                 if !self.online {
                     self.leave_call();
-                    self.revoke();
-                    if let Some((ticket, mut dial)) = self.joining.take() {
-                        dial.cancel();
-                        drop(dial);
-                        self.out.emit(Tell::Joined {
-                            ticket,
-                            result: Err(CodeProblem::Stopped),
-                        });
-                    }
+                    self.offline_pairing();
                 }
                 for i in 0..self.talks.len() {
                     if !self.online {
@@ -535,47 +530,9 @@ impl<'a> Worker<'a> {
             Ask::EndCall(id) => self.end_call(id),
             Ask::Invite => self.invite(),
             Ask::Revoke => self.revoke(),
-            Ask::Join { ticket, code } => {
-                let dial = if !self.online || self.joining.is_some() {
-                    Err(CodeProblem::NotConnected)
-                } else if code.len() > pairing::MAX_CODE_BYTES {
-                    Err(CodeProblem::NotValid)
-                } else {
-                    Dial::new(&code.replace(' ', ""), &self.profile.identity)
-                };
-                match dial {
-                    Ok(dial) => self.joining = Some((ticket, dial)),
-                    Err(why) => self.out.emit(Tell::Joined {
-                        ticket,
-                        result: Err(why),
-                    }),
-                }
-            }
-            Ask::StopJoining { ticket } => {
-                if let Some((current, dial)) = &mut self.joining
-                    && ticket == *current
-                {
-                    dial.cancel();
-                }
-            }
-            Ask::Answer { request, accept } => {
-                let result = self.offer.as_mut().ok_or(Answered::Gone).and_then(|o| {
-                    o.answer(request, accept, self.profile.friends(), |id| {
-                        self.talks[id.0 as usize].session.is_some()
-                    })
-                });
-                let how = match result {
-                    Ok(contact) => self
-                        .connect(contact, None)
-                        .map(Answered::Accepted)
-                        .unwrap_or(Answered::Uncertain),
-                    Err(how) => how,
-                };
-                self.out.emit(Tell::Answered { request, how });
-                if let Some(offer) = &self.offer {
-                    self.out.emit(Tell::Requests(offer.requests()));
-                }
-            }
+            Ask::Join { ticket, code } => self.join(ticket, code),
+            Ask::StopJoining { ticket } => self.cancel_join(ticket),
+            Ask::Answer { request, accept } => self.answer(request, accept),
             Ask::Compare(chat) => self.out.emit(Tell::Comparison {
                 chat,
                 value: vault::hex(&self.profile.friend(chat).local[..]),
@@ -593,103 +550,6 @@ impl<'a> Worker<'a> {
             Ask::Reconnect(_) | Ask::Shutdown | Ask::CreateProfile(_) | Ask::OpenProfile(_) => {}
         }
     }
-    fn invite(&mut self) {
-        self.revoke();
-        if self.online
-            && let Ok(mut offer) = Offer::new(&self.profile.identity)
-            && let Ok(code) = offer.code()
-        {
-            self.offer = Some(offer);
-            self.out.emit(Tell::Invitation(Some(Invitation {
-                code,
-                expires: network::now() + pairing::LIFETIME.as_secs() as i64,
-            })));
-        } else {
-            self.out.emit(Tell::NoInvitation(Problem::NotConnected));
-        }
-    }
-    fn revoke(&mut self) {
-        if self.offer.take().is_some() {
-            self.out.emit(Tell::Requests(Vec::new()));
-            self.out.emit(Tell::Invitation(None));
-        }
-    }
-
-    fn connect(&mut self, contact: Contact, known: Option<ChatId>) -> Result<ChatId, CodeProblem> {
-        let (id, replacement) = if let Some(id) = known {
-            if !self.profile.friend(id).can_connect()
-                || self.profile.friend(id).public != contact.public_key()
-            {
-                return Err(CodeProblem::Uncertain);
-            }
-            (id, None)
-        } else {
-            if network::blocked(self.profile.friends(), contact.public_key()) {
-                return Err(CodeProblem::Blocked);
-            }
-            if !profile::has_room_for(self.profile.friends(), contact.public_key()) {
-                return Err(CodeProblem::ContactLimit);
-            }
-            // The requester learns the inviter's key only after approval.
-            if let Some(i) = self
-                .profile
-                .friends()
-                .iter()
-                .position(|f| f.public == contact.public_key())
-            {
-                // Check for a queued close without waiting for more input.
-                // Keep the existing connection if the result is inconclusive.
-                let until = Instant::now() + REPAIR_BUDGET;
-                while self.talks[i].session.is_some() {
-                    if Instant::now() >= until || !self.receive(i) {
-                        return Err(CodeProblem::AlreadyConnected);
-                    }
-                }
-            }
-            let staged = self.profile.stage(&contact);
-            // A new pending entry can be installed before a sync failure.
-            if self.talks.len() < self.profile.friends().len() {
-                self.report_contact_limit();
-            }
-            self.talks
-                .resize_with(self.profile.friends().len(), Talk::new);
-            let Ok((id, replacement)) = staged else {
-                self.chats();
-                return Err(CodeProblem::Uncertain);
-            };
-            if replacement.is_some() {
-                self.disconnect(id.0 as usize);
-                self.chats();
-            } else {
-                self.talks[id.0 as usize] = Talk::new();
-            }
-            (id, replacement)
-        };
-        let session = contact
-            .start_chat(self.profile.friend(id).peer, deadline())
-            .map_err(|_| CodeProblem::Uncertain)?;
-        let prior = replacement
-            .as_ref()
-            .map(|_| self.profile.friend(id).route.clone());
-        let activation = self.profile.activate(id, replacement);
-        if prior.is_some_and(|route| route != self.profile.friend(id).route) {
-            self.retire_queue(id, activation.is_ok());
-        }
-        self.reload_queue(id.0 as usize);
-        self.refresh_requests();
-        if activation.is_err() {
-            self.chats();
-            return Err(CodeProblem::Uncertain);
-        }
-        let talk = &mut self.talks[id.0 as usize];
-        talk.session = Some(session);
-        talk.listener = None;
-        talk.dial = None;
-        talk.reconnecting = false;
-        self.chats();
-        Ok(id)
-    }
-
     fn refresh_requests(&mut self) {
         if let Some(offer) = &mut self.offer
             && offer.refresh(&mut self.request_id, self.profile.friends())
@@ -702,7 +562,7 @@ impl<'a> Worker<'a> {
         let t = &mut self.talks[i];
         let id = ChatId(i as u64);
         let f = self.profile.friend(id);
-        if !f.can_connect() {
+        if !f.can_connect() || self.commits.reserved(id, &f.public) {
             return;
         }
         if let Some(offer) = &mut t.listener {
@@ -756,24 +616,7 @@ impl<'a> Worker<'a> {
         if !self.online {
             return Duration::from_secs(if checking { 1 } else { 60 });
         }
-        if let Some(offer) = &mut self.offer {
-            if !offer.live() {
-                self.revoke();
-            } else if offer.poll(&mut self.request_id, self.profile.friends()) {
-                self.out.emit(Tell::Requests(offer.requests()));
-            }
-        }
-        if let Some((ticket, dial)) = &mut self.joining {
-            let ticket = *ticket;
-            let asked = dial.asked();
-            if let Some(result) = dial.poll() {
-                self.joining = None;
-                let result = result.and_then(|contact| self.connect(contact, None));
-                self.out.emit(Tell::Joined { ticket, result });
-            } else if !asked && dial.asked() {
-                self.out.emit(Tell::Asked { ticket });
-            }
-        }
+        self.poll_pairing();
         let count = self.talks.len();
         let mut active = false;
         // Give reconnects a turn even when another chat has continuous traffic.
@@ -797,6 +640,7 @@ impl<'a> Worker<'a> {
             }
         }
         if active
+            || self.commits.active()
             || self.joining.is_some()
             || self.offer.is_some()
             || self.talks.iter().any(|t| t.dial.is_some())

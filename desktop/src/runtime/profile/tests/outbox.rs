@@ -6,6 +6,7 @@ use damson_transport::{Event, Role, Session};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, sync_channel};
 
+mod approval;
 mod invitations;
 mod relay;
 

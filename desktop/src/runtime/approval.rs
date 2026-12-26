@@ -1,0 +1,699 @@
+//! The profile worker owns contact changes and durable activation. Network
+//! jobs confirm identities and exchange readiness without holding up other
+//! conversations. Only one outgoing request and one approval may be in flight.
+
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Answer(RequestId),
+    Join(Ticket),
+}
+struct Staged {
+    id: ChatId,
+    replacement: Option<profile::Friend>,
+    initial: profile::Friend,
+}
+struct Activation {
+    id: ChatId,
+    changed_route: bool,
+    durable: bool,
+}
+struct Installing {
+    origin: Origin,
+    concurrent: Option<RequestId>,
+    staged: Staged,
+    proof: network::Proof<std::io::Result<Session>>,
+}
+#[derive(Default)]
+pub(super) struct Commitments {
+    create_after_answer: bool,
+    approval: Option<(RequestId, network::Approval)>,
+    installing: Vec<Installing>,
+    // The other end can close a redundant stream before this side
+    // learns the identity on the surviving connection.
+    interrupted: Option<(RequestId, Vec<u8>)>,
+    // At most one join and one answer can refer to the same person.
+    // Report the selected route's outcome to both callers.
+    together: Option<(Origin, Origin)>,
+    // The preferred route may finish before the other attempt reveals
+    // its contact. Only that specific attempt can share the outcome.
+    established: Option<(Origin, ChatId)>,
+}
+impl Commitments {
+    fn handling(&self, answer: bool) -> bool {
+        self.together.is_some()
+            || (answer && self.interrupted.is_some())
+            || self
+                .installing
+                .iter()
+                .any(|op| matches!(op.origin, Origin::Answer(_)) == answer)
+    }
+    pub(super) fn active(&self) -> bool {
+        self.approval.is_some() || !self.installing.is_empty() || self.interrupted.is_some()
+    }
+
+    pub(super) fn reserved(&self, id: ChatId, public: &[u8]) -> bool {
+        self.approval
+            .as_ref()
+            .is_some_and(|(_, a)| a.public == public)
+            || self
+                .interrupted
+                .as_ref()
+                .is_some_and(|(_, key)| key == public)
+            || self.holds(id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn answer_finished(&self) -> bool {
+        self.approval
+            .as_ref()
+            .is_some_and(|(_, a)| a.result.finished())
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_finished(&self) -> bool {
+        self.installing.iter().any(|op| op.proof.finished())
+    }
+
+    fn holds(&self, id: ChatId) -> bool {
+        self.installing.iter().any(|op| op.staged.id == id)
+    }
+}
+
+impl Worker<'_> {
+    // On exit collect completed starts without querying history or
+    // starting another handshake. Retire old queues after profile close.
+    pub(super) fn stop_pairing(&mut self) -> Vec<ChatId> {
+        self.joining = None;
+        self.offer = None;
+        let mut retired = Vec::new();
+        for mut op in std::mem::take(&mut self.commits).installing {
+            if let Some(Ok(Ok(session))) = op.proof.stop() {
+                drop(session);
+                if let Ok(Activation {
+                    id,
+                    changed_route: true,
+                    durable: true,
+                }) = self.activate_contact(op.staged)
+                {
+                    retired.push(id);
+                }
+            }
+        }
+        retired
+    }
+
+    pub(super) fn withdraw(&mut self, chat: ChatId) {
+        if let Some(friend) = self.profile.friends().get(chat.0 as usize) {
+            // The outgoing request may not have learned this key yet.
+            let public = friend.public.clone();
+            if let Some((_, dial)) = &mut self.joining {
+                dial.exclude(chat);
+            }
+            self.stop_contacts(|_, key| key == public);
+        }
+    }
+
+    pub(super) fn offline_pairing(&mut self) {
+        self.finish_starts();
+        if let Some((request, _)) = &self.commits.approval {
+            let answer = Origin::Answer(*request);
+            if let Some(id) = self.activation_for(answer) {
+                self.commits.approval = None;
+                self.report_pair(answer, Ok(id));
+            }
+        }
+        self.stop_contacts(|_, _| true);
+        self.revoke();
+        if let Some((ticket, mut dial)) = self.joining.take() {
+            let stopped = if dial.uncertain() {
+                CodeProblem::Uncertain
+            } else {
+                CodeProblem::Stopped
+            };
+            dial.cancel();
+            drop(dial);
+            self.out.emit(Tell::Joined {
+                ticket,
+                result: Err(stopped),
+            });
+        }
+    }
+    pub(super) fn join(&mut self, ticket: Ticket, code: String) {
+        let dial = if !self.online || self.joining.is_some() || self.commits.handling(false) {
+            Err(CodeProblem::NotConnected)
+        } else if code.len() > pairing::MAX_CODE_BYTES {
+            Err(CodeProblem::NotValid)
+        } else {
+            Dial::new(&code.replace(' ', ""), &self.profile.identity)
+        };
+        match dial {
+            Ok(dial) => {
+                if matches!(self.commits.established, Some((Origin::Join(_), _))) {
+                    self.commits.established = None;
+                }
+                self.joining = Some((ticket, dial));
+            }
+            Err(why) => self.out.emit(Tell::Joined {
+                ticket,
+                result: Err(why),
+            }),
+        }
+    }
+    pub(super) fn cancel_join(&mut self, ticket: Ticket) {
+        let join = Origin::Join(ticket);
+        // The approval may still be waiting for the peer's reply.
+        // The authenticated join already proved the same identity.
+        if let Some((request, _)) = &self.commits.approval
+            && self
+                .commits
+                .installing
+                .iter()
+                .any(|op| op.origin == join && op.concurrent == Some(*request))
+        {
+            self.commits.together = Some((join, Origin::Answer(*request)));
+            self.commits.approval = None;
+        }
+        if let Some((selected, other)) = self.commits.together
+            && (selected == join || other == join)
+        {
+            // The explicit acceptance remains valid if the user
+            // cancels the redundant join for the same identity.
+            if selected == join
+                && let Some(start) = self
+                    .commits
+                    .installing
+                    .iter_mut()
+                    .find(|op| op.origin == join)
+            {
+                start.origin = other;
+            }
+            self.commits.together = None;
+            self.out.emit(Tell::Joined {
+                ticket,
+                result: Err(CodeProblem::Stopped),
+            });
+        }
+        self.stop_contacts(|origin, _| origin == Origin::Join(ticket));
+        if let Some((current, dial)) = &mut self.joining
+            && ticket == *current
+        {
+            dial.cancel();
+        }
+    }
+    pub(super) fn answer(&mut self, request: RequestId, accept: bool) {
+        let had = self.offer.is_some();
+        let result = Offer::begin(
+            &mut self.offer,
+            request,
+            accept,
+            self.profile.friends(),
+            |id| self.commits.holds(id) || self.talks[id.0 as usize].session.is_some(),
+        );
+        match result {
+            Ok(op) => {
+                if matches!(self.commits.established, Some((Origin::Answer(_), _))) {
+                    self.commits.established = None;
+                }
+                if let Some(i) = self
+                    .profile
+                    .friends()
+                    .iter()
+                    .position(|f| f.public == op.public)
+                {
+                    // A suspended reconnect can leave the peer waiting for a
+                    // response on a stream this worker no longer polls.
+                    self.talks[i].listener = None;
+                    self.talks[i].dial = None;
+                }
+                self.commits.approval = Some((request, op));
+            }
+            Err(how) => self.out.emit(Tell::Answered { request, how }),
+        }
+        if let Some(offer) = &self.offer {
+            self.out.emit(Tell::Requests(offer.requests()));
+        } else if had {
+            self.out.emit(Tell::Requests(Vec::new()));
+            self.out.emit(Tell::Invitation(None));
+        }
+    }
+    pub(super) fn invite(&mut self) {
+        if self.commits.approval.is_some() || self.commits.handling(true) {
+            self.commits.create_after_answer = true;
+            return;
+        }
+        self.revoke();
+        if self.online
+            && let Ok(mut offer) = Offer::new(&self.profile.identity)
+            && let Ok(code) = offer.code()
+        {
+            self.offer = Some(offer);
+            self.out.emit(Tell::Invitation(Some(Invitation {
+                code,
+                expires: network::now() + pairing::LIFETIME.as_secs() as i64,
+            })));
+        } else {
+            self.out.emit(Tell::NoInvitation(Problem::NotConnected));
+        }
+    }
+    pub(super) fn revoke(&mut self) {
+        if self.offer.take().is_some() {
+            self.out.emit(Tell::Requests(Vec::new()));
+            self.out.emit(Tell::Invitation(None));
+        }
+        if std::mem::take(&mut self.commits.create_after_answer) {
+            self.out.emit(Tell::InvitationCanceled);
+        }
+    }
+
+    pub(super) fn poll_pairing(&mut self) {
+        self.progress_contacts();
+        if self.commits.create_after_answer
+            && self.commits.approval.is_none()
+            && !self.commits.handling(true)
+        {
+            self.commits.create_after_answer = false;
+            self.invite();
+        }
+        if let Some(offer) = &mut self.offer {
+            if !offer.live() {
+                self.revoke();
+            } else if offer.poll(&mut self.request_id, self.profile.friends()) {
+                self.out.emit(Tell::Requests(offer.requests()));
+            }
+        }
+        if let Some((ticket, dial)) = &mut self.joining {
+            let ticket = *ticket;
+            let asked = dial.asked();
+            if let Some(result) = dial.poll() {
+                let result = result.and_then(|contact| {
+                    if dial.excluded(self.profile.friends(), contact.public_key()) {
+                        Err(CodeProblem::Stopped)
+                    } else {
+                        Ok(contact)
+                    }
+                });
+                self.joining = None;
+                if let Some((request, key)) = self.commits.interrupted.take() {
+                    let answer = Origin::Answer(request);
+                    if result.as_ref().is_ok_and(|c| c.public_key() == key) {
+                        self.commits.together = Some((Origin::Join(ticket), answer));
+                    } else {
+                        self.report_pair(answer, Err(CodeProblem::Uncertain));
+                    }
+                }
+                match result {
+                    Ok(contact) => self.start_contact(Origin::Join(ticket), contact),
+                    Err(why) => self.out.emit(Tell::Joined {
+                        ticket,
+                        result: Err(why),
+                    }),
+                }
+            } else if !asked && dial.asked() {
+                self.out.emit(Tell::Asked { ticket });
+            }
+        }
+    }
+
+    fn report_pair(&mut self, origin: Origin, result: Result<ChatId, CodeProblem>) {
+        self.refresh_requests();
+        self.report_origin(origin, result);
+        if let Some((primary, other)) = self.commits.together
+            && primary == origin
+        {
+            self.commits.together = None;
+            self.report_origin(other, result);
+        }
+    }
+
+    fn report_origin(&self, origin: Origin, result: Result<ChatId, CodeProblem>) {
+        match origin {
+            Origin::Join(ticket) => self.out.emit(Tell::Joined { ticket, result }),
+            Origin::Answer(request) => {
+                let how = match result {
+                    Ok(id) => Answered::Accepted(id),
+                    Err(CodeProblem::AlreadyConnected) => Answered::AlreadyConnected,
+                    Err(_) => Answered::Uncertain,
+                };
+                self.out.emit(Tell::Answered { request, how });
+            }
+        }
+    }
+
+    // Crossed invitations must settle on the same connection at both ends.
+    // The lower public key's invitation wins regardless of arrival order.
+    fn share_contact(&mut self, origin: Origin, public: &[u8]) -> bool {
+        let preferred =
+            matches!(origin, Origin::Answer(_)) == (self.profile.identity.public_key() < public);
+        if let Some((waiting, id)) = self.commits.established
+            && waiting == origin
+        {
+            self.commits.established = None;
+            let f = self.profile.friend(id);
+            if !preferred && f.public == public && f.bond == Some(Bond::Friend) {
+                self.report_pair(origin, Ok(id));
+                return true;
+            }
+        }
+        if let Some((id, approval)) = &self.commits.approval
+            && approval.public == public
+            && !preferred
+        {
+            self.commits.together = Some((Origin::Answer(*id), origin));
+            return true;
+        }
+        if let Some(i) = self
+            .commits
+            .installing
+            .iter()
+            .position(|op| op.staged.initial.public == public)
+        {
+            let other = self.commits.installing[i].origin;
+            if preferred {
+                drop(self.commits.installing.swap_remove(i));
+                self.commits.together = Some((origin, other));
+            } else {
+                self.commits.together = Some((other, origin));
+                return true;
+            }
+        }
+        false
+    }
+
+    fn start_contact(&mut self, origin: Origin, contact: Contact) {
+        if self.share_contact(origin, contact.public_key()) {
+            return;
+        }
+        match self.prepare_contact(&contact, None) {
+            Err(why) => self.report_pair(origin, Err(why)),
+            Ok(staged) => {
+                let peer = staged.initial.peer;
+                let end = deadline();
+                let proof = contact.interrupter().and_then(|stop| {
+                    network::Proof::spawn(stop, move || contact.start_chat(peer, end))
+                });
+                match proof {
+                    Ok(proof) => {
+                        let concurrent = self.commits.approval.as_ref().and_then(|(id, op)| {
+                            (op.public == staged.initial.public).then_some(*id)
+                        });
+                        self.commits.installing.push(Installing {
+                            origin,
+                            concurrent,
+                            staged,
+                            proof,
+                        });
+                    }
+                    Err(_) => self.report_pair(origin, Err(CodeProblem::Uncertain)),
+                }
+            }
+        }
+    }
+
+    fn activation_for(&mut self, origin: Origin) -> Option<ChatId> {
+        let (waiting, id) = self.commits.established?;
+        if waiting != origin || self.profile.friend(id).bond != Some(Bond::Friend) {
+            return None;
+        }
+        self.commits.established = None;
+        Some(id)
+    }
+
+    // Only wait on a decision already in progress. A request still
+    // awaiting user consent can outlive the confirmation deadline.
+    fn wait_for_identity(&mut self, request: RequestId, key: Vec<u8>) -> bool {
+        if self.commits.together.is_none()
+            && self.joining.as_mut().is_some_and(|(_, d)| d.deciding())
+        {
+            self.commits.interrupted = Some((request, key));
+            return true;
+        }
+        false
+    }
+
+    fn progress_contacts(&mut self) {
+        self.finish_starts();
+        if let Some((_, approval)) = &mut self.commits.approval
+            && let Some(result) = approval.result.poll()
+            && let Some((request, approval)) = self.commits.approval.take()
+        {
+            match result.unwrap_or(Err(Answered::Uncertain)) {
+                Ok(contact) => self.start_contact(Origin::Answer(request), contact),
+                Err(how) => {
+                    // A second transport can fail after the selected one
+                    // proved the same authenticated contact. Only that
+                    // attempt's activation can confirm the friendship.
+                    let answer = Origin::Answer(request);
+                    if let Some(id) = self.activation_for(answer) {
+                        self.report_pair(answer, Ok(id));
+                        return;
+                    }
+                    if let Some(op) = self
+                        .commits
+                        .installing
+                        .iter()
+                        .find(|op| op.concurrent == Some(request))
+                    {
+                        self.commits.together = Some((op.origin, answer));
+                        return;
+                    }
+                    if how == Answered::Uncertain
+                        && self.wait_for_identity(request, approval.public)
+                    {
+                        return;
+                    }
+                    self.out.emit(Tell::Answered { request, how });
+                    if let Some((_, other)) = self.commits.together.take() {
+                        self.report_origin(other, Err(CodeProblem::Uncertain));
+                    }
+                }
+            }
+        }
+    }
+
+    // Going offline can collect completed starts without polling new approvals.
+    fn finish_starts(&mut self) {
+        for i in (0..self.commits.installing.len()).rev() {
+            let proof = &mut self.commits.installing[i].proof;
+            let result = if self.online {
+                proof.poll()
+            } else {
+                proof.stop()
+            };
+            if let Some(result) = result {
+                let Installing {
+                    origin,
+                    staged,
+                    concurrent,
+                    ..
+                } = self.commits.installing.swap_remove(i);
+                let outcome = match result {
+                    Ok(Ok(session)) => self.complete_contact(staged, session),
+                    _ => {
+                        if let Origin::Answer(request) = origin
+                            && self.wait_for_identity(request, staged.initial.public)
+                        {
+                            continue;
+                        }
+                        Err(CodeProblem::Uncertain)
+                    }
+                };
+                if let Ok(id) = outcome {
+                    // A code can wait for approval long after a different
+                    // route becomes active. Only overlap confirmed exchanges.
+                    let other = match origin {
+                        Origin::Answer(_) => self.joining.as_mut().and_then(|(ticket, dial)| {
+                            dial.deciding().then_some(Origin::Join(*ticket))
+                        }),
+                        Origin::Join(_) => self
+                            .commits
+                            .approval
+                            .as_ref()
+                            .filter(|(request, _)| Some(*request) == concurrent)
+                            .map(|(request, _)| Origin::Answer(*request)),
+                    };
+                    if let Some(waiting) = other {
+                        self.commits.established = Some((waiting, id));
+                    }
+                }
+                self.report_pair(origin, outcome);
+            }
+        }
+    }
+
+    fn stop_contacts(&mut self, matching: impl Fn(Origin, &[u8]) -> bool) {
+        if let Some((request, key)) = &self.commits.interrupted
+            && matching(Origin::Answer(*request), key)
+        {
+            let origin = Origin::Answer(*request);
+            self.commits.interrupted = None;
+            self.report_pair(origin, Err(CodeProblem::Uncertain));
+        }
+        if let Some((request, approval)) = &self.commits.approval
+            && matching(Origin::Answer(*request), &approval.public)
+        {
+            let request = *request;
+            self.commits.approval = None;
+            self.report_pair(Origin::Answer(request), Err(CodeProblem::Uncertain));
+        }
+        for i in (0..self.commits.installing.len()).rev() {
+            let op = &self.commits.installing[i];
+            if matching(op.origin, &op.staged.initial.public) {
+                let origin = op.origin;
+                drop(self.commits.installing.swap_remove(i));
+                self.report_pair(origin, Err(CodeProblem::Uncertain));
+            }
+        }
+    }
+
+    pub(super) fn connect(
+        &mut self,
+        contact: Contact,
+        known: Option<ChatId>,
+    ) -> Result<ChatId, CodeProblem> {
+        let staged = self.prepare_contact(&contact, known)?;
+        let session = contact
+            .start_chat(staged.initial.peer, deadline())
+            .map_err(|_| CodeProblem::Uncertain)?;
+        self.complete_contact(staged, session)
+    }
+
+    fn prepare_contact(
+        &mut self,
+        contact: &Contact,
+        known: Option<ChatId>,
+    ) -> Result<Staged, CodeProblem> {
+        let (id, replacement) = if let Some(id) = known {
+            if !self.profile.friend(id).can_connect()
+                || self.profile.friend(id).public != contact.public_key()
+            {
+                return Err(CodeProblem::Uncertain);
+            }
+            (id, None)
+        } else {
+            // Refuse a concurrent attempt for this identity while its previous
+            // contact is waiting for the peer to confirm storage.
+            if self
+                .commits
+                .installing
+                .iter()
+                .any(|op| op.staged.initial.public == contact.public_key())
+            {
+                return Err(CodeProblem::Uncertain);
+            }
+            if network::blocked(self.profile.friends(), contact.public_key()) {
+                return Err(CodeProblem::Blocked);
+            }
+            let friends = self.profile.friends();
+            if let Some((_, approval)) = &self.commits.approval
+                && approval.public != contact.public_key()
+                && friends.len() + 1 >= profile::MAX_FRIENDS
+                && !friends.iter().any(|f| f.public == approval.public)
+                && !friends.iter().any(|f| f.public == contact.public_key())
+            {
+                return Err(CodeProblem::ContactLimit);
+            }
+            if !profile::has_room_for(self.profile.friends(), contact.public_key()) {
+                return Err(CodeProblem::ContactLimit);
+            }
+            // The requester learns the inviter's key only after approval.
+            if let Some(i) = self
+                .profile
+                .friends()
+                .iter()
+                .position(|f| f.public == contact.public_key())
+            {
+                // Check for a queued close without waiting for more input.
+                // Keep the existing connection if the result is inconclusive.
+                let until = Instant::now() + REPAIR_BUDGET;
+                while self.talks[i].session.is_some() {
+                    if Instant::now() >= until || !self.receive(i) {
+                        return Err(CodeProblem::AlreadyConnected);
+                    }
+                }
+            }
+            let staged = self.profile.stage(contact);
+            // A new pending entry can be installed before a sync failure.
+            if self.talks.len() < self.profile.friends().len() {
+                self.report_contact_limit();
+            }
+            self.talks
+                .resize_with(self.profile.friends().len(), Talk::new);
+            let Ok((id, replacement)) = staged else {
+                self.chats();
+                return Err(CodeProblem::Uncertain);
+            };
+            if replacement.is_some() {
+                self.disconnect(id.0 as usize);
+                self.chats();
+            } else {
+                self.talks[id.0 as usize] = Talk::new();
+            }
+            (id, replacement)
+        };
+
+        let initial = self.profile.friend(id).clone();
+        Ok(Staged {
+            id,
+            replacement,
+            initial,
+        })
+    }
+
+    fn activate_contact(&mut self, staged: Staged) -> Result<Activation, CodeProblem> {
+        let Staged {
+            id,
+            replacement,
+            initial,
+        } = staged;
+        if !self.profile.friends().get(id.0 as usize).is_some_and(|f| {
+            f.peer == initial.peer
+                && f.public == initial.public
+                && f.route == initial.route
+                && f.bond == initial.bond
+        }) {
+            return Err(CodeProblem::Uncertain);
+        }
+        let prior = replacement
+            .as_ref()
+            .map(|_| self.profile.friend(id).route.clone());
+        let durable = self.profile.activate(id, replacement).is_ok();
+        let changed_route = prior.is_some_and(|route| route != self.profile.friend(id).route);
+        Ok(Activation {
+            id,
+            changed_route,
+            durable,
+        })
+    }
+
+    fn complete_contact(
+        &mut self,
+        staged: Staged,
+        mut session: Session,
+    ) -> Result<ChatId, CodeProblem> {
+        let Activation {
+            id,
+            changed_route,
+            durable,
+        } = self
+            .activate_contact(staged)
+            .inspect_err(|_| session.interrupt())?;
+        if changed_route {
+            self.retire_queue(id, durable);
+        }
+        self.reload_queue(id.0 as usize);
+        self.refresh_requests();
+        if !durable {
+            self.chats();
+            return Err(CodeProblem::Uncertain);
+        }
+        let talk = &mut self.talks[id.0 as usize];
+        talk.session = Some(session);
+        talk.listener = None;
+        talk.dial = None;
+        talk.reconnecting = false;
+        self.chats();
+        Ok(id)
+    }
+}

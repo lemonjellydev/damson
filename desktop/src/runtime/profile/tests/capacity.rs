@@ -187,6 +187,12 @@ fn full_book_rejects_a_new_key_before_approval_but_accepts_a_returning_key() {
             });
             assert_eq!(answer(id), Answered::Gone);
             let (id, remote) = ask(worker, known);
+            let until = Instant::now() + Duration::from_secs(8);
+            while worker.commits.active() {
+                assert!(Instant::now() < until);
+                worker.poll_pairing();
+                std::thread::sleep(Duration::from_millis(2));
+            }
             assert_eq!(answer(id), Answered::Accepted(ChatId(2)));
             let _session = remote.join().unwrap().unwrap().unwrap();
             assert_eq!(worker.profile.friend(ChatId(2)).bond, Some(Bond::Friend));

@@ -769,6 +769,17 @@ impl Talks {
         matches!(request.known, RequestMatch::SameKey(id) if self.connected(id))
     }
 
+    // The pending list drops a request as soon as its answer starts.
+    // Keep the original identity warning visible until the result arrives.
+    pub fn displayed_request(&self, id: RequestId) -> Option<&Request> {
+        self.requests.iter().find(|r| r.id == id).or_else(|| {
+            self.answering
+                .iter()
+                .find(|(r, _)| r.id == id)
+                .map(|(r, _)| r)
+        })
+    }
+
     pub fn answering(&self, id: RequestId) -> bool {
         self.answering.iter().any(|(r, _)| r.id == id)
     }
@@ -1135,6 +1146,10 @@ impl Talks {
                 self.inviting &= invitation.is_none();
                 self.no_invitation = None;
                 self.invitation = invitation;
+                change.invite = true;
+            }
+            Tell::InvitationCanceled => {
+                self.inviting = false;
                 change.invite = true;
             }
             Tell::NoInvitation(why) => {
@@ -1595,6 +1610,8 @@ mod tests {
             talks.hear(Tell::Requests(vec![request.clone()]));
             assert!(talks.answer(request.id, accept).is_some());
             talks.hear(Tell::Requests(vec![]));
+            assert_eq!(talks.displayed_request(request.id), Some(&request));
+            assert!(talks.answer(request.id, true).is_none());
             let change = talks.hear(Tell::Answered {
                 request: request.id,
                 how: Answered::Gone,
@@ -1602,6 +1619,7 @@ mod tests {
             assert!(change.invite);
             assert_eq!(change.joined, None);
             assert!(!talks.answering(request.id));
+            assert!(talks.displayed_request(request.id).is_none());
             let expected = accept.then(|| (request.clone(), Answered::Gone));
             assert_eq!(talks.unmade, expected);
         }
@@ -1673,6 +1691,8 @@ mod tests {
         assert!(talks.invite().is_some());
         talks.hear(Tell::NoInvitation(Problem::NotConnected));
         assert!(talks.invite().is_some(), "it can be tried again");
+        assert!(talks.hear(Tell::InvitationCanceled).invite);
+        assert!(talks.invite().is_some());
         talks.lose_core();
         assert!(!talks.inviting);
     }

@@ -708,6 +708,8 @@ impl Opened {
             if friend.public != original.public || friend.peer != original.peer {
                 return Err(IncompleteHistory);
             }
+            // The local alias may have changed during the readiness exchange.
+            friend.nickname = original.nickname.clone();
             friend.bond = Some(Bond::Friend);
             let old = std::mem::replace(&mut self.book.friends[id.0 as usize], friend);
             let mut replaced = false;
@@ -898,6 +900,7 @@ mod tests {
             online: true,
             offer: None,
             joining: None,
+            commits: Default::default(),
             request_id: 0,
             turn: 0,
         };
@@ -1195,6 +1198,7 @@ mod tests {
             online: true,
             offer: Some(offer),
             joining: None,
+            commits: Default::default(),
             request_id: 0,
             turn: 0,
         };
@@ -1336,6 +1340,7 @@ mod tests {
             online: true,
             offer: None,
             joining: None,
+            commits: Default::default(),
             request_id: 0,
             turn: 0,
         };
@@ -1511,6 +1516,7 @@ mod tests {
             online: true,
             offer: None,
             joining: None,
+            commits: Default::default(),
             request_id: 0,
             turn: 0,
         };
@@ -1519,8 +1525,8 @@ mod tests {
             .to_pkcs8v1()
             .unwrap();
         let remote = Identity::from_pkcs8(signing.as_ref(), "Remote").unwrap();
-        let mut offer = Offer::new(&remote).unwrap();
-        let code = offer.code().unwrap();
+        let mut offer = Some(Offer::new(&remote).unwrap());
+        let code = offer.as_mut().unwrap().code().unwrap();
         let mut saved = friend(7);
         saved.bond = Some(Bond::Friend);
         saved.name = "lOCAL".into();
@@ -1563,24 +1569,24 @@ mod tests {
                 worker.command(Ask::StopJoining { ticket });
             } else {
                 loop {
-                    offer.poll(&mut next, &[]);
+                    offer.as_mut().unwrap().poll(&mut next, &[]);
                     step(&mut worker);
                     if let Ok(tell) = rx.try_recv() {
                         assert!(tell == Tell::Asked { ticket });
                         break;
                     }
                 }
-                let original = offer.requests();
+                let original = offer.as_ref().unwrap().requests();
                 assert_eq!(original.len(), 1);
                 assert_eq!(original[0].known, RequestMatch::New);
                 let friends = std::slice::from_ref(&saved);
-                assert!(offer.refresh(&mut next, friends));
-                assert!(!offer.refresh(&mut next, friends));
+                assert!(offer.as_mut().unwrap().refresh(&mut next, friends));
+                assert!(!offer.as_mut().unwrap().refresh(&mut next, friends));
                 assert!(matches!(
-                    offer.answer(original[0].id, true, friends, |_| false),
+                    Offer::begin(&mut offer, original[0].id, true, friends, |_| false),
                     Err(Answered::Gone)
                 ));
-                let pending = offer.requests();
+                let pending = offer.as_ref().unwrap().requests();
                 assert_eq!(pending.len(), 1);
                 let request = &pending[0];
                 let expected = if n == 2 {
@@ -1593,7 +1599,7 @@ mod tests {
                     worker.command(Ask::StopJoining { ticket });
                 } else {
                     assert!(matches!(
-                        offer.answer(request.id, false, friends, |_| false),
+                        Offer::begin(&mut offer, request.id, false, friends, |_| false),
                         Err(Answered::Declined)
                     ));
                 }
@@ -1614,8 +1620,8 @@ mod tests {
                     }
             );
             worker.command(Ask::StopJoining { ticket });
-            while !offer.requests().is_empty() {
-                offer.poll(&mut next, &[]);
+            while !offer.as_ref().unwrap().requests().is_empty() {
+                offer.as_mut().unwrap().poll(&mut next, &[]);
                 step(&mut worker);
             }
             assert!(rx.try_recv().is_err());
@@ -1692,13 +1698,14 @@ mod tests {
         );
 
         // A stale response must not apply to either active request.
+        let mut offer = Some(offer);
         for accept in [true, false] {
             assert!(matches!(
-                offer.answer(first, accept, &[], |_| false),
+                Offer::begin(&mut offer, first, accept, &[], |_| false),
                 Err(Answered::Gone)
             ));
         }
-        assert_eq!(ids(&offer.requests()), [second, third]);
+        assert_eq!(ids(&offer.as_ref().unwrap().requests()), [second, third]);
         while !stale.ready() {
             assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(2));
@@ -1706,10 +1713,17 @@ mod tests {
         assert!(!other.ready() && !live.ready());
 
         let key = friend.public_key().to_vec();
-        let accepted = std::thread::spawn(move || live.decision(until).unwrap().unwrap());
-        let contact = offer.answer(third, true, &[], |_| false).ok().unwrap();
+        let mut reply = Offer::begin(&mut offer, third, true, &[], |_| false)
+            .ok()
+            .unwrap();
+        let accepted = live.decision(until).unwrap().unwrap();
+        while !reply.result.finished() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let contact = reply.result.poll().unwrap().unwrap().ok().unwrap();
         assert!(contact.public_key() == key);
-        assert!(accepted.join().unwrap().public_key() == host.public_key());
+        assert!(accepted.public_key() == host.public_key());
         assert!(other.decision(until).is_err());
     }
 
@@ -1771,6 +1785,7 @@ mod tests {
                     online: false,
                     offer: None,
                     joining: None,
+                    commits: Default::default(),
                     request_id: 0,
                     turn: 0,
                 };
@@ -1894,6 +1909,7 @@ mod tests {
             online: false,
             offer: None,
             joining: None,
+            commits: Default::default(),
             request_id: 0,
             turn: 0,
         };

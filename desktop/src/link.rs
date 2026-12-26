@@ -402,7 +402,7 @@ pub enum Answered {
     /// Both sides saved the friendship.
     Accepted(ChatId),
     Declined,
-    /// The chat reconnected before approval. The request remains pending.
+    /// An existing or starting session for this identity takes precedence.
     AlreadyConnected,
     /// The request ended or changed before approval could start.
     Gone,
@@ -700,6 +700,8 @@ pub enum Tell {
         offer: OfferId,
     },
     Invitation(Option<Invitation>),
+    /// A deferred code creation ended without publishing a replacement.
+    InvitationCanceled,
     NoInvitation(Problem),
     Requests(Vec<Request>),
     Answered {

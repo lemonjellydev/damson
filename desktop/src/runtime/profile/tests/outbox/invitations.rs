@@ -6,7 +6,7 @@ use damson_transport::voice::CallEvent;
 use damson_transport::{FileEvent, pairing::Code};
 use std::thread;
 
-fn wait(mut ready: impl FnMut() -> bool) {
+pub(super) fn wait(mut ready: impl FnMut() -> bool) {
     let end = until();
     while !ready() {
         assert!(Instant::now() < end);
@@ -38,6 +38,30 @@ fn request(
     (id, join)
 }
 
+pub(super) fn answer_call(
+    w: &mut Worker<'_>,
+    other: &mut Session,
+    rx: &Receiver<Tell>,
+    store: &mut Store,
+) -> (damson_transport::voice::CallId, crate::link::CallId) {
+    let token = other.ring(until()).unwrap();
+    wait(|| w.receive(0));
+    let call = rx
+        .try_iter()
+        .find_map(|e| match e {
+            Tell::Call(state) => Some(state.id),
+            _ => None,
+        })
+        .unwrap();
+    w.command(Ask::AnswerCall(call));
+    assert!(matches!(
+        other.next_event(until(), store),
+        Ok(Event::Call(CallEvent::Connected(id))) if id == token
+    ));
+    wait(|| w.receive(0));
+    (token, call)
+}
+
 #[test]
 fn a_late_accept_keeps_the_call_and_the_outstanding_receipt() {
     let (p, b, rx) = Profiles::new();
@@ -52,21 +76,7 @@ fn a_late_accept_keeps_the_call_and_the_outstanding_receipt() {
         EncryptedRecords::new(&random().unwrap()).unwrap(),
     )
     .unwrap();
-    let token = other.ring(until()).unwrap();
-    wait(|| w.receive(0));
-    let call = rx
-        .try_iter()
-        .find_map(|e| match e {
-            Tell::Call(state) => Some(state.id),
-            _ => None,
-        })
-        .unwrap();
-    w.command(Ask::AnswerCall(call));
-    assert!(matches!(
-        other.next_event(until(), &mut store),
-        Ok(Event::Call(CallEvent::Connected(id))) if id == token
-    ));
-    wait(|| w.receive(0));
+    let (token, call) = answer_call(&mut w, &mut other, &rx, &mut store);
     let mut mic = Microphone::new(p.out.audio.clone(), call).unwrap();
     let mut speaker = Speaker::new(p.out.audio.clone(), call).unwrap();
     let mut exchange = |w: &mut Worker<'_>, other: &mut Session, store: &mut Store, sample| {
@@ -256,6 +266,10 @@ fn a_different_key_can_pair_while_a_namesake_is_connected() {
     w.command(Ask::Answer {
         request,
         accept: true,
+    });
+    wait(|| {
+        w.poll();
+        !w.commits.active()
     });
     let second = join.join().unwrap().unwrap().unwrap();
     assert!(waiting.join().unwrap().is_err());
