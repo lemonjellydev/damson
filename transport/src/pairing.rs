@@ -3,6 +3,10 @@
 //! Parsing a code does no I/O. Only an explicit send starts a request. Run
 //! network operations on a worker and never log codes or comparison values.
 //! Treat pending requests as unverified. A forwarded code can reach anyone.
+//!
+//! Drop interrupt handles as soon as the operation ends, including on failure.
+//! A local handle keeps a duplicate of the socket open. Calling the handle
+//! closes the stream even if a later operation has taken ownership.
 
 use crate::{
     CertificateDer, Identity, RelayStream, Role, Session,
@@ -400,6 +404,12 @@ pub struct Waiting {
 }
 
 impl Waiting {
+    /// Interrupt this request's stream while waiting for the decision.
+    /// Drop the handle unused before handing off a successful contact.
+    pub fn interrupter(&self) -> io::Result<Box<dyn FnOnce() + Send>> {
+        self.link.interrupter()
+    }
+
     pub fn id(&self) -> RequestId {
         self.request
     }
@@ -768,6 +778,17 @@ impl Invitation {
         Some((&request.name, request.proven.as_ref()))
     }
 
+    /// Interrupt only this stream during approval. Drop the handle before
+    /// handing off the contact. Interruption cannot retract a sent decision.
+    pub fn interrupter(&self, id: RequestId) -> io::Result<Box<dyn FnOnce() + Send>> {
+        self.0
+            .as_ref()
+            .and_then(|a| a.pending.get(&id))
+            .ok_or_else(refused)?
+            .link
+            .interrupter()
+    }
+
     /// Close an already acknowledged request without sending a decision.
     pub fn dismiss(&mut self, id: RequestId) {
         if let Some(active) = &mut self.0 {
@@ -884,6 +905,12 @@ impl Contact {
             &self.comparison.remote,
             &self.comparison.rendezvous,
         )
+    }
+
+    /// Interrupt the stream during the readiness exchange. Drop the handle
+    /// before publishing a successful session so it cannot close the chat.
+    pub fn interrupter(&self) -> io::Result<Box<dyn FnOnce() + Send>> {
+        self.approved.as_ref().ok_or_else(refused)?.interrupter()
     }
 
     /// Called only after saving the contact and checking its pinned identity.
@@ -1015,6 +1042,79 @@ mod tests {
         Ok((invite, opening, waiting, until))
     }
 
+    fn stop_blocked<T>(
+        job: std::thread::JoinHandle<io::Result<T>>,
+        stop: Box<dyn FnOnce() + Send>,
+        deadline: Instant,
+    ) -> io::Error {
+        assert!(!job.is_finished());
+        let limit = Instant::now() + Duration::from_secs(2);
+        assert!(limit < deadline);
+        stop();
+        let error = job.join().unwrap().err().expect("pairing completed");
+        assert!(Instant::now() < limit, "operation waited for its deadline");
+        assert_ne!(error.kind(), io::ErrorKind::TimedOut);
+        error
+    }
+
+    #[test]
+    fn interrupting_an_unanswered_decision_leaves_the_code_available() -> io::Result<()> {
+        let (mut invite, _opening, waiting, until) = acknowledged()?;
+        let id = waiting.id();
+        let stop = waiting.interrupter()?;
+        let (ready, started) = std::sync::mpsc::sync_channel(1);
+        let job = std::thread::spawn(move || {
+            ready.send(()).unwrap();
+            waiting.decision(until)
+        });
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let error = stop_blocked(job, stop, until);
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        while invite.pending().contains(&id) {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        assert!(invite.code().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn interrupting_approval_after_disclosure_consumes_the_code() -> io::Result<()> {
+        let (mut invite, _opening, mut waiting, until) = acknowledged()?;
+        let id = waiting.id();
+        let stop = invite.interrupter(id)?;
+        let job = std::thread::spawn(move || {
+            let result = invite.approve(id, until);
+            assert!(!invite.is_active());
+            result
+        });
+        // The approval is readable, but the requester has not confirmed it.
+        assert!(waiting.link.wait_readable(until)?);
+        stop_blocked(job, stop, until);
+        let error = waiting.decision(until).err().expect("unconfirmed contact");
+        assert_ne!(error.kind(), io::ErrorKind::ConnectionAborted);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupting_readiness_cannot_publish_a_chat() -> io::Result<()> {
+        let (mut invite, _opening, waiting, until) = acknowledged()?;
+        let id = waiting.id();
+        // Releasing unused handles must leave the approved stream intact.
+        drop(waiting.interrupter()?);
+        drop(invite.interrupter(id)?);
+        let caller = std::thread::spawn(move || waiting.decision(until));
+        let mut host = invite.approve(id, until)?;
+        let guest = caller.join().unwrap()?.unwrap();
+        drop(host.interrupter()?);
+        let stop = guest.interrupter()?;
+        let job = std::thread::spawn(move || guest.start_chat(PeerId(1), until));
+        // Withhold the host's persistence marker until the caller cancels.
+        assert!(host.approved.as_mut().unwrap().wait_readable(until)?);
+        stop_blocked(job, stop, until);
+        Ok(())
+    }
+
     #[test]
     fn stopping_a_pending_request_leaves_the_code_available() -> io::Result<()> {
         let (mut invite, _opening, waiting, until) = acknowledged()?;
@@ -1098,10 +1198,12 @@ mod tests {
         assert!(expected == credential);
         let contact = invite.approve(id, deadline)?;
         assert!(!invite.is_active());
+        let stop = contact.interrupter()?;
         assert_eq!(contact.name(), "South");
         let (own, other, route) = contact.contact_secrets();
         let saved = (*other, *own, *route);
         let session = contact.start_chat(PeerId(2), deadline)?;
+        drop(stop);
         assert!(saved == join.join().unwrap()?);
         assert_eq!(session.finish().count(), 0);
         Ok(())

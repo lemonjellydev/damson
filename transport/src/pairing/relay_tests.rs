@@ -98,13 +98,40 @@ fn send(
 }
 
 #[test]
+fn an_interrupt_is_bound_to_one_pending_relay_request() -> io::Result<()> {
+    let until = Instant::now() + REQUEST_TIMEOUT;
+    let mut invite = Invitation::create_relayed(&profile("North"), PAIR)?;
+    let first = send(&mut invite, &profile("South"), 0, until)?;
+    let other = send(&mut invite, &profile("West"), 1, until)?;
+    let id = first.id();
+    let stop = invite.interrupter(id)?;
+    let limit = Instant::now() + Duration::from_secs(2);
+    assert!(limit < until);
+    stop();
+    let error = first.decision(until).err().expect("interrupted request");
+    assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+    while invite.pending().contains(&id) {
+        assert!(Instant::now() < limit);
+        std::thread::yield_now();
+    }
+    assert!(Instant::now() < limit);
+    assert!(invite.interrupter(id).is_err());
+    invite.decline(other.id(), until)?;
+    assert!(other.decision(until)?.is_none());
+    Ok(())
+}
+
+#[test]
 fn retry_retires_only_the_previous_request_from_that_key() -> io::Result<()> {
     let until = Instant::now() + REQUEST_TIMEOUT;
     let mut invite = Invitation::create_relayed(&profile("North"), PAIR)?;
     let person = profile("West");
     let old = send(&mut invite, &person, 0, until)?;
+    let stop = invite.interrupter(old.id())?;
     let other = send(&mut invite, &profile("West"), 1, until)?;
     let new = send(&mut invite, &person, 1, until)?;
+    stop();
+    assert!(invite.interrupter(old.id()).is_err());
     assert!(old.id() != new.id());
     assert!(invite.approve_pending(old.id(), until)?.is_none());
     assert!(invite.pending().len() == 2);

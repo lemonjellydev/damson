@@ -349,6 +349,10 @@ fn exact_peer(chain: Option<&[CertificateDer<'_>]>, expected: &CertificateDer<'_
 }
 
 impl Link {
+    pub(super) fn interrupter(&self) -> io::Result<Box<dyn FnOnce() + Send>> {
+        self.socket.stream.interrupt()
+    }
+
     /// Discard buffered relay writes when the session cannot drain.
     /// Consuming the link prevents any later frames from reaching this session.
     pub(super) fn interrupt_relay(self) {

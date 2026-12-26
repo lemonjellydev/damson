@@ -34,6 +34,7 @@ struct Line {
     hold: AtomicBool,
     /// Nothing can be written at all.
     full: AtomicBool,
+    reading: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
     interrupted: AtomicUsize,
     dropped: AtomicUsize,
 }
@@ -45,6 +46,9 @@ impl RelayStream for Buffered {
         self.0.route()
     }
     fn read_until(&mut self, data: &mut [u8], until: Instant) -> io::Result<usize> {
+        if let Some(notify) = self.1.reading.lock().unwrap().take() {
+            notify.send(()).unwrap();
+        }
         self.0.read_until(data, until)
     }
     fn write_until(&mut self, data: &[u8], until: Instant) -> io::Result<usize> {
@@ -80,6 +84,70 @@ impl Drop for Buffered {
 
 fn soon() -> Instant {
     Instant::now() + Duration::from_secs(2)
+}
+
+#[test]
+fn dropping_handles_after_each_handoff_preserves_both_chat_directions() -> io::Result<()> {
+    let until = Instant::now() + REQUEST_TIMEOUT;
+    let mut invite = Invitation::create_relayed(&profile("North"), PAIR)?;
+    let waiting = send(&mut invite, &profile("South"), 0, until)?;
+    let id = waiting.id();
+    let decision = waiting.interrupter()?;
+    let approval = invite.interrupter(id)?;
+    let caller = std::thread::spawn(move || waiting.decision(until));
+    let host = invite.approve(id, until)?;
+    let guest = caller.join().unwrap()?.unwrap();
+    drop((approval, decision));
+
+    let host_ready = host.interrupter()?;
+    let guest_ready = guest.interrupter()?;
+    let caller = std::thread::spawn(move || guest.start_chat(PeerId(1), until));
+    let mut a = host.start_chat(PeerId(2), until)?;
+    let mut b = caller.join().unwrap()?;
+    drop((host_ready, guest_ready));
+
+    let exchange = |from: &mut Session, to: &mut Session, text: &str| {
+        let sent = from.send(text.into(), until, &mut Store).unwrap();
+        assert!(matches!(
+            to.next_event(until, &mut Store),
+            Ok(Event::Received {key, is_new: true}) if key.message == sent.message
+        ));
+        assert_eq!(
+            from.next_event(until, &mut Store),
+            Ok(Event::Delivered(sent))
+        );
+    };
+    exchange(&mut a, &mut b, "hello");
+    exchange(&mut b, &mut a, "reply");
+    Ok(())
+}
+
+#[test]
+fn interrupting_a_relay_decision_wakes_a_read_in_progress() -> io::Result<()> {
+    let until = Instant::now() + REQUEST_TIMEOUT;
+    let mut invite = Invitation::create_relayed(&profile("North"), PAIR)?;
+    let code = RelayCode::parse(&invite.code()?, |pair| pair == PAIR)?;
+    let (a, b) = streams()?;
+    let line = Arc::new(Line::default());
+    invite.begin_relay_receive(TestStream(a, PAIR[0]), until)?;
+    let client = Buffered(TestStream(b, PAIR[0]), line.clone());
+    let mut opening = code.begin_request(&profile("South"), client, until)?;
+    let waiting = ready(&mut invite, &mut opening, until)?;
+    let stop = waiting.interrupter()?;
+    let (notify, reading) = std::sync::mpsc::sync_channel(1);
+    *line.reading.lock().unwrap() = Some(notify);
+    let job = std::thread::spawn(move || waiting.decision(until));
+    // Keep the inviter open and silent until the read begins.
+    reading.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(!job.is_finished());
+    let limit = soon();
+    assert!(limit < until);
+    stop();
+    assert!(matches!(job.join().unwrap(), Err(e) if e.kind() == io::ErrorKind::ConnectionAborted));
+    assert!(Instant::now() < limit);
+    assert_eq!(line.interrupted.load(SeqCst), 1);
+    assert!(invite.is_active());
+    Ok(())
 }
 
 fn both() -> (Session, Session, Arc<Line>) {
