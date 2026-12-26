@@ -1,6 +1,12 @@
 //! A manual invitation needs explicit approval. A reconnect also needs the
 //! original profile key and a fresh offer protected by the saved shared secret.
 use super::{
+    profile::Opened,
+    routing::{
+        self, Candidate, Credentials, IDS, Links, Offers, Res, Tunnel, directory, record, schedule,
+    },
+};
+use super::{
     profile::{Friend, has_room_for},
     vault::{self, hex},
 };
@@ -10,18 +16,55 @@ use damson_transport::{
     Identity,
     pairing::{self, Code, Contact, Opening, Waiting},
 };
+use damson_transport::{Session, pairing::RelayCode};
 use std::{
     fs, io,
     net::{Ipv4Addr, TcpListener},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use tokio::{
+    sync::oneshot,
+    task::{JoinHandle, JoinSet},
+};
 use zeroize::Zeroizing;
+
+pub(super) struct Job<T> {
+    rx: oneshot::Receiver<Res<T>>,
+    job: JoinHandle<()>,
+}
+impl<T: Send + 'static> Job<T> {
+    fn spawn(f: impl Future<Output = Res<T>> + Send + 'static) -> Self {
+        let (tx, rx) = oneshot::channel();
+        let job = tokio::spawn(async move {
+            let _ = tx.send(f.await);
+        });
+        Self { rx, job }
+    }
+    pub fn poll(&mut self) -> Option<Res<T>> {
+        match self.rx.try_recv() {
+            Ok(v) => Some(v),
+            Err(oneshot::error::TryRecvError::Empty) => None,
+            Err(oneshot::error::TryRecvError::Closed) => Some(Err("canceled")),
+        }
+    }
+}
+impl<T> Drop for Job<T> {
+    fn drop(&mut self) {
+        self.job.abort();
+    }
+}
 
 const ROUTE_CONTEXT: &[u8] = b"damson/loopback/1";
 
 pub(super) fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(3)
+}
+/// Limit for one background step of an introduction. A round trip through a
+/// relay crosses four network paths, and a step can need several round trips.
+/// Matches the transport's own request timeout.
+pub(super) fn introduction_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(5)
 }
 pub(super) fn now() -> i64 {
     SystemTime::now()
@@ -101,8 +144,17 @@ pub(super) struct Approval {
     pub result: Proof<Result<Contact, Answered>>,
 }
 
+enum Intake {
+    Local(TcpListener),
+    Routed(Box<RelayIntake>),
+}
+struct RelayIntake {
+    incoming: tokio::sync::mpsc::Receiver<Tunnel>,
+    _listeners: JoinSet<()>,
+    status: [damson_relay::ListenerStatus; 2],
+}
 pub(super) struct Offer {
-    socket: TcpListener,
+    intake: Intake,
     invitation: pairing::Invitation,
     requests: Vec<(Request, pairing::RequestId)>,
     path: Option<PathBuf>,
@@ -118,12 +170,31 @@ impl Drop for Offer {
 }
 
 impl Offer {
+    pub fn prepare(links: &Links) -> Job<Offers> {
+        Job::spawn(Offers::create(links.introductions.clone()))
+    }
+    pub fn routed(identity: &Identity, ready: Offers) -> io::Result<Self> {
+        let invitation = pairing::Invitation::create_relayed(identity, ready.routes)?;
+        let status = ready.status();
+        let (incoming, jobs) = ready.listen();
+        Ok(Self {
+            intake: Intake::Routed(Box::new(RelayIntake {
+                incoming,
+                _listeners: jobs,
+                status,
+            })),
+            invitation,
+            requests: Vec::new(),
+            path: None,
+            accept_after: Instant::now(),
+        })
+    }
     pub fn new(identity: &Identity) -> io::Result<Self> {
         let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         socket.set_nonblocking(true)?;
         let invitation = pairing::Invitation::create(identity, &socket)?;
         Ok(Self {
-            socket,
+            intake: Intake::Local(socket),
             invitation,
             requests: Vec::new(),
             path: None,
@@ -135,6 +206,12 @@ impl Offer {
     }
     pub fn live(&mut self) -> bool {
         self.invitation.is_active()
+            && match &self.intake {
+                Intake::Local(_) => true,
+                Intake::Routed(r) => {
+                    !r.incoming.is_closed() && r.status.iter().any(|s| s.is_active())
+                }
+            }
     }
     pub fn publish(root: &Path, identity: &Identity, f: &Friend) -> io::Result<Self> {
         if !f.can_connect() {
@@ -154,7 +231,16 @@ impl Offer {
         if self.accept_after > Instant::now() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        let (socket, _) = self.socket.accept()?;
+        let socket = match &mut self.intake {
+            Intake::Local(socket) => socket.accept()?.0,
+            Intake::Routed(r) => {
+                if let Ok(tunnel) = r.incoming.try_recv() {
+                    self.invitation
+                        .begin_relay_receive(tunnel, introduction_deadline())?;
+                }
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+        };
         self.accept_after = Instant::now() + Duration::from_millis(100);
         socket.set_nonblocking(false)?;
         self.invitation
@@ -314,7 +400,7 @@ impl Offer {
             return Err(Answered::Gone);
         };
         let mut offer = slot.take().ok_or(Answered::Gone)?;
-        let end = deadline();
+        let end = introduction_deadline();
         let result = Proof::spawn(stop, move || {
             offer
                 .invitation
@@ -363,7 +449,9 @@ fn classify<'a>(
 }
 
 // Connecting must not stop this profile from accepting the other side's request.
+type Probe = (Job<(Tunnel, RelayCode)>, Identity);
 pub(super) struct Dial {
+    probing: Option<Probe>,
     starting: Option<Opening>,
     pending: Option<Box<Waiting>>,
     confirming: Option<Proof<Result<Contact, CodeProblem>>>,
@@ -374,12 +462,27 @@ pub(super) struct Dial {
 }
 
 impl Dial {
+    pub fn routed(text: &str, identity: &Identity, links: &Links) -> Result<Self, CodeProblem> {
+        let connector = links.introductions.clone();
+        let code =
+            RelayCode::parse(text, |r| connector.approves(r)).map_err(|_| CodeProblem::NotValid)?;
+        let job = Job::spawn(routing::probe(connector, code));
+        Ok(Self {
+            probing: Some((job, identity.clone())),
+            starting: None,
+            pending: None,
+            confirming: None,
+            excluded: Vec::new(),
+            stopping: false,
+        })
+    }
     pub fn new(text: &str, identity: &Identity) -> Result<Self, CodeProblem> {
         let code = Code::parse(text).map_err(|_| CodeProblem::NotValid)?;
         let opening = code
             .begin_request(identity, deadline())
             .map_err(|_| CodeProblem::NotConnected)?;
         Ok(Self {
+            probing: None,
             starting: Some(opening),
             pending: None,
             confirming: None,
@@ -399,6 +502,7 @@ impl Dial {
             .any(|id| friends[id.0 as usize].public == public)
     }
     pub fn cancel(&mut self) {
+        self.probing = None;
         if let Some(opening) = &mut self.starting {
             opening.cancel();
         }
@@ -446,6 +550,18 @@ impl Dial {
             }
             return Some(operation.poll()?.unwrap_or(Err(CodeProblem::Uncertain)));
         }
+        if let Some((probe, _)) = &mut self.probing {
+            let stream = probe.poll()?;
+            let (_, id) = self.probing.take()?;
+            let Ok((t, code)) = stream else {
+                return Some(Err(CodeProblem::NotFound));
+            };
+            match code.begin_request(&id, t, introduction_deadline()) {
+                Ok(opening) => self.starting = Some(opening),
+                Err(_) => return Some(Err(CodeProblem::NotConnected)),
+            }
+        }
+
         if let Some(opening) = &mut self.starting {
             let wait = opening.poll()?;
             self.starting = None;
@@ -465,7 +581,7 @@ impl Dial {
             return None;
         }
         let wait = self.pending.take()?;
-        let limit = deadline();
+        let limit = introduction_deadline();
         let result = wait.interrupter().and_then(|stop| {
             Proof::spawn(stop, move || {
                 wait.decision(limit)
@@ -487,4 +603,243 @@ impl Dial {
             Err(_) => Some(Err(CodeProblem::Uncertain)),
         }
     }
+}
+
+pub struct Reconnect {
+    pub(super) original: Friend,
+    lease: record::Lease,
+    job: Job<Session>,
+    retry: schedule::Retry,
+    listens: bool,
+}
+impl Drop for Reconnect {
+    fn drop(&mut self) {
+        self.lease.retire();
+    }
+}
+impl Reconnect {
+    pub fn request(&mut self) {
+        self.retry.request();
+    }
+    /// Whether the next job inherits a user request. A listener enters the
+    /// directory schedule only after relay registration. If registration
+    /// failed, its request was still served and must not repeat by itself.
+    pub fn pending_retry(&self) -> bool {
+        if self.listens {
+            self.retry.repeated()
+        } else {
+            self.retry.pending()
+        }
+    }
+    pub fn begin(
+        p: &Opened,
+        id: ChatId,
+        routes: &mut routing::Routes,
+        requested: bool,
+    ) -> Res<Self> {
+        let f = p.friend(id);
+        if !f.can_connect() {
+            return Err("blocked");
+        }
+        let server = p.identity.public_key() < f.public.as_slice();
+        let now = now() as u64;
+        let lease = record::Lease::default();
+        let (mut retry, ticket) = schedule::ticket();
+        if requested {
+            retry.request();
+        }
+        let mut service = record::Service::new(p, f, lease.clone(), server, now, routes, ticket)
+            .map_err(directory_problem)?;
+        let owner = Credentials {
+            proofs: routes.pool.proofs.clone(),
+            lease: lease.clone(),
+            identity: p.identity.clone(),
+            friend: f.clone(),
+        };
+        let connector = routes.links.saved.clone();
+        let budget = retry.budget();
+        let job = Job::spawn(async move {
+            let (session, _) = if server {
+                let offers = Offers::create(connector).await?;
+                // A publication can reach the directory before its acknowledgment
+                // times out. Keep the approved endpoints available for the usual
+                // listening window. Only successful peer authentication opens a chat.
+                match service.post(offers.routes).await {
+                    Ok(_) | Err(directory::Error::Timeout) => {}
+                    Err(error) => return Err(directory_problem(error)),
+                }
+                offers.saved(&owner).await?
+            } else {
+                let stream = budget
+                    .run(find_route(&mut service, connector))
+                    .await
+                    .ok_or("timeout")??;
+                routing::resume(&owner, stream).await?
+            };
+            Ok(session)
+        });
+        Ok(Self {
+            original: f.clone(),
+            retry,
+            lease,
+            job,
+            listens: server,
+        })
+    }
+    pub fn poll(&mut self, f: &Friend) -> Option<Res<Session>> {
+        if !f.can_connect()
+            || self.original.bond != f.bond
+            || self.original.peer != f.peer
+            || self.original.route != f.route
+            || self.original.public != f.public
+        {
+            return Some(Err("retired"));
+        }
+        self.job.poll()
+    }
+}
+
+fn directory_problem(error: directory::Error) -> &'static str {
+    if error == directory::Error::Storage {
+        "storage"
+    } else {
+        "lookup"
+    }
+}
+
+// After first admission or manual retry, all reads and echoes share 26 seconds.
+// A fresh signed record can supersede an echo in progress, never a proof.
+async fn find_route(
+    service: &mut record::Service,
+    connector: std::sync::Arc<damson_relay::Connector>,
+) -> Res<Candidate> {
+    use directory::Error;
+    let mut previous = None;
+    let mut grace = true;
+    let mut launches = 0;
+    let mut retried = false;
+    let mut wait = 180;
+    let mut probe = None;
+    let mut completed: Option<Res<Candidate>> = None;
+    let mut current = false;
+    for _ in 0..18 {
+        // Only a successful echo can survive an inconclusive directory read.
+        // A fresh read can authorize a retry after any earlier failure.
+        if matches!(completed, Some(Err(_))) {
+            completed = None;
+        }
+        let response = {
+            let started = std::sync::atomic::AtomicBool::new(false);
+            let query = service.find(&IDS, &started);
+            tokio::pin!(query);
+            if let Some(op) = probe.as_mut() {
+                tokio::select! {
+                    biased;
+                    answer = &mut query => answer,
+                    result = op => {
+                        let result: Res<Candidate> = result;
+                        // Waiting for a slot cannot produce a conflicting answer.
+                        // Once a read starts, finish it before accepting the echo.
+                        let sent = started.load(std::sync::atomic::Ordering::Relaxed);
+                        if current
+                            && !sent
+                            && matches!(&result, Ok(candidate) if candidate.usable())
+                        {
+                            return result;
+                        }
+                        // A read still in the queue will start after this failure.
+                        // Its reply can authorize the one remaining probe attempt.
+                        if sent || result.is_ok() {
+                            completed = Some(result);
+                        }
+                        probe = None;
+                        query.await
+                    }
+                }
+            } else {
+                query.await
+            }
+        };
+        current = false;
+        match response {
+            Ok((seq, routes, age, validity)) => {
+                if previous.is_some_and(|prior| seq < prior) {
+                    return Err("lookup");
+                }
+                // A failed echo or one held through a long lookup gets one
+                // retry only after a complete answer confirms the same pair.
+                if matches!(&completed, Some(Ok(t)) if !t.usable()) {
+                    completed = None;
+                }
+                let retry = previous == Some(seq)
+                    && probe.is_none()
+                    && completed.is_none()
+                    && !retried
+                    && launches < 3;
+                if previous != Some(seq) || retry {
+                    if grace && (age >= 22 || service.prior == Some(seq)) {
+                        grace = false;
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    grace = false;
+                    if launches == 3 {
+                        return Err("route limit");
+                    }
+                    launches += 1;
+                    retried = retry;
+                    previous = Some(seq);
+                    completed = None;
+                    probe = Some(Box::pin(routing::probe_saved(
+                        connector.clone(),
+                        routes,
+                        validity,
+                    )));
+                    wait = 650;
+                }
+                current = true;
+            }
+            Err(Error::Expired) => {
+                probe = None;
+                completed = None;
+            }
+            // No current route was confirmed. Keep polling an echo already
+            // in flight, but require a complete matching result before proof.
+            Err(
+                Error::NotFound
+                | Error::Rollback
+                | Error::Timeout
+                | Error::Unavailable
+                | Error::NoNetwork
+                | Error::FromFuture,
+            ) => {}
+            Err(other) => return Err(directory_problem(other)),
+        }
+        if current && let Some(result) = completed.take() {
+            if let Ok(stream) = result {
+                return Ok(stream);
+            }
+            wait = 180;
+        }
+        let delay = tokio::time::sleep(Duration::from_millis(wait));
+        if let Some(op) = probe.as_mut() {
+            tokio::pin!(delay);
+            tokio::select! {
+                result=op=>{
+                    probe=None;
+                    if current {
+                        if let Ok(stream)=result {return Ok(stream);}
+                    } else {
+                        completed=Some(result);
+                    }
+                    delay.await;
+                }
+                _=&mut delay=>{}
+            }
+        } else {
+            delay.await;
+        }
+        wait = (wait * 2).min(2000);
+    }
+    Err("no contact")
 }

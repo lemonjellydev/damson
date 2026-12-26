@@ -60,6 +60,22 @@ cargo clippy --locked --manifest-path desktop/Cargo.toml --all-targets -- -D war
 cargo build --locked --release --manifest-path desktop/Cargo.toml
 ```
 
+## Desktop routing
+
+Keep the default build local. A routed build supplies a trusted relay
+table and Mainline bootstrap nodes in [the routing module](desktop/src/runtime/routing/mod.rs).
+Operator numbers are part of the protocol. Keep each number bound to
+the same operator. Only HTTPS relay URLs are accepted by the deployment
+configuration.
+
+Use isolated nodes and disposable profiles for integration tests.
+Mainline can follow referrals beyond its bootstrap nodes. Restrict
+outbound traffic independently. Check pairing with the primary relay
+unavailable, restart both profiles with queued messages, then interrupt
+both paths during a conversation. Check that each message arrives once
+and remains unconfirmed until the matching receipt. Verify that blocking
+or removing the friend prevents reconnection.
+
 ## Changes
 
 Keep changes focused. Include a regression test for bug fixes and update

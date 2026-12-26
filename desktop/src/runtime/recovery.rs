@@ -47,6 +47,8 @@ impl Recovery {
 }
 impl Talk {
     pub(super) fn stop_reconnect(&mut self) {
+        self.routed = None;
+        self.requested = false;
         self.listener = None;
         self.dial = None;
         self.resuming = None;
@@ -127,12 +129,22 @@ impl Worker<'_> {
                 self.finish_retry(ChatId(i as u64), start.initial);
                 drop(session);
             }
+            let id = ChatId(i as u64);
+            if let Some(mut job) = self.talks[i].routed.take()
+                && let Some(Ok(session)) = job.poll(self.profile.friend(id))
+            {
+                let initial = job.original.clone();
+                drop(job);
+                self.finish_retry(id, initial);
+                drop(session);
+            }
             self.talks[i].stop_reconnect();
         }
     }
 
     fn retry_failed(&mut self, i: usize, why: fn(u64) -> Resume) {
         let t = &mut self.talks[i];
+        t.routed = None;
         t.listener = None;
         t.dial = None;
         t.resuming = None;
@@ -143,6 +155,47 @@ impl Worker<'_> {
         } else if t.reconnecting {
             t.reconnecting = false;
             self.chats();
+        }
+    }
+
+    fn routed_retry(&mut self, i: usize, now: Instant) {
+        let id = ChatId(i as u64);
+        let friend = self.profile.friend(id);
+        let pending = friend.bond.is_none();
+        let talk = &mut self.talks[i];
+        if let Some(job) = talk.routed.as_mut() {
+            let Some(result) = job.poll(friend) else {
+                return;
+            };
+            let initial = job.original.clone();
+            let requested = job.pending_retry() && !pending;
+            talk.routed = None;
+            match result {
+                Ok(session) => {
+                    if !self.install_retry(id, initial, session) {
+                        self.retry_failed(i, Resume::Unavailable);
+                    } else if pending {
+                        self.incomplete(None);
+                    }
+                }
+                Err("storage") => self.retry_failed(i, Resume::Unavailable),
+                Err(_) if requested => {
+                    talk.retry = now;
+                    talk.reconnecting = true;
+                }
+                Err(_) => self.retry_failed(i, Resume::Failed),
+            }
+        } else if now >= talk.retry
+            && let Some(routes) = &mut self.routes
+        {
+            // `reconnecting` is also set after a lost connection. Only a user
+            // request may take a priority slot in the directory schedule.
+            let requested = std::mem::take(&mut talk.requested) || pending;
+            match network::Reconnect::begin(&self.profile, id, routes, requested) {
+                Ok(job) => talk.routed = Some(job),
+                Err("storage") => self.retry_failed(i, Resume::Unavailable),
+                Err(_) => self.retry_failed(i, Resume::Failed),
+            }
         }
     }
 
@@ -160,11 +213,20 @@ impl Worker<'_> {
             let Some(limit) = t.recovery.as_ref().and_then(|r| r.until) else {
                 return;
             };
-            if now >= limit && t.resuming.is_none() && !t.dial.as_ref().is_some_and(Dial::uncertain)
+            // A relay job has its own limits for registration, lookup and
+            // authentication. Its session can already be waiting here.
+            if self.routes.is_none()
+                && now >= limit
+                && t.resuming.is_none()
+                && !t.dial.as_ref().is_some_and(Dial::uncertain)
             {
                 self.retry_failed(i, Resume::Failed);
                 return;
             }
+        }
+        if self.routes.is_some() {
+            self.routed_retry(i, now);
+            return;
         }
         let end = deadline();
         if let Some(start) = &mut t.resuming {

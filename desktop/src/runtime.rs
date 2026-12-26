@@ -28,6 +28,7 @@ pub(crate) fn downloads() -> Option<std::path::PathBuf> {
 mod network;
 mod profile;
 mod recovery;
+pub(crate) mod routing;
 mod search;
 mod vault;
 
@@ -74,12 +75,14 @@ impl Output {
     }
 }
 
-pub fn start(wake: impl Fn() + Send + 'static) -> Handle {
+pub fn start(wake: impl Fn() + Send + 'static, links: Option<routing::Links>) -> Handle {
+    let handle = links.as_ref().map(|_| tokio::runtime::Handle::current());
     let (commands, rx) = mpsc::sync_channel(64);
     let (tx, events) = mpsc::sync_channel(64);
     let audio = Port::default();
     let device = audio.clone();
     thread::spawn(move || {
+        let _entered = handle.as_ref().map(|h| h.enter());
         let output = Output {
             audio: device,
             events: tx,
@@ -92,7 +95,7 @@ pub fn start(wake: impl Fn() + Send + 'static) -> Handle {
         #[cfg(not(any(windows, target_os = "macos")))]
         let root: Option<std::path::PathBuf> = None;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run(root.as_deref(), rx, &output)
+            run(root.as_deref(), rx, &output, links)
         }));
         output.audio.close();
         if result.is_ok() {
@@ -110,7 +113,7 @@ pub fn start(wake: impl Fn() + Send + 'static) -> Handle {
     }
 }
 
-fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
+fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output, links: Option<routing::Links>) {
     let load = || {
         root.ok_or(ProfileProblem::StorageUnavailable)
             .and_then(|p| Catalog::load(p.to_owned()))
@@ -147,6 +150,7 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output) {
     out.emit(Tell::Appearance(opened.appearance()));
     out.emit(Tell::Opened(opened.profile(id)));
     let mut worker = Worker::new(opened, &catalog.root, out);
+    worker.routes = links.map(routing::Routes::new);
     out.emit(Tell::Connection(Connection::Online));
     worker.chats();
     worker.incomplete(None);
@@ -205,6 +209,9 @@ struct ReceiveFailure {
 struct Talk {
     recovery: Option<recovery::Recovery>,
     resuming: Option<recovery::Start>,
+    routed: Option<network::Reconnect>,
+    /// The user asked to reconnect while no relay job was running.
+    requested: bool,
     files: files::Transfers,
     session: Option<Session>,
     listener: Option<Offer>,
@@ -254,6 +261,8 @@ impl Talk {
         Self {
             recovery: None,
             resuming: None,
+            routed: None,
+            requested: false,
             files: files::Transfers::default(),
             session: None,
             listener: None,
@@ -281,6 +290,7 @@ const REPAIR_BUDGET: Duration = Duration::from_millis(100);
 
 struct Worker<'a> {
     commits: approval::Commitments,
+    routes: Option<routing::Routes>,
     root: &'a Path,
     profile: Opened,
     media: Option<media::Media>,
@@ -313,6 +323,7 @@ impl<'a> Worker<'a> {
             offer: None,
             joining: None,
             commits: Default::default(),
+            routes: None,
             request_id: 0,
             turn: 0,
         };
@@ -452,6 +463,12 @@ impl<'a> Worker<'a> {
                 {
                     self.withdraw(chat);
                 }
+                let previous = self
+                    .profile
+                    .friends()
+                    .get(chat.0 as usize)
+                    .filter(|f| revoking && self.routes.is_some() && f.can_connect())
+                    .cloned();
                 let result = self.profile.manage(chat, change);
                 if self
                     .profile
@@ -461,6 +478,11 @@ impl<'a> Worker<'a> {
                 {
                     self.disconnect(chat.0 as usize);
                     self.retire_queue(chat, result.is_ok());
+                    if result.is_ok()
+                        && let Some(previous) = previous
+                    {
+                        self.retire_route(&previous);
+                    }
                 } else if revoking
                     && let Some(m) = self.media.as_ref().filter(|m| m.state.chat == chat)
                 {
@@ -493,6 +515,9 @@ impl<'a> Worker<'a> {
                     self.leave_call();
                     self.offline_pairing();
                     self.end_retries();
+                    if let Some(routes) = &mut self.routes {
+                        routes.pool.retire();
+                    }
                 }
                 for i in 0..self.talks.len() {
                     if !self.online {
@@ -513,6 +538,11 @@ impl<'a> Worker<'a> {
                 t.retry = Instant::now();
                 t.retry_text = None;
                 t.reconnecting = t.session.is_none();
+                if let Some(job) = t.routed.as_mut() {
+                    job.request();
+                } else {
+                    t.requested = self.routes.is_some() && t.session.is_none();
+                }
                 self.reload_queue(id.0 as usize);
                 self.chats();
             }
@@ -618,6 +648,7 @@ impl<'a> Worker<'a> {
         }
         if active
             || self.commits.active()
+            || self.routes.as_ref().is_some_and(|r| r.creating.is_some())
             || self.joining.is_some()
             || self.offer.is_some()
             || self

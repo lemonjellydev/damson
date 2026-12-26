@@ -579,6 +579,9 @@ impl Opened {
             name: self.book.name.clone(),
         }
     }
+    pub fn directory(&self) -> &Path {
+        &self.dir
+    }
     pub fn friends(&self) -> &[Friend] {
         &self.book.friends
     }
@@ -901,6 +904,7 @@ mod tests {
             offer: None,
             joining: None,
             commits: Default::default(),
+            routes: None,
             request_id: 0,
             turn: 0,
         };
@@ -1202,6 +1206,7 @@ mod tests {
             offer: Some(offer),
             joining: None,
             commits: Default::default(),
+            routes: None,
             request_id: 0,
             turn: 0,
         };
@@ -1344,6 +1349,7 @@ mod tests {
             offer: None,
             joining: None,
             commits: Default::default(),
+            routes: None,
             request_id: 0,
             turn: 0,
         };
@@ -1520,6 +1526,7 @@ mod tests {
             offer: None,
             joining: None,
             commits: Default::default(),
+            routes: None,
             request_id: 0,
             turn: 0,
         };
@@ -1789,6 +1796,7 @@ mod tests {
                     offer: None,
                     joining: None,
                     commits: Default::default(),
+                    routes: None,
                     request_id: 0,
                     turn: 0,
                 };
@@ -1913,6 +1921,7 @@ mod tests {
             offer: None,
             joining: None,
             commits: Default::default(),
+            routes: None,
             request_id: 0,
             turn: 0,
         };

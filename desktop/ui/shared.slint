@@ -235,6 +235,10 @@ export struct UnfinishedItem {
 
 // Invitation lifecycle and incoming friend requests.
 export global Invite {
+    // Set before showing a window if invitations and friendships use relays
+    // and the discovery network. Both pages must then explain who can see
+    // the IP address before an action exposes it. Keep false for local chats.
+    in property <bool> internet;
     in property <string> capacity;
     in property <[UnfinishedItem]> unfinished;
     // Formatted invitation for display and the ungrouped value for copying.

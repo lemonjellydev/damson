@@ -10,6 +10,7 @@ mod approval;
 mod invitations;
 mod recovery;
 mod relay;
+mod routes;
 
 struct Profiles {
     root: PathBuf,

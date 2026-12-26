@@ -1,0 +1,324 @@
+//! Relay introductions and authenticated reconnection to saved contacts.
+//! Invitations contain operator numbers. Only a trusted build supplies URLs.
+
+pub(super) mod directory;
+
+use crate::runtime::profile::Opened;
+pub(crate) use damson_relay::Tunnel;
+use damson_relay::{Connector, Listener, RelayUrl};
+use damson_transport::{
+    RelayStream, Session,
+    pairing::{RelayCode, RelayRoute},
+};
+use std::{
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    task::JoinSet,
+    time::{sleep, timeout},
+};
+pub(crate) type Res<T> = Result<T, &'static str>;
+
+/// Only an approved build can supply the relay and bootstrap table. A
+/// missing table selects the local protocol. A malformed table fails startup.
+pub(crate) struct Deployment {
+    pub relays: [&'static str; 4],
+    pub seeds: &'static [SocketAddrV4],
+}
+
+pub(crate) const DEPLOYMENT: Option<Deployment> = None;
+
+impl Deployment {
+    pub fn open(self) -> io::Result<Links> {
+        let parse = |s: &str| {
+            let url: RelayUrl = s.parse().map_err(|_| io::ErrorKind::InvalidInput)?;
+            if url.scheme() != "https" {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            Ok(url)
+        };
+        let [a, b, c, d] = self.relays;
+        Links::new(
+            [parse(a)?, parse(b)?, parse(c)?, parse(d)?],
+            self.seeds.to_vec(),
+        )
+    }
+}
+
+/// A process uses a trusted routing table for its lifetime. Only the operator
+/// numbers and temporary endpoint identities can come from an invitation.
+#[derive(Clone)]
+pub(crate) struct Links {
+    pub(super) introductions: Arc<Connector>,
+    pub(super) saved: Arc<Connector>,
+    seeds: Arc<[SocketAddrV4]>,
+}
+
+impl Links {
+    pub(crate) fn new(relays: [RelayUrl; 4], seeds: Vec<SocketAddrV4>) -> io::Result<Self> {
+        directory::validate_seeds(&seeds).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let endpoints = std::array::from_fn::<_, 4, _>(|i| (IDS[i], relays[i].clone()));
+        let handle = tokio::runtime::Handle::current();
+        Ok(Self {
+            introductions: Arc::new(Connector::new(handle.clone(), 16, endpoints.clone())?),
+            saved: Arc::new(Connector::new(handle, 64, endpoints)?),
+            seeds: seeds.into(),
+        })
+    }
+
+    pub(crate) async fn close(&self) -> io::Result<()> {
+        let end = Instant::now() + Duration::from_secs(11);
+        let (a, b) = tokio::join!(self.introductions.close(end), self.saved.close(end));
+        a.and(b)
+    }
+}
+
+pub(super) struct Routes {
+    pub(super) links: Links,
+    pub(super) pool: record::Pool,
+    pub(super) creating: Option<super::network::Job<Offers>>,
+}
+impl Routes {
+    pub(super) fn new(links: Links) -> Self {
+        Self {
+            links,
+            pool: Default::default(),
+            creating: None,
+        }
+    }
+}
+
+pub(crate) async fn probe(connector: Arc<Connector>, code: RelayCode) -> Res<(Tunnel, RelayCode)> {
+    let t = connector
+        .probe_invitation(&code, Instant::now() + Duration::from_secs(14))
+        .await
+        .map_err(|_| "no-route")?;
+    Ok((t, code))
+}
+// These numbers are part of the invitation and saved route formats.
+// Never reassign a number to another operator.
+pub(super) const IDS: [u8; 4] = [1, 2, 3, 4];
+fn abort() -> io::Error {
+    io::ErrorKind::ConnectionAborted.into()
+}
+fn expired() -> io::Error {
+    io::ErrorKind::TimedOut.into()
+}
+pub(crate) fn step<T, E>(r: Result<T, E>, label: &'static str) -> Res<T> {
+    r.map_err(|_| label)
+}
+pub(crate) struct Credentials {
+    pub(crate) proofs: Arc<tokio::sync::Semaphore>,
+    pub(crate) lease: record::Lease,
+    pub(crate) identity: damson_transport::Identity,
+    pub(super) friend: crate::runtime::profile::Friend,
+}
+pub(super) mod record;
+pub(super) mod schedule;
+use damson_transport::Role;
+use std::net::SocketAddrV4;
+
+type Pair = [RelayRoute; 2];
+pub(crate) struct Offers {
+    pub(crate) routes: Pair,
+    endpoints: [Listener; 2],
+}
+impl Offers {
+    pub(crate) async fn create(connector: Arc<Connector>) -> Res<Self> {
+        let mut order = IDS;
+        let random = step(crate::runtime::vault::random::<3>(), "select")?;
+        for (i, draw) in random.into_iter().enumerate() {
+            order[i..].rotate_left(usize::from(draw) % (4 - i));
+        }
+        let endpoints = connector
+            .listen_pair(&order, Instant::now() + Duration::from_secs(14))
+            .await
+            .map_err(|_| "registration")?;
+        let routes = endpoints.each_ref().map(Listener::route);
+        Ok(Self { routes, endpoints })
+    }
+    pub(crate) fn status(&self) -> [damson_relay::ListenerStatus; 2] {
+        self.endpoints.each_ref().map(Listener::status)
+    }
+    pub(crate) fn listen(self) -> (tokio::sync::mpsc::Receiver<Tunnel>, JoinSet<()>) {
+        let (send, recv) = tokio::sync::mpsc::channel(2);
+        let mut jobs = JoinSet::new();
+        for mut ep in self.endpoints {
+            let tx = send.clone();
+            jobs.spawn(async move {
+                while ep.is_active() {
+                    let end = Instant::now() + damson_transport::pairing::LIFETIME;
+                    if let Ok(stream) = ep.accept(end).await
+                        && tx.send(stream).await.is_err()
+                    {
+                        break;
+                    }
+                    sleep(Duration::from_millis(100)).await;
+                }
+            });
+        }
+        (recv, jobs)
+    }
+    pub(crate) async fn saved(self, p: &Credentials) -> Res<(Session, RelayRoute)> {
+        let routes = self.routes;
+        let (mut incoming, mut listeners) = self.listen();
+        let limit = tokio::time::sleep(Duration::from_secs(22));
+        tokio::pin!(limit);
+        let mut jobs = JoinSet::new();
+        type Stop = Option<Box<dyn FnOnce() + Send>>;
+        let mut slots: [Stop; record::MAX_PROOFS] = std::array::from_fn(|_| None);
+        let mut admitting = true;
+        let result = loop {
+            if !admitting && jobs.is_empty() {
+                break Err("listen-limit");
+            }
+            tokio::select! {
+                biased;
+                _=&mut limit, if admitting=>{
+                    // Close admission, then finish the bounded proofs that
+                    // were already in progress. Never discard a late READY.
+                    admitting=false;
+                    incoming.close();
+                    listeners.shutdown().await;
+                    while let Ok(queued)=incoming.try_recv(){drop(queued);}
+                }
+                Some(done)=jobs.join_next()=>{
+                    let Ok((i,auth))=done else{break Err("worker")};
+                    slots[i]=None;
+                    if let Ok(s)=auth {break Ok((s,routes[i%routes.len()]));}
+                }
+                next=incoming.recv(), if admitting=>{
+                    let Some(t)=next else {break Err("closed")};
+                    let route=t.route();
+                    let Some(i)=routes.iter().position(|v|*v==route) else{break Err("route")};
+                    let Some(i)=(i..slots.len()).step_by(routes.len()).find(|&j|slots[j].is_none()) else{continue};
+                    slots[i]=Some(t.interrupt());
+                    let work=auth(p,t,Role::Server,None);
+                    jobs.spawn_blocking(move || (i,work()));
+                }
+            }
+        };
+        listeners.shutdown().await;
+        drop(incoming);
+        for finish in slots.into_iter().flatten() {
+            finish();
+        }
+        while let Some(done) = jobs.join_next().await {
+            let _ = done.map_err(|_| "join-auth")?;
+        }
+        result
+    }
+}
+fn auth(
+    p: &Credentials,
+    stream: Tunnel,
+    role: Role,
+    validity: Option<record::Validity>,
+) -> impl FnOnce() -> io::Result<Session> + Send + 'static {
+    let f = &p.friend;
+    let identity = p.identity.clone();
+    let route = stream.route();
+    let (peer, public, secret) = (f.peer, f.public.clone(), f.route.clone());
+    let lease = p.lease.clone();
+    let global = p.proofs.clone();
+    move || {
+        let _profile = global.try_acquire().map_err(|_| abort())?;
+        let _permit = lease.enter(stream.interrupt()).ok_or_else(abort)?;
+        let saved = damson_transport::SavedPeer {
+            peer,
+            public_key: &public,
+            rendezvous: &secret,
+        };
+        // Queue time in the blocking pool is outside the reachability test.
+        if let Some(window) = validity {
+            window.check().map_err(|_| expired())?;
+        }
+        Session::reconnect_relayed(
+            stream,
+            route,
+            role,
+            &identity,
+            saved,
+            Instant::now() + Duration::from_secs(12),
+        )
+    }
+}
+pub(crate) struct Candidate {
+    link: Tunnel,
+    validity: record::Validity,
+    received: Instant,
+}
+impl Candidate {
+    pub(crate) fn usable(&self) -> bool {
+        self.received.elapsed() < Duration::from_secs(8) && self.validity.check().is_ok()
+    }
+}
+pub(crate) async fn resume(p: &Credentials, candidate: Candidate) -> Res<(Session, RelayRoute)> {
+    if !candidate.usable() {
+        return Err("expired");
+    }
+    let Candidate {
+        link: t, validity, ..
+    } = candidate;
+    validity.check()?;
+    let route = t.route();
+    let s = tokio::task::spawn_blocking(auth(p, t, Role::Client, Some(validity)))
+        .await
+        .map_err(|_| "worker")?
+        .map_err(|_| "resume")?;
+    Ok((s, route))
+}
+async fn first_reachable<T>(
+    primary: impl Future<Output = Res<T>>,
+    backup: impl Future<Output = Res<T>>,
+    delay: Duration,
+) -> Res<T> {
+    tokio::pin!(primary, backup);
+    if let Ok(result) = timeout(delay, &mut primary).await {
+        return match result {
+            Ok(t) => Ok(t),
+            Err(_) => backup.await,
+        };
+    }
+    tokio::select! {
+        r=&mut primary => match r { Ok(t)=>Ok(t), Err(_)=>backup.await },
+        r=&mut backup => match r { Ok(t)=>Ok(t), Err(_)=>primary.await }
+    }
+}
+// Race only the reachability echo. Only the winner may begin a proof.
+async fn dial(connector: &Connector, route: RelayRoute, validity: record::Validity) -> Res<Tunnel> {
+    let end = validity.check()?;
+    let t = connector
+        .connect(route, end)
+        .await
+        .map_err(|_| "no-route")?;
+    validity.check()?;
+    Ok(t)
+}
+
+pub(crate) async fn probe_saved(
+    connector: Arc<Connector>,
+    pair: Pair,
+    validity: record::Validity,
+) -> Res<Candidate> {
+    if !connector.approves(pair) {
+        return Err("route");
+    }
+    let until = validity.check()?;
+    let echo = first_reachable(
+        dial(&connector, pair[0], validity),
+        dial(&connector, pair[1], validity),
+        Duration::from_millis(1500),
+    );
+    let link = tokio::time::timeout_at(until.into(), echo)
+        .await
+        .map_err(|_| "expired")??;
+    validity.check()?;
+    Ok(Candidate {
+        link,
+        validity,
+        received: Instant::now(),
+    })
+}

@@ -9,6 +9,7 @@ mod clock;
 mod dock;
 mod link;
 mod runtime;
+use runtime::routing;
 mod talks;
 mod view;
 mod windows;
@@ -41,7 +42,8 @@ fn wake() {
     });
 }
 
-fn connect_invite(invite: Invite) {
+fn connect_invite(invite: Invite, internet: bool) {
+    invite.set_internet(internet);
     invite.on_create(|| with_app(App::invite));
     invite.on_revoke(|| with_app(|app| app.ask(Ask::Revoke)));
     invite.on_join(|code| with_app(|app| app.join_with(&code)));
@@ -117,6 +119,18 @@ macro_rules! connect_band {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let deployment = routing::DEPLOYMENT;
+    let pool = deployment
+        .as_ref()
+        .map(|_| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+        })
+        .transpose()?;
+    let entered = pool.as_ref().map(|p| p.enter());
+    let links = deployment.map(routing::Deployment::open).transpose()?;
     let selector = slint::BackendSelector::new()
         .backend_name("winit".into())
         .with_winit_custom_application_handler(Ending)
@@ -130,8 +144,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     connect_art(Art::get(&chat));
     connect_talk(Talk::get(&main), &lines);
     connect_talk(Talk::get(&chat), &lines);
-    connect_invite(Invite::get(&main));
-    connect_invite(Invite::get(&chat));
+    connect_invite(Invite::get(&main), links.is_some());
+    connect_invite(Invite::get(&chat), links.is_some());
     connect_lookup(Lookup::get(&main));
     connect_lookup(Lookup::get(&chat));
     connect_person(Person::get(&main), Which::Main);
@@ -192,7 +206,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     listen(chat.window(), Which::Chat);
 
     main.show()?;
-    let core = runtime::start(wake);
+    let core = runtime::start(wake, links.clone());
     let app = App::new(main, chat, list, lines, core);
     Call::get(&app.main).set_now(ModelRc::from(Rc::clone(&app.calls)));
     APP.set(Some(app));
@@ -203,7 +217,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         app.main.window().with_winit_window(finish);
     });
     slint::run_event_loop_until_quit()?;
-    APP.set(None);
+    let hidden = match APP.take() {
+        Some(app) => app.chat.hide().and(app.main.hide()),
+        None => Ok(()),
+    };
+    // The worker has already saved the profile. An endpoint that misses its
+    // shutdown deadline must not be reported as a startup failure.
+    if let (Some(pool), Some(links)) = (&pool, &links)
+        && pool.block_on(links.close()).is_err()
+        && cfg!(debug_assertions)
+    {
+        eprintln!("A relay endpoint did not close in time.");
+    }
+    // A system name lookup cannot be canceled. Dropping the runtime would wait
+    // for it and keep the process open.
+    drop(entered);
+    if let Some(pool) = pool {
+        pool.shutdown_background();
+    }
+    hidden?;
     Ok(())
 }
 

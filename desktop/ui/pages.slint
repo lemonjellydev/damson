@@ -83,6 +83,13 @@ export component AddPage inherits Rectangle {
             if Invite.unfinished.length > 0: Paragraph { text: "Pairing was interrupted. Try again while your friend is online. If you both see this, click Try Again at the same time. If that fails, use a new code."; }
             for person in Invite.unfinished: Unfinished { person: person; }
             if Invite.unfinished.length > 0: Rectangle { height: 13px; Rectangle { y: 6px; height: 1px; background: Skin.line; } }
+            // Covers both sections below. Keep it ahead of their buttons.
+            if Invite.internet: Title { text: "Who can see your IP address"; }
+            if Invite.internet: Paragraph {
+                text: "Creating a code or sending a request shows it to the relay servers that connect you. After a request is accepted, your friend may see it too, even if connecting fails. So may other computers on the Internet that help Damson find your friends.";
+                color: Skin.text;
+            }
+            if Invite.internet: Rectangle { height: 13px; Rectangle { y: 6px; height: 1px; background: Skin.line; } }
             Title { text: "Invite a friend"; }
             Paragraph {
                 text: Invite.capacity != "" ? Invite.capacity : "Send a code any way you like. It works once.";
@@ -139,19 +146,28 @@ export component AddPage inherits Rectangle {
 export component RequestPage inherits Rectangle {
     Head { portrait: true; title: Talk.name; under: Invite.status; can-go-back: Talk.can-go-back; }
     Well { y: 48px; height: parent.height - 48px;
-    VerticalLayout {
-        x: 21px; y: 17px;
-        width: min(400px, parent.width - 42px); height: self.preferred-height;
-        spacing: 12px;
-        Label { height: 16px; text: Invite.asked; }
-        Paragraph {
-            text: Invite.answering ? "Sending your answer. This can take a moment." : Invite.advice;
-            color: Invite.doubtful && !Invite.answering ? Skin.text : Skin.dim;
-        }
-        HorizontalLayout {
-            spacing: 8px; alignment: start;
-            TextButton { height: 28px; label: "Accept"; on: !Invite.doubtful && !Invite.answering && !Invite.connected; enabled: !Invite.answering && !Invite.connected; clicked => { Invite.answer(true); } }
-            TextButton { height: 28px; label: "Decline"; enabled: !Invite.answering; clicked => { Invite.answer(false); } }
+    Sheet {
+        x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px;
+        most: 400px;
+        tall: all.preferred-height + 32px;
+        all := VerticalLayout {
+            y: 16px; height: self.preferred-height;
+            spacing: 12px;
+            Label { height: 16px; text: Invite.asked; }
+            Paragraph {
+                text: Invite.answering ? "Sending your answer. This can take a moment." : Invite.advice;
+                color: Invite.doubtful && !Invite.answering ? Skin.text : Skin.dim;
+            }
+            // Stay visible while Accept is disabled. It can become available again.
+            if Invite.internet: Paragraph {
+                text: "If you accept, this person may see your IP address, even if connecting fails. So may other computers on the Internet that help Damson find your friends.";
+                color: Skin.text;
+            }
+            HorizontalLayout {
+                spacing: 8px; alignment: start;
+                TextButton { height: 28px; label: "Accept"; on: !Invite.doubtful && !Invite.answering && !Invite.connected; enabled: !Invite.answering && !Invite.connected; clicked => { Invite.answer(true); } }
+                TextButton { height: 28px; label: "Decline"; enabled: !Invite.answering; clicked => { Invite.answer(false); } }
+            }
         }
     } }
 }

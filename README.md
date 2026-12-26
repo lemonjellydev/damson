@@ -148,8 +148,17 @@ request starts, sending it again requires a new user action.
 The caller supplies the approved operators and selects a route. The
 connector has no built-in operators. It asks the operating system to
 resolve relay hostnames, so system DNS policy applies. Iroh's fallback
-nameservers and endpoint discovery are disabled. The desktop app does
-not use this library yet.
+nameservers and Iroh endpoint discovery are disabled.
+
+The [desktop routing module](desktop/src/runtime/routing/mod.rs) supports
+two relays per invitation. An invitation identifies approved operators
+by number and contains temporary endpoint keys. After pairing, friends
+can find each other through signed, encrypted Mainline records. The
+records identify possible routes. Only an authenticated peer can
+confirm delivery.
+
+The default build contains no relay or bootstrap table. It connects
+profiles on one computer and does not contact the public network.
 
 Profile sessions also support file offers up to 100 MB. The recipient
 must accept before content is sent. A file receipt follows a successful
@@ -161,7 +170,7 @@ Storage and outgoing writes can still block.
 The transport library can reconnect saved profiles over a loopback socket
 or an approved relay stream. Both require the public key and shared secret
 saved during pairing. A relay address alone cannot identify a friend.
-The desktop app still uses local files to arrange reconnection.
+The default desktop build uses local files to arrange reconnection.
 
 The separate prearranged certificate API exposes
 the listening certificate to a connecting peer before authentication.

@@ -10,6 +10,7 @@ enum Origin {
     Join(Ticket),
 }
 struct Staged {
+    prepared: Option<routing::record::Prepared>,
     id: ChatId,
     replacement: Option<profile::Friend>,
     initial: profile::Friend,
@@ -97,6 +98,9 @@ impl Worker<'_> {
     pub(super) fn stop_pairing(&mut self) -> Vec<ChatId> {
         self.joining = None;
         self.offer = None;
+        if let Some(routes) = &mut self.routes {
+            routes.creating = None;
+        }
         let mut retired = Vec::new();
         for mut op in std::mem::take(&mut self.commits).installing {
             if let Some(Ok(Ok(session))) = op.proof.stop() {
@@ -156,7 +160,11 @@ impl Worker<'_> {
         } else if code.len() > pairing::MAX_CODE_BYTES {
             Err(CodeProblem::NotValid)
         } else {
-            Dial::new(&code.replace(' ', ""), &self.profile.identity)
+            let text = code.replace(' ', "");
+            match &self.routes {
+                Some(r) => Dial::routed(&text, &self.profile.identity, &r.links),
+                None => Dial::new(&text, &self.profile.identity),
+            }
         };
         match dial {
             Ok(dial) => {
@@ -253,9 +261,21 @@ impl Worker<'_> {
             self.commits.create_after_answer = true;
             return;
         }
+        if self.routes.as_ref().is_some_and(|r| r.creating.is_some()) {
+            return;
+        }
         self.revoke();
-        if self.online
-            && let Ok(mut offer) = Offer::new(&self.profile.identity)
+        if !self.online {
+            self.out.emit(Tell::NoInvitation(Problem::NotConnected));
+        } else if let Some(routes) = &mut self.routes {
+            routes.creating = Some(Offer::prepare(&routes.links));
+        } else {
+            self.show_offer(Offer::new(&self.profile.identity));
+        }
+    }
+
+    fn show_offer(&mut self, created: std::io::Result<Offer>) {
+        if let Ok(mut offer) = created
             && let Ok(code) = offer.code()
         {
             self.offer = Some(offer);
@@ -272,12 +292,26 @@ impl Worker<'_> {
             self.out.emit(Tell::Requests(Vec::new()));
             self.out.emit(Tell::Invitation(None));
         }
-        if std::mem::take(&mut self.commits.create_after_answer) {
+        let creating = self
+            .routes
+            .as_mut()
+            .and_then(|r| r.creating.take())
+            .is_some();
+        if std::mem::take(&mut self.commits.create_after_answer) || creating {
             self.out.emit(Tell::InvitationCanceled);
         }
     }
 
     pub(super) fn poll_pairing(&mut self) {
+        if let Some(routes) = &mut self.routes
+            && let Some(result) = routes.creating.as_mut().and_then(network::Job::poll)
+        {
+            routes.creating = None;
+            let offer = result
+                .map_err(std::io::Error::other)
+                .and_then(|ready| Offer::routed(&self.profile.identity, ready));
+            self.show_offer(offer);
+        }
         self.progress_contacts();
         if self.commits.create_after_answer
             && self.commits.approval.is_none()
@@ -401,7 +435,7 @@ impl Worker<'_> {
             Err(why) => self.report_pair(origin, Err(why)),
             Ok(staged) => {
                 let peer = staged.initial.peer;
-                let end = deadline();
+                let end = network::introduction_deadline();
                 let proof = contact.interrupter().and_then(|stop| {
                     network::Proof::spawn(stop, move || contact.start_chat(peer, end))
                 });
@@ -569,6 +603,7 @@ impl Worker<'_> {
                 id,
                 initial,
                 replacement: None,
+                prepared: None,
             });
         }
     }
@@ -584,6 +619,7 @@ impl Worker<'_> {
                 id,
                 initial,
                 replacement: None,
+                prepared: None,
             },
             session,
         )
@@ -641,6 +677,20 @@ impl Worker<'_> {
                 }
             }
         }
+        let mut prepared = if self.routes.is_some() {
+            Some(
+                routing::record::Prepared::begin(&self.profile, contact, network::now() as u64)
+                    .map_err(|_| CodeProblem::Uncertain)?,
+            )
+        } else {
+            None
+        };
+        let previous = self
+            .profile
+            .friends()
+            .iter()
+            .find(|f| f.bond.is_none() && f.public == contact.public_key())
+            .cloned();
         let staged = self.profile.stage(contact);
         // A new pending entry can be installed before a sync failure.
         if self.talks.len() < self.profile.friends().len() {
@@ -648,6 +698,24 @@ impl Worker<'_> {
         }
         self.talks
             .resize_with(self.profile.friends().len(), Talk::new);
+        // A failed sync can still leave the new profile on disk. Keep its
+        // directory checkpoint whenever that exact route is installed.
+        let (_, _, route) = contact.contact_secrets();
+        if let Some(i) = self.profile.friends().iter().position(|f| {
+            f.bond.is_none() && f.public == contact.public_key() && *f.route == *route
+        }) && let Some(p) = prepared.take()
+        {
+            p.keep();
+            if staged.is_ok()
+                && let Some(old) = previous
+                && *old.route != *route
+            {
+                // Retire the job's lease first. A concurrent checkpoint
+                // write could otherwise leave files behind.
+                self.talks[i].routed = None;
+                self.retire_route(&old);
+            }
+        }
         let Ok((id, replacement)) = staged else {
             self.chats();
             // Directory sync may fail after the file was replaced.
@@ -669,14 +737,22 @@ impl Worker<'_> {
         }
         let initial = self.profile.friend(id).clone();
         Ok(Staged {
+            prepared,
             id,
             replacement,
             initial,
         })
     }
 
+    pub(super) fn retire_route(&self, old: &profile::Friend) {
+        if routing::record::retire(&self.profile, old).is_err() {
+            eprintln!("Damson could not remove a retired routing record.");
+        }
+    }
+
     fn activate_contact(&mut self, staged: Staged) -> Result<Activation, CodeProblem> {
         let Staged {
+            prepared,
             id,
             replacement,
             initial,
@@ -694,6 +770,12 @@ impl Worker<'_> {
             .map(|_| self.profile.friend(id).route.clone());
         let durable = self.profile.activate(id, replacement).is_ok();
         let changed_route = prior.is_some_and(|route| route != self.profile.friend(id).route);
+        if changed_route && let Some(p) = prepared {
+            p.keep();
+            if durable && initial.bond == Some(Bond::Friend) {
+                self.retire_route(&initial);
+            }
+        }
         Ok(Activation {
             id,
             changed_route,
