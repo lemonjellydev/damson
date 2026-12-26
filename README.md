@@ -135,6 +135,11 @@ chat. The application must validate both relay operators and temporary
 endpoint keys. It can try the backup before sending a request. Once the
 request starts, sending it again requires a new user action.
 
+[`damson-relay`](relay/src/lib.rs) implements the relay stream over Iroh.
+The caller supplies the approved operators and selects a route. The
+connector has no built-in operators or public lookup service. The desktop
+app does not use this library yet.
+
 Profile sessions also support file offers up to 100 MB. The recipient
 must accept before content is sent. A file receipt follows a successful
 save. Transfers end when the connection closes. Both peers need the same

@@ -29,6 +29,19 @@ cargo test --locked --manifest-path transport/Cargo.toml
 cargo clippy --locked --manifest-path transport/Cargo.toml --all-targets -- -D warnings
 ```
 
+The relay connector has a separate lockfile. Run its checks when changing
+the connector or the transport stream interface.
+
+```sh
+cargo fmt --manifest-path relay/Cargo.toml --check
+cargo test --locked --manifest-path relay/Cargo.toml
+cargo clippy --locked --manifest-path relay/Cargo.toml --all-targets -- -D warnings
+```
+
+These tests cover local policy and shutdown. For changes to connections,
+use isolated local relays to check pairing, interrupted sends, reconnects
+and operator outages.
+
 The desktop app uses Slint and has its own lockfile. On macOS, install
 the Xcode command line tools. For 64-bit x86 Windows, use a C/C++ toolchain
 with Windows headers and install [NASM](https://www.nasm.us/) on the build

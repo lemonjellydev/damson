@@ -1,0 +1,301 @@
+//! Ordered relay streams for temporary invitations and saved contacts.
+//!
+//! The application supplies trusted operators and chooses a route. The
+//! invitation supplies only an operator number and a temporary endpoint.
+//! Authenticate the contact separately with damson-transport.
+
+mod endpoint;
+mod stream;
+#[cfg(test)]
+mod tests;
+
+use damson_transport::pairing::RelayRoute;
+use endpoint::Managed;
+pub use iroh::RelayUrl;
+use iroh::{EndpointId, endpoint::Incoming};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, ErrorKind};
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+pub use stream::Tunnel;
+use tokio::runtime::{Handle, RuntimeFlavor};
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::time::timeout_at;
+
+// A relay URL must also fit in a saved contact's discovery record.
+const MAX_URL_BYTES: usize = 249;
+const SETUP: Duration = Duration::from_millis(6700);
+const HANDSHAKE: Duration = Duration::from_secs(5);
+
+fn valid_relay(url: &RelayUrl) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let local = host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback());
+    (url.scheme() == "https" || (url.scheme() == "http" && local))
+        && url.port() != Some(0)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.path() == "/"
+        && url.as_str().len() <= MAX_URL_BYTES
+}
+
+fn denied() -> io::Error {
+    ErrorKind::PermissionDenied.into()
+}
+
+fn expired() -> io::Error {
+    ErrorKind::TimedOut.into()
+}
+
+fn stopped() -> io::Error {
+    ErrorKind::ConnectionAborted.into()
+}
+
+fn reset() -> io::Error {
+    ErrorKind::ConnectionReset.into()
+}
+
+async fn until<T>(end: Instant, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    if Instant::now() >= end {
+        return Err(expired());
+    }
+    timeout_at(end.into(), work).await.map_err(|_| expired())?
+}
+
+struct Pool {
+    runtime: Handle,
+    slots: Arc<Semaphore>,
+    limit: u32,
+    stopped: watch::Sender<bool>,
+    close_failed: AtomicBool,
+}
+
+impl Pool {
+    async fn pending<T>(&self, work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+        // Subscribe first so a close between the check and the first poll
+        // also wakes work waiting for a relay or an incoming handshake.
+        let mut stop = self.stopped.subscribe();
+        self.check()?;
+        tokio::select! {
+            biased;
+            _ = stop.changed() => Err(stopped()),
+            result = work => result,
+        }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if *self.stopped.borrow() {
+            return Err(stopped());
+        }
+        if Handle::try_current().map(|h| h.id()).ok() != Some(self.runtime.id()) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(())
+    }
+}
+
+/// One profile's operator policy, admission limit and outstanding closes.
+/// Call the async methods on the supplied multithreaded runtime with I/O
+/// and timers enabled. Keep it running until shutdown completes.
+pub struct Connector {
+    operators: BTreeMap<u8, RelayUrl>,
+    pool: Arc<Pool>,
+}
+
+impl Connector {
+    /// An empty list disables all destinations. Numbers are stable identifiers.
+    /// Never build this list from a message or a discovery response.
+    pub fn new(
+        runtime: Handle,
+        limit: u16,
+        operators: impl IntoIterator<Item = (u8, RelayUrl)>,
+    ) -> io::Result<Self> {
+        if limit == 0 || !matches!(runtime.runtime_flavor(), RuntimeFlavor::MultiThread) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let mut approved = BTreeMap::new();
+        let mut destinations = BTreeSet::new();
+        for (number, url) in operators {
+            if number == 0
+                || !valid_relay(&url)
+                || !url
+                    .signature_canonical()
+                    .is_some_and(|key| destinations.insert(key))
+                || approved.insert(number, url).is_some()
+            {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+        }
+        Ok(Self {
+            operators: approved,
+            pool: Arc::new(Pool {
+                runtime,
+                slots: Arc::new(Semaphore::new(limit.into())),
+                limit: limit.into(),
+                stopped: watch::channel(false).0,
+                close_failed: AtomicBool::new(false),
+            }),
+        })
+    }
+
+    fn destination(&self, route: RelayRoute) -> io::Result<(&RelayUrl, EndpointId)> {
+        let url = self.operators.get(&route.number).ok_or_else(denied)?;
+        if route.endpoint == [0; 32] {
+            return Err(denied());
+        }
+        let id = EndpointId::from_bytes(&route.endpoint).map_err(|_| denied())?;
+        Ok((url, id))
+    }
+
+    /// Check both destinations before opening either endpoint.
+    pub fn approves(&self, routes: [RelayRoute; 2]) -> bool {
+        !*self.pool.stopped.borrow()
+            && routes[0].number != routes[1].number
+            && routes[0].endpoint != routes[1].endpoint
+            && routes
+                .into_iter()
+                .all(|route| self.destination(route).is_ok())
+    }
+
+    /// Register a fresh identity with one approved operator.
+    pub async fn listen(&self, number: u8, end: Instant) -> io::Result<Listener> {
+        let url = self.operators.get(&number).ok_or_else(denied)?;
+        self.pool
+            .pending(until(end.min(Instant::now() + SETUP), async {
+                let (owner, incoming) = self.pool.bind(url, None).await?;
+                owner.ready(url).await?;
+                self.pool.check()?;
+                let route = RelayRoute {
+                    number,
+                    endpoint: owner.id(),
+                };
+                Ok(Listener {
+                    route,
+                    owner,
+                    incoming,
+                })
+            }))
+            .await
+    }
+
+    /// Connect only to this endpoint. The caller must enforce code lifetime
+    /// or discovery expiry again before starting profile authentication.
+    /// On a failed probe, `NotConnected` indicates that the local endpoint
+    /// lacked a relay connection. A missing friend alone does not establish this.
+    pub async fn connect(&self, route: RelayRoute, end: Instant) -> io::Result<Tunnel> {
+        let (url, id) = self.destination(route)?;
+        let end = end.min(Instant::now() + SETUP);
+        self.pool
+            .pending(async {
+                let (owner, incoming) = until(end, self.pool.bind(url, Some(id))).await?;
+                drop(incoming);
+                // A fast rejection can arrive before Iroh reports its relay
+                // status. Wait for registration within the same setup budget
+                // so that rejection does not disqualify a working operator.
+                let result = until(end, async {
+                    owner.ready(url).await?;
+                    owner.dial(url, id, route).await
+                })
+                .await;
+                self.pool.check()?;
+                if result.as_ref().is_err_and(|e| {
+                    matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::ConnectionReset)
+                }) && !owner.reachable()
+                {
+                    return Err(ErrorKind::NotConnected.into());
+                }
+                result
+            })
+            .await
+    }
+
+    /// Cancel pending admission, connect and accept operations. Drop idle
+    /// listeners and interrupt or finish streams before shutting down the runtime.
+    /// A timeout waiting for slots can be retried without reopening admission.
+    /// A shutdown failure is retained, even after all slots have returned.
+    pub async fn close(&self, end: Instant) -> io::Result<()> {
+        self.pool.stopped.send_replace(true);
+        until(end, async {
+            let _all = self
+                .pool
+                .slots
+                .acquire_many(self.pool.limit)
+                .await
+                .map_err(|_| stopped())?;
+            if self.pool.close_failed.load(Ordering::Acquire) {
+                return Err(io::Error::other("relay endpoint shutdown failed"));
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+/// Dropping this handle ends admission without closing an accepted stream.
+pub struct Listener {
+    route: RelayRoute,
+    owner: Managed,
+    incoming: mpsc::Receiver<Incoming>,
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.incoming.close();
+        if let Ok(incoming) = self.incoming.try_recv() {
+            incoming.refuse();
+            // The refusal is queued by QUIC. Keep the relay endpoint alive
+            // briefly so its final close cannot discard that write.
+            let endpoint = self.owner.clone();
+            self.owner.runtime().spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(endpoint);
+            });
+        }
+    }
+}
+
+impl Listener {
+    pub fn route(&self) -> RelayRoute {
+        self.route
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.incoming.is_closed() && self.owner.active()
+    }
+
+    /// The listener can remain active while its relay reconnects.
+    /// This reports the local relay connection, never peer availability.
+    pub fn reachable(&self) -> bool {
+        self.is_active() && self.owner.reachable()
+    }
+
+    /// A single failed handshake does not consume the invitation. Check
+    /// `is_active` before advertising the route again. Canceling this
+    /// future can discard a handshake already in progress. Give each
+    /// listener its own task for the lifetime of the invitation.
+    pub async fn accept(&mut self, end: Instant) -> io::Result<Tunnel> {
+        self.owner.check()?;
+        self.owner
+            .pool()
+            .pending(async {
+                let next = until(end, async {
+                    self.incoming.recv().await.ok_or_else(stopped)
+                })
+                .await?;
+                self.owner.check()?;
+                let tunnel = until(
+                    end.min(Instant::now() + HANDSHAKE),
+                    self.owner.accept(next, self.route),
+                )
+                .await?;
+                self.owner.check()?;
+                Ok(tunnel)
+            })
+            .await
+    }
+}
