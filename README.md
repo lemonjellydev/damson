@@ -3,6 +3,11 @@
 Damson is a desktop messenger. The prototype lets profiles on one computer
 exchange encrypted messages and files and make voice calls without a hosted account.
 
+## Relay status
+
+The default build has no public relays or discovery nodes configured.
+It connects profiles on one computer without contacting the public network.
+
 ## Desktop app
 
 Build and run the [desktop app](desktop/src/main.rs) with
@@ -163,9 +168,6 @@ by number and contains temporary endpoint keys. After pairing, friends
 can find each other through signed, encrypted Mainline records. The
 records identify possible routes. Only an authenticated peer can
 confirm delivery.
-
-The default build contains no relay or bootstrap table. It connects
-profiles on one computer and does not contact the public network.
 
 Profile sessions also support file offers up to 100 MB. The recipient
 must accept before content is sent. A file receipt follows a successful
