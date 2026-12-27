@@ -326,7 +326,7 @@ export global Options {
     callback choose(string, int);
     in property <[ChatItem]> blocked;
     callback unblock(string);
-    out property <[string]> names: ["Appearance", "Privacy", "About"];
+    out property <[string]> names: ["My Profile", "Appearance", "Privacy", "About"];
 }
 
 export global Mine {
@@ -335,6 +335,13 @@ export global Mine {
     // "Online" or "Offline"
     in property <string> standing: "Offline";
     callback do(string);
+    // Editor text of the status message
+    in-out property <string> status;
+    in property <bool> can-save;
+    // Reason the status message was not saved
+    in property <string> problem;
+    callback write(string);
+    callback save();
 }
 
 // A hyphen denotes a separator. Route the selected entry back to the originating control.

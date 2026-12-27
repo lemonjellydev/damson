@@ -156,6 +156,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Start::get(&main).on_pick(|id| with_app(|app| app.open_profile(&id)));
     for mine in [Mine::get(&main), Mine::get(&chat)] {
         mine.on_do(|what| soon(move |app| app.my_menu(&what)));
+        mine.on_write(|text| with_app(|app| app.write_status(&text)));
+        mine.on_save(|| with_app(App::save_status));
     }
     Question::get(&main).on_yes(|| soon(|app| app.confirm(Which::Main)));
     Question::get(&chat).on_yes(|| soon(|app| app.confirm(Which::Chat)));

@@ -160,6 +160,12 @@ pub struct Profile {
     pub name: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StatusProblem {
+    Invalid,
+    Storage(ProfileProblem),
+}
+
 /// Failures during local profile creation or loading.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProfileProblem {
@@ -531,6 +537,11 @@ pub enum Ask {
     CreateProfile(String),
     /// Open one profile for this process and bring it online.
     OpenProfile(ProfileId),
+    /// Persist before advertising the new value to connected friends.
+    SetStatus {
+        ticket: Ticket,
+        value: String,
+    },
     SetAppearance {
         ticket: Ticket,
         value: Appearance,
@@ -636,6 +647,12 @@ pub enum Tell {
     /// Apply the profile's appearance before `Opened`. The picker uses application defaults.
     Appearance(Appearance),
     Opened(Profile),
+    /// The local profile's saved status, sent immediately after opening.
+    Status(String),
+    StatusSaved {
+        ticket: Ticket,
+        result: Result<String, StatusProblem>,
+    },
     /// The profile reached its limit of retained identities, including unfinished pairings.
     ContactLimit(usize),
     /// Restore saved drafts between `Opened` and the first `Chats` event.

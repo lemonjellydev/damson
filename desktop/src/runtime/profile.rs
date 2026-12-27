@@ -74,6 +74,7 @@ impl Friend {
 
 struct Book {
     appearance: Appearance,
+    status: String,
     name: String,
     signing: Zeroizing<Vec<u8>>,
     history: Secret,
@@ -125,10 +126,11 @@ impl Book {
         ));
         // Older clients must not interpret a retired contact as a pending
         // pairing. Upgrade only when the new fields are actually needed.
-        let extended = self
-            .friends
-            .iter()
-            .any(|f| f.nickname.is_some() || !f.can_connect());
+        let extended = !self.status.is_empty()
+            || self
+                .friends
+                .iter()
+                .any(|f| f.nickname.is_some() || !f.can_connect());
         if !extended && self.appearance == Appearance::default() {
             buf.push(1);
         } else {
@@ -136,8 +138,21 @@ impl Book {
             let flags = u8::from(a.dark)
                 | (u8::from(a.compact) << 1)
                 | (u8::from(a.layout == Layout::Shelf) << 2);
-            buf.extend_from_slice(&[if extended { 3 } else { 2 }, flags]);
+            let version = if !self.status.is_empty() {
+                4
+            } else if extended {
+                3
+            } else {
+                2
+            };
+            buf.extend_from_slice(&[version, flags]);
             buf.extend_from_slice(&a.zoom.to_be_bytes());
+            if version == 4 {
+                if !damson_core::frame::valid_status(&self.status) {
+                    return Err(IncompleteHistory);
+                }
+                field(&mut buf, self.status.as_bytes())?;
+            }
         }
         field(&mut buf, self.name.as_bytes())?;
         field(&mut buf, &self.signing)?;
@@ -173,7 +188,7 @@ impl Book {
         let [version] = r.array()?;
         let appearance = match version {
             1 => Appearance::default(),
-            2 | 3 => {
+            2..=4 => {
                 let [flags] = r.array()?;
                 if flags & !7 != 0 {
                     return Err(IncompleteHistory);
@@ -192,6 +207,15 @@ impl Book {
             }
             _ => return Err(NewerHistory),
         };
+        let status = if version == 4 {
+            let value = std::str::from_utf8(r.field()?).map_err(|_| IncompleteHistory)?;
+            if !damson_core::frame::valid_status(value) {
+                return Err(IncompleteHistory);
+            }
+            value.to_owned()
+        } else {
+            String::new()
+        };
         let name = r.name()?;
         let signing = Zeroizing::new(r.field()?.to_vec());
         let history = Zeroizing::new(r.array()?);
@@ -204,7 +228,7 @@ impl Book {
             let peer = PeerId(u128::from_be_bytes(r.array()?));
             let name = r.name()?;
             let public = r.field()?.to_vec();
-            let mut flags = if version == 3 { r.array::<1>()?[0] } else { 0 };
+            let mut flags = if version >= 3 { r.array::<1>()?[0] } else { 0 };
             let nickname = if flags & 16 != 0 {
                 Some(r.name()?)
             } else {
@@ -256,6 +280,7 @@ impl Book {
         }
         Ok(Self {
             appearance,
+            status,
             name,
             signing,
             history,
@@ -442,6 +467,7 @@ impl Catalog {
             .map_err(|_| KeysUnavailable)?;
         let book = Book {
             appearance: Appearance::default(),
+            status: String::new(),
             name: name.to_owned(),
             signing: Zeroizing::new(signing.as_ref().to_vec()),
             history: Zeroizing::new(random()?),
@@ -597,6 +623,28 @@ impl Opened {
     }
     pub fn appearance(&self) -> Appearance {
         self.book.appearance
+    }
+
+    pub fn status(&self) -> &str {
+        &self.book.status
+    }
+
+    pub fn set_status(
+        &mut self,
+        value: String,
+    ) -> std::result::Result<String, crate::link::StatusProblem> {
+        use crate::link::StatusProblem;
+        if !damson_core::frame::valid_status(&value) {
+            return Err(StatusProblem::Invalid);
+        }
+        let previous = std::mem::replace(&mut self.book.status, value);
+        // Keep advertising the last confirmed value after a failed write,
+        // including a directory sync failure after atomic replacement.
+        if let Err(why) = self.save() {
+            self.book.status = previous;
+            return Err(StatusProblem::Storage(why));
+        }
+        Ok(self.book.status.clone())
     }
 
     pub fn set_appearance(&mut self, value: Appearance) -> Result<()> {
@@ -910,6 +958,7 @@ mod tests {
         let key = Zeroizing::new(random().unwrap());
         let book = Book {
             appearance: Appearance::default(),
+            status: String::new(),
             name: "Local".into(),
             signing: Zeroizing::new(signing.as_ref().to_vec()),
             history: Zeroizing::new(random().unwrap()),
@@ -1046,6 +1095,7 @@ mod tests {
     fn original_profiles_use_defaults_and_settings_have_strict_boundaries() {
         let mut book = Book {
             appearance: Appearance::default(),
+            status: String::new(),
             name: "Local".into(),
             signing: Zeroizing::new(random::<32>().unwrap().to_vec()),
             history: Zeroizing::new(random().unwrap()),
@@ -1110,6 +1160,7 @@ mod tests {
         let key = Zeroizing::new(random().unwrap());
         let book = Book {
             appearance: Appearance::default(),
+            status: String::new(),
             name: "Local".into(),
             signing: Zeroizing::new(signing.as_ref().to_vec()),
             history: Zeroizing::new(random().unwrap()),
@@ -2068,6 +2119,7 @@ mod tests {
     fn a_pending_contact_stays_pending_and_cannot_be_verified() {
         let mut book = Book {
             appearance: Appearance::default(),
+            status: String::new(),
             name: String::from("Local"),
             signing: Zeroizing::new(random::<32>().unwrap().to_vec()),
             history: Zeroizing::new(random().unwrap()),

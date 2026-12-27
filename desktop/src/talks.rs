@@ -7,8 +7,9 @@ use crate::link::{
     Answered, Appearance, Ask, Bond, CallId, Chat, ChatId, CodeProblem, Connection, FileAnswer,
     FileName, FileProblem, Invitation, ManageProblem, Management, OfferId, Presence, Problem,
     Profile, ProfileId, ProfileProblem, Request, RequestId, RequestMatch, Resume, Row, RowId,
-    Sending, Tell, Ticket, Unfinished, put, same_name,
+    Sending, StatusProblem, Tell, Ticket, Unfinished, put, same_name,
 };
+use damson_core::frame::valid_status;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -382,6 +383,34 @@ pub struct Look {
     pub problem: Option<ProfileProblem>,
 }
 
+/// The profile's status message and its editor.
+#[derive(Default)]
+pub struct Status {
+    /// Last value the worker loaded or saved.
+    saved: String,
+    /// A failed directory sync can leave the attempted value on disk.
+    uncertain: bool,
+    /// Editor text. It outlives the settings page and moves between windows.
+    pub text: String,
+    /// The submitted value. One save at a time keeps the results in order.
+    saving: Option<(Ticket, String)>,
+    pub problem: Option<StatusProblem>,
+}
+
+impl Status {
+    /// A changed or unconfirmed status can be saved once the worker is idle.
+    pub fn can_save(&self) -> bool {
+        self.saving.is_none() && (self.uncertain || self.text != self.saved)
+    }
+
+    pub fn write(&mut self, text: &str) {
+        if self.text != text {
+            self.text = text.to_owned();
+            self.problem = None;
+        }
+    }
+}
+
 /// State of a conversation history search.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Finding {
@@ -448,6 +477,7 @@ pub enum Inviting {
 pub struct Talks {
     pub me: Me,
     pub look: Look,
+    pub status: Status,
     pub search: Search,
     pub chats: Vec<Chat>,
     talks: HashMap<ChatId, Talk>,
@@ -479,6 +509,8 @@ pub struct Change {
     pub me: bool,
     /// Appearance or persistence status changed.
     pub look: bool,
+    /// The profile's status message or its save result changed.
+    pub status: bool,
     pub chats: bool,
     pub talk: Option<ChatId>,
     /// Older rows were prepended. Preserve the current scroll anchor.
@@ -541,6 +573,29 @@ impl Talks {
         let (ticket, value) = (Ticket(self.tickets), self.look.now);
         (self.look.asked, self.look.saving) = (value, Some(ticket));
         Some(Ask::SetAppearance { ticket, value })
+    }
+
+    /// Submit the edited status. An empty value clears it.
+    pub fn save_status(&mut self) -> Option<Ask> {
+        let status = &mut self.status;
+        if self.me.opened.is_none() || !status.can_save() {
+            return None;
+        }
+        // The field replaces a pasted line feed with a space and keeps the
+        // carriage return of a Windows line break.
+        status.text = status.text.replace('\r', "").trim().to_owned();
+        status.problem = None;
+        if !status.uncertain && status.text == status.saved {
+            return None;
+        }
+        if !valid_status(&status.text) {
+            status.problem = Some(StatusProblem::Invalid);
+            return None;
+        }
+        self.tickets += 1;
+        let (ticket, value) = (Ticket(self.tickets), status.text.clone());
+        status.saving = Some((ticket, value.clone()));
+        Some(Ask::SetStatus { ticket, value })
     }
 
     pub fn older(&mut self, id: ChatId) -> Option<Ask> {
@@ -971,6 +1026,7 @@ impl Talks {
             }
         }
         self.search = Search::default();
+        self.status.saving = None;
         (self.inviting, self.joining) = (Inviting::Idle, Joining::Idle);
         self.calls.lose();
     }
@@ -1006,6 +1062,35 @@ impl Talks {
                     let newest = self.look.now == self.look.asked;
                     self.look.problem = result.err().filter(|_| newest);
                     change.look = true;
+                }
+            }
+            Tell::Status(value) => {
+                self.status = Status {
+                    text: value.clone(),
+                    saved: value,
+                    ..Status::default()
+                };
+                change.status = true;
+            }
+            Tell::StatusSaved { ticket, result } => {
+                let status = &mut self.status;
+                if let Some((_, sent)) = status.saving.take_if(|(t, _)| *t == ticket) {
+                    // Text typed while the save was running stays in the editor.
+                    let edited = status.text != sent;
+                    match result {
+                        Ok(value) => {
+                            if !edited {
+                                status.text.clone_from(&value);
+                            }
+                            status.saved = value;
+                            status.uncertain = false;
+                        }
+                        Err(why) => {
+                            status.uncertain |= matches!(why, StatusProblem::Storage(_));
+                            status.problem = Some(why);
+                        }
+                    }
+                    change.status = true;
                 }
             }
             Tell::NotOpened(why) => {
@@ -2237,6 +2322,115 @@ mod tests {
         let mut talks = Talks::default();
         assert!(talks.choose_look(DARK).is_none() && talks.last_look().is_none());
         assert!(talks.look.now == DARK);
+    }
+
+    fn with_status(value: &str) -> Talks {
+        let mut talks = looking(PLAIN);
+        assert!(talks.hear(Tell::Status(value.into())).status);
+        assert!(!talks.status.can_save());
+        talks
+    }
+
+    fn submits(ask: Option<Ask>, wanted: &str) -> Ticket {
+        match ask {
+            Some(Ask::SetStatus { ticket, value }) if value == wanted => ticket,
+            _ => panic!("expected a status save command"),
+        }
+    }
+
+    fn settle(talks: &mut Talks, ticket: Ticket, result: Result<&str, StatusProblem>) -> bool {
+        let result = result.map(str::to_owned);
+        talks.hear(Tell::StatusSaved { ticket, result }).status
+    }
+
+    #[test]
+    fn a_status_is_trimmed_saved_once_and_cleared_with_an_empty_text() {
+        let mut talks = with_status("Away");
+        assert!(talks.save_status().is_none(), "nothing changed");
+        // Two lines copied on Windows.
+        talks.status.write("  Back\r at nine ");
+        let ticket = submits(talks.save_status(), "Back at nine");
+        assert!(!talks.status.can_save() && talks.save_status().is_none());
+        assert!(settle(&mut talks, ticket, Ok("Back at nine")));
+        assert_eq!(talks.status.text, "Back at nine");
+        assert!(!talks.status.can_save());
+        assert!(!settle(&mut talks, ticket, Ok("Away")), "answered already");
+        talks.status.write("   ");
+        let ticket = submits(talks.save_status(), "");
+        settle(&mut talks, ticket, Ok(""));
+        assert!(talks.status.text.is_empty() && !talks.status.can_save());
+        // Surrounding spaces alone are no change.
+        talks.status.write(" ");
+        assert!(talks.save_status().is_none() && talks.status.text.is_empty());
+    }
+
+    #[test]
+    fn text_typed_during_a_save_stays_and_can_be_saved_next() {
+        let mut talks = with_status("");
+        talks.status.write("One");
+        let first = submits(talks.save_status(), "One");
+        talks.status.write("One more");
+        assert!(talks.save_status().is_none(), "one at a time");
+        settle(&mut talks, first, Ok("One"));
+        assert_eq!(talks.status.text, "One more");
+        submits(talks.save_status(), "One more");
+    }
+
+    #[test]
+    fn a_status_that_is_not_saved_stays_in_the_editor() {
+        let full = StatusProblem::Storage(ProfileProblem::DiskFull);
+        let mut talks = with_status("Away");
+        talks.status.write("Back");
+        let failed = submits(talks.save_status(), "Back");
+        assert!(settle(&mut talks, failed, Err(full)));
+        assert_eq!(talks.status.problem, Some(full));
+        assert_eq!(talks.status.text, "Back");
+        let again = submits(talks.save_status(), "Back");
+        assert_eq!(talks.status.problem, None);
+        settle(&mut talks, again, Ok("Back"));
+        assert!(!talks.status.can_save());
+    }
+
+    #[test]
+    fn a_previous_status_can_be_reapplied_after_an_uncertain_save() {
+        let mut talks = with_status("Away");
+        talks.status.write("Back");
+        let attempt = submits(talks.save_status(), "Back");
+        settle(
+            &mut talks,
+            attempt,
+            Err(StatusProblem::Storage(ProfileProblem::DiskFull)),
+        );
+        talks.status.write("Away");
+        let retry = submits(talks.save_status(), "Away");
+        settle(&mut talks, retry, Ok("Away"));
+        assert!(!talks.status.can_save());
+    }
+
+    #[test]
+    fn an_invalid_status_is_explained_without_asking_the_worker() {
+        let mut talks = with_status("");
+        for wrong in ["a".repeat(129), "a\u{202e}b".into(), "a\tb".into()] {
+            talks.status.write(&wrong);
+            assert!(talks.save_status().is_none());
+            assert_eq!(talks.status.problem, Some(StatusProblem::Invalid));
+            assert_eq!(talks.status.text, wrong);
+            talks.status.write("a");
+            assert_eq!(talks.status.problem, None, "the text changed");
+        }
+        // An emoji that joins two characters is valid.
+        let emoji = "\u{1f9d1}\u{200d}\u{1f4bb}";
+        talks.status.write(emoji);
+        submits(talks.save_status(), emoji);
+        talks.lose_core();
+        assert_eq!(talks.status.text, emoji);
+    }
+
+    #[test]
+    fn without_a_profile_no_status_is_saved() {
+        let mut talks = Talks::default();
+        talks.status.write("Away");
+        assert!(talks.save_status().is_none());
     }
 
     fn looks_for(ask: Option<Ask>, wanted: &str) -> Ticket {

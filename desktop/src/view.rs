@@ -7,8 +7,8 @@ use crate::clock::Moment;
 use crate::link::{
     Answered, Body, Bond, CallEnd, CallId, CallPhase, Chat, ChatId, CodeProblem, Connection,
     Delivery, Device, FileName, FileProblem, FileState, ManageProblem, Management, Presence,
-    Problem, ProfileProblem, Request, RequestMatch, Resume, Route, Row, Unfinished, match_start,
-    same_name,
+    Problem, ProfileProblem, Request, RequestMatch, Resume, Route, Row, StatusProblem, Unfinished,
+    match_start, same_name,
 };
 use crate::talks::{Compared, Finding, Joining, Offer, Parcel, Search, Talk, Talks, Trouble};
 use crate::{CallItem, ChatItem, Hit, Line, UnfinishedItem};
@@ -775,6 +775,20 @@ pub fn profile_problem(problem: ProfileProblem) -> &'static str {
             "A newer version of Damson saved this profile. Please update."
         }
         ProfileProblem::IncompleteHistory => "Some of the files of this profile are missing.",
+    }
+}
+
+pub fn status_problem(problem: StatusProblem) -> String {
+    match problem {
+        StatusProblem::Invalid => {
+            "Use one line of up to 128 characters. Remove any unsupported formatting.".into()
+        }
+        StatusProblem::Storage(why) => {
+            format!(
+                "Damson couldn't confirm the status change. {}",
+                profile_problem(why)
+            )
+        }
     }
 }
 

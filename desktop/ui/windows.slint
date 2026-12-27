@@ -108,7 +108,7 @@ component Me inherits Rectangle {
     height: root.narrow ? 114px : 50px;
     if root.above: Rectangle { y: 0px; height: 1px; background: Skin.line; }
     function choose() {
-        Menu.show("me", root.absolute-position.x, root.above ? root.absolute-position.y - 93px : root.absolute-position.y + root.height + 4px, ["Online", "Offline", "-", "Open Another Profile"], Mine.standing == "Offline" ? "Offline" : "Online");
+        Menu.show("me", root.absolute-position.x, root.above ? root.absolute-position.y - 117px : root.absolute-position.y + root.height + 4px, ["Online", "Offline", "-", "My Profile", "Open Another Profile"], Mine.standing == "Offline" ? "Offline" : "Online");
     }
     face := TouchArea {
         x: 3px; y: 3px; width: root.narrow ? parent.width - 6px : bell.x - 6px; height: 44px;

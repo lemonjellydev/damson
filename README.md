@@ -39,6 +39,9 @@ A display name alone cannot identify someone. Compare verification values
 over a trusted channel. If Damson closes unexpectedly, you may need
 to compare again.
 
+Set a status under **Settings** > **My Profile**. Friends see it only
+while you are connected to them. An empty status clears it.
+
 Nicknames stay on this computer. Removing or blocking a friend ends
 the connection and keeps the conversation and draft. Blocking also
 declines new requests from that profile. Unblocking leaves the chat
@@ -52,7 +55,8 @@ send the request, Damson can only recognize a saved contact after the other
 person approves, which uses up their code.
 
 Older builds cannot open a profile while it stores a nickname, a removed
-or blocked contact, or non-default appearance settings.
+or blocked contact, or non-default appearance settings. Clear your status
+before opening the profile in a version without status support.
 
 Each profile remembers its theme, chat layout, message spacing and zoom.
 If a change can't be saved, it stays visible for the session. Use **Try Again**

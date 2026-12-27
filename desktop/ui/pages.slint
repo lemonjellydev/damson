@@ -314,6 +314,30 @@ component Choice inherits VerticalLayout {
     HorizontalLayout { spacing: 8px; alignment: start; @children }
 }
 
+component MyProfile inherits VerticalLayout {
+    spacing: 7px;
+    Rectangle {
+        height: 71px;
+        Portrait { x: 0px; y: 0px; width: 64px; height: 64px; initial: Mine.initial; state: Mine.standing == "Online" ? "online" : "offline"; }
+        Label { x: 78px; y: 0px; height: 63px; width: parent.width - self.x; text: Mine.name; font-size: 18px; font-weight: 700; overflow: elide; }
+    }
+    Title { text: "Status"; }
+    Rectangle {
+        height: 28px;
+        Line1 {
+            x: 0px; width: save.x - 6px;
+            text <=> Mine.status; hint: "What's up?"; label: "Status";
+            edited(text) => { Mine.write(text); }
+            accepted => { Mine.save(); }
+        }
+        save := TextButton { x: parent.width - self.width; width: 80px; height: 28px; label: "Save"; on: Mine.can-save; enabled: Mine.can-save; clicked => { Mine.save(); } }
+    }
+    Paragraph {
+        text: Mine.problem != "" ? Mine.problem : "Friends see it while you're connected.";
+        color: Mine.problem != "" ? Skin.problem : Skin.dim;
+    }
+}
+
 component Appearance inherits VerticalLayout {
     spacing: 14px;
     if Options.problem != "": VerticalLayout {
@@ -430,7 +454,7 @@ export component Parts inherits Rectangle {
     // Use a contrasting background to distinguish the selected section.
     in property <color> chosen: Skin.page;
     // Keep section indices aligned with the names model.
-    private property <[string]> symbols: ["brush", "lock", "about"];
+    private property <[string]> symbols: ["me", "brush", "lock", "about"];
     clip: true;
     for name[part] in Options.names: Rectangle {
         y: 6px + part * 34px; height: 34px;
@@ -454,13 +478,18 @@ export component SettingsPage inherits Rectangle {
     Well { y: 48px; height: parent.height - 48px;
         if !root.beside: Parts { x: 1px; y: 1px; width: root.side; height: parent.height - 2px; bare: root.side < 100px; chosen: Skin.side; }
         if !root.beside: Rectangle { x: root.side; y: 1px; width: 1px; height: parent.height - 2px; background: Skin.line; }
-        if Options.part == 2: AboutPart { x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px; }
+        if Options.part == 3: AboutPart { x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px; }
         if Options.part == 0: Sheet {
+            x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px;
+            tall: mine.preferred-height + 36px;
+            mine := MyProfile { y: 18px; height: self.preferred-height; }
+        }
+        if Options.part == 1: Sheet {
             x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px;
             tall: all.preferred-height + 36px;
             all := Appearance { y: 18px; height: self.preferred-height; }
         }
-        if Options.part == 1: Sheet {
+        if Options.part == 2: Sheet {
             x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px;
             tall: privacy.preferred-height + 36px;
             privacy := Privacy { y: 18px; height: self.preferred-height; }

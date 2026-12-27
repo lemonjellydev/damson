@@ -149,6 +149,7 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output, links: Option<routi
     let Ok(catalog) = catalog else { return };
     out.emit(Tell::Appearance(opened.appearance()));
     out.emit(Tell::Opened(opened.profile(id)));
+    out.emit(Tell::Status(opened.status().to_owned()));
     let mut worker = Worker::new(opened, &catalog.root, out);
     worker.routes = links.map(routing::Routes::new);
     out.emit(Tell::Connection(Connection::Online));
@@ -528,6 +529,10 @@ impl<'a> Worker<'a> {
                 answer,
             } => self.answer_file(chat, offer, answer),
             Ask::StopFile { chat, row } => self.stop_file(chat, row),
+            Ask::SetStatus { ticket, value } => {
+                let result = self.profile.set_status(value);
+                self.out.emit(Tell::StatusSaved { ticket, result });
+            }
             Ask::SetAppearance { ticket, value } => {
                 let result = self.profile.set_appearance(value);
                 self.out.emit(Tell::AppearanceSaved { ticket, result });
@@ -668,6 +673,17 @@ impl<'a> Worker<'a> {
                 } else {
                     self.receive(i)
                 };
+                // Status belongs only to a currently authorized session.
+                // Keep it independent of the text and file queues.
+                if self.profile.friend(ChatId(i as u64)).bond == Some(Bond::Friend)
+                    && let Some(session) = &mut self.talks[i].session
+                    && session
+                        .sync_status(self.profile.status(), deadline())
+                        .is_err()
+                {
+                    self.disconnect(i);
+                    return Duration::ZERO;
+                }
                 if self.dispatch(i) || received {
                     return Duration::ZERO;
                 }

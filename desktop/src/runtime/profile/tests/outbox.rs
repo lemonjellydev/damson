@@ -114,6 +114,167 @@ impl Profiles {
 }
 
 #[test]
+fn setting_a_status_preserves_blocks_and_local_nicknames() {
+    let (pair, book, _events) = Profiles::new();
+    let mut worker = pair.open(Some(book));
+    let chat = ChatId(0);
+    worker
+        .profile
+        .manage(chat, Management::Rename("Alias".into()))
+        .unwrap();
+    worker.profile.manage(chat, Management::Block).unwrap();
+    worker.profile.set_status("Available".into()).unwrap();
+    drop(worker);
+
+    let worker = pair.open(None);
+    let friend = worker.profile.friend(chat);
+    assert_eq!(friend.display(), "Alias");
+    assert_eq!(friend.bond, Some(Bond::Blocked));
+    assert!(!friend.can_connect());
+    assert_eq!(worker.profile.status(), "Available");
+    drop(worker);
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
+fn invalid_or_incomplete_status_fields_prevent_profile_loading() {
+    let (pair, mut book, _events) = Profiles::new();
+    book.status = "Available".into();
+    let mut bytes = book.encode(false).unwrap();
+    assert_eq!(bytes[0], 4);
+    let start = 6;
+    assert_eq!(
+        &bytes[start..start + book.status.len()],
+        book.status.as_bytes()
+    );
+    for end in 4..=start + book.status.len() {
+        assert!(matches!(
+            Book::decode(&bytes[..end]),
+            Err(IncompleteHistory)
+        ));
+    }
+    for invalid in [b'\n', 0xff] {
+        bytes[start] = invalid;
+        assert!(matches!(Book::decode(&bytes), Err(IncompleteHistory)));
+    }
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
+fn own_status_survives_restart_and_is_sent_only_to_connected_friends() {
+    let (pair, book, events) = Profiles::new();
+    let mut worker = pair.open(Some(book));
+    let value = "Available this afternoon";
+    worker.command(Ask::SetStatus {
+        ticket: Ticket(1),
+        value: value.into(),
+    });
+    assert!(events.try_iter().any(
+        |e| matches!(e, Tell::StatusSaved { ticket: Ticket(1), result: Ok(v) } if v == value)
+    ));
+    let stored = fs::read(pair.dir.join("profile")).unwrap();
+    assert!(
+        !stored
+            .windows(value.len())
+            .any(|part| part == value.as_bytes())
+    );
+    drop(worker);
+
+    let mut worker = pair.open(None);
+    assert_eq!(worker.profile.status(), value);
+    let mut peer = pair.connect(&mut worker);
+    worker.poll();
+    assert_eq!(
+        peer.next_event(until(), &mut worker.profile.history),
+        Ok(Event::Status)
+    );
+    assert_eq!(peer.peer_status(), value);
+    let contact = worker.profile.friend(ChatId(0)).peer;
+    assert!(
+        worker
+            .profile
+            .history
+            .page(contact, None)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    worker.command(Ask::SetStatus {
+        ticket: Ticket(2),
+        value: String::new(),
+    });
+    assert!(events.try_iter().any(
+        |e| matches!(e, Tell::StatusSaved { ticket: Ticket(2), result: Ok(v) } if v.is_empty())
+    ));
+    let limit = until();
+    while !peer.readable_now().unwrap() {
+        assert!(Instant::now() < limit);
+        worker.poll();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        peer.next_event(limit, &mut worker.profile.history),
+        Ok(Event::Status)
+    );
+    assert!(peer.peer_status().is_empty());
+    worker.command(Ask::GoOffline);
+    drop(peer);
+    drop(worker);
+    let mut worker = pair.open(None);
+    assert!(worker.profile.status().is_empty());
+    let mut peer = pair.connect(&mut worker);
+    worker.poll();
+    assert!(!peer.readable_now().unwrap());
+    assert!(peer.peer_status().is_empty());
+    drop(peer);
+    drop(worker);
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
+fn failed_writes_and_invalid_statuses_cannot_replace_the_announced_value() {
+    use crate::link::StatusProblem;
+    let (pair, book, events) = Profiles::new();
+    let mut worker = pair.open(Some(book));
+    worker.profile.set_status("Ready".into()).unwrap();
+    worker.command(Ask::SetStatus {
+        ticket: Ticket(1),
+        value: "x".repeat(129),
+    });
+    assert!(events.try_iter().any(|e| matches!(
+        e,
+        Tell::StatusSaved {
+            ticket: Ticket(1),
+            result: Err(StatusProblem::Invalid)
+        }
+    )));
+    worker.profile.dir = pair.dir.join("absent");
+    worker.command(Ask::SetStatus {
+        ticket: Ticket(2),
+        value: "Changed".into(),
+    });
+    assert!(events.try_iter().any(|e| matches!(
+        e,
+        Tell::StatusSaved {
+            ticket: Ticket(2),
+            result: Err(StatusProblem::Storage(_))
+        }
+    )));
+    worker.profile.dir = pair.dir.clone();
+    let mut peer = pair.connect(&mut worker);
+    worker.poll();
+    assert_eq!(
+        peer.next_event(until(), &mut worker.profile.history),
+        Ok(Event::Status)
+    );
+    assert_eq!(peer.peer_status(), "Ready");
+    drop(peer);
+    drop(worker);
+    assert_eq!(pair.open(None).profile.status(), "Ready");
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
 fn a_status_is_visible_only_for_the_session_that_announced_it() {
     let (pair, book, rx) = Profiles::new();
     let mut w = pair.open(Some(book));

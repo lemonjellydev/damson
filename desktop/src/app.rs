@@ -53,6 +53,9 @@ const GOODBYE: Duration = Duration::from_secs(4);
 /// Suppress the microphone shutdown notice for routine, fast closes.
 const LINGER: Duration = Duration::from_millis(400);
 
+/// Index of My Profile in `Options.names`.
+const MY_PROFILE: i32 = 0;
+
 /// Content of the chat pane, independent of which window hosts it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Page {
@@ -317,6 +320,7 @@ impl App {
         self.asks.clear();
         self.talks.lose_core();
         self.show_me();
+        self.show_status();
         self.show_talk();
         self.show_call();
         self.show_invite();
@@ -461,6 +465,9 @@ impl App {
         if change.me {
             self.show_me();
         }
+        if change.status {
+            self.show_status();
+        }
         if change.chats {
             let known = |id: &ChatId| self.talks.chat(*id).is_some();
             if self.current.filter(known).is_none() {
@@ -564,6 +571,12 @@ impl App {
         match what {
             "Online" => self.ask(Ask::GoOnline),
             "Offline" => self.ask(Ask::GoOffline),
+            "My Profile" => {
+                for options in self.options() {
+                    options.set_part(MY_PROFILE);
+                }
+                self.show_page(Page::Settings);
+            }
             _ => self.open_another(),
         }
     }
@@ -1528,6 +1541,30 @@ impl App {
     }
 
     // Settings
+
+    pub fn write_status(&mut self, text: &str) {
+        self.talks.status.write(text);
+        self.show_status();
+    }
+
+    pub fn save_status(&mut self) {
+        let ask = self.talks.save_status();
+        self.ask(ask);
+        self.show_status();
+    }
+
+    /// Both windows show the same editor text because the page can move between them.
+    fn show_status(&self) {
+        let status = &self.talks.status;
+        let problem = status.problem.map(view::status_problem);
+        for mine in [Mine::get(&self.main), Mine::get(&self.chat)] {
+            if mine.get_status() != status.text {
+                mine.set_status(status.text.as_str().into());
+            }
+            mine.set_can_save(status.can_save() && !self.broken);
+            mine.set_problem(problem.as_deref().unwrap_or_default().into());
+        }
+    }
 
     /// Dispatch an appearance change, a save retry or navigation within settings.
     pub fn choose(&mut self, what: &str, value: i32) {
