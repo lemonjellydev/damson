@@ -22,7 +22,8 @@ use windows_sys::Win32::{
     },
     System::{Com::CoTaskMemFree, WindowsProgramming::DRIVE_FIXED},
     UI::Shell::{
-        FOLDERID_Downloads, FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
+        FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_Windows, KF_FLAG_DONT_VERIFY,
+        SHGetKnownFolderPath,
     },
 };
 
@@ -40,9 +41,16 @@ pub(crate) fn window_error() {
     }
 }
 
+pub(super) fn local_app_data() -> Option<PathBuf> {
+    folder(&FOLDERID_LocalAppData).filter(|path| local_folder(path))
+}
+
+pub(super) fn windows_directory() -> Option<PathBuf> {
+    folder(&FOLDERID_Windows).filter(|path| local_folder(path))
+}
+
 pub(super) fn root() -> Option<PathBuf> {
-    let path = folder(&FOLDERID_LocalAppData)?;
-    local_folder(&path).then(|| path.join("Damson"))
+    local_app_data().map(|path| path.join("Damson"))
 }
 
 /// Where the browser puts files. It can be on any disk.

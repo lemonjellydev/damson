@@ -220,6 +220,7 @@ export component Glyph inherits Rectangle {
         : root.kind == "mic" ? "M8 1.5C6.6 1.5 5.7 2.5 5.7 3.8V7.6C5.7 8.9 6.6 9.9 8 9.9C9.4 9.9 10.3 8.9 10.3 7.6V3.8C10.3 2.5 9.4 1.5 8 1.5ZM3.2 7.5C3.2 10.4 5.2 12.2 8 12.2C10.8 12.2 12.8 10.4 12.8 7.5M8 12.2V14.6M5.5 14.6H10.5"
         : root.kind == "headset" ? "M2 10V8C2 4.6 4.6 2.2 8 2.2C11.4 2.2 14 4.6 14 8V10M2 9H4.8V13.8H3.4C2.6 13.8 2 13.2 2 12.4ZM14 9H11.2V13.8H12.6C13.4 13.8 14 13.2 14 12.4Z"
         : root.kind == "bell" ? "M8 2C5.6 2 4.2 3.7 4.2 6.2V9L2.8 11.5H13.2L11.8 9V6.2C11.8 3.7 10.4 2 8 2ZM6.4 13.8H9.6"
+        : root.kind == "chat" ? "M2.6 2.5H13.4C14 2.5 14.5 3 14.5 3.6V10C14.5 10.6 14 11.1 13.4 11.1H7.6L4.2 14V11.1H2.6C2 11.1 1.5 10.6 1.5 10V3.6C1.5 3 2 2.5 2.6 2.5Z"
         : root.kind == "me" ? "M11 5A3 3 0 1 1 5 5A3 3 0 1 1 11 5M2.5 14C2.5 11 4.8 9.8 8 9.8C11.2 9.8 13.5 11 13.5 14"
         : root.kind == "keys" ? "M2.5 3.5H13.5C14.1 3.5 14.5 3.9 14.5 4.5V11.5C14.5 12.1 14.1 12.5 13.5 12.5H2.5C1.9 12.5 1.5 12.1 1.5 11.5V4.5C1.5 3.9 1.9 3.5 2.5 3.5M4 6.5H5M7.5 6.5H8.5M11 6.5H12M5 9.7H11"
         : root.kind == "about" ? "M14.5 8A6.5 6.5 0 1 1 1.5 8A6.5 6.5 0 1 1 14.5 8M8 7.4V11.4M8 4.7V5"
@@ -335,6 +336,58 @@ export component GlyphButton inherits Rectangle {
     if root.glyph != "add": Glyph { x: round((parent.width - 16px) / 2px) * 1px; y: round((parent.height - 16px) / 2px) * 1px; kind: root.glyph; struck: root.struck; ink: root.faded ? root.ink.transparentize(0.55) : area.has-hover || root.on ? Skin.text : root.ink; }
     // The add-contact icon uses a rasterized image at the current display scale.
     if root.glyph == "add": Image { x: 3px; y: 3px; width: 22px; height: 22px; source: Art.person(self.width, Art.scale); image-fit: fill; image-rendering: pixelated; }
+}
+
+// Label and mark shared by Tick and Radio.
+component Toggle inherits Rectangle {
+    in property <string> label;
+    in property <bool> on;
+    in property <bool> one-of;
+    callback clicked();
+    width: text.x + text.preferred-width;
+    height: 20px;
+    area := TouchArea { clicked => { root.clicked(); } }
+    scope := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.clicked(); return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        x: 0px; y: 4px; width: 12px; height: 12px;
+        border-radius: root.one-of ? 6px : 2px;
+        border-width: 1px; border-color: root.on || scope.has-focus ? Skin.pick-edge : Skin.dim;
+        background: root.on && !root.one-of ? Skin.accent : area.has-hover ? Skin.button-hover : Skin.field;
+        if root.on && root.one-of: Rectangle { x: 3px; y: 3px; width: 6px; height: 6px; border-radius: 3px; background: Skin.accent; }
+        if root.on && !root.one-of: Path {
+            width: 12px; height: 12px;
+            viewbox-width: 12; viewbox-height: 12;
+            commands: "M2.8 6.2L5.2 8.6L9.4 3.6";
+            stroke: white; stroke-width: 1.8px;
+        }
+    }
+    if scope.has-focus: Rectangle { x: -4px; width: parent.width + 8px; border-width: 1px; border-color: Skin.accent; border-radius: 3px; }
+    text := Label { x: 19px; height: parent.height - 1px; text: root.label; }
+}
+
+// A setting that is on or off.
+export component Tick inherits Toggle {
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => { root.clicked(); }
+}
+
+// One of several choices.
+export component Radio inherits Toggle {
+    one-of: true;
+    accessible-role: radio-button;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => { root.clicked(); }
 }
 
 export component Dot inherits Rectangle {

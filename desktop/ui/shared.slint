@@ -18,7 +18,7 @@ export struct ChatItem {
 }
 
 export struct Line {
-    // Row kind is "text", "file", "day" or "lost" for an unreadable record.
+    // Row kind is "text", "file", "picture", "day" or "lost" for an unreadable record.
     kind: string,
     text: styled-text,
     label: string,
@@ -28,6 +28,8 @@ export struct Line {
     mark: string,
     // Delivery status, transfer interruption reason or file offer error.
     note: string,
+    // The note reports a success or progress.
+    calm: bool,
     // Begin a new sender group with a name and timestamp.
     first: bool,
     name: string,
@@ -46,6 +48,22 @@ export struct Line {
     offer: bool,
     answered: bool,
     elsewhere: bool,
+    // The offer can be decoded and shown in the conversation.
+    view: bool,
+    // An encrypted copy is stored in the profile. Saving exports it.
+    kept: bool,
+    // Space for a retained picture at 100% scale.
+    wide: length,
+    high: length,
+}
+
+// Decoded pixels for one row, empty until they arrive.
+export struct Shown {
+    image: image,
+    moves: bool,
+    // Milliseconds until the next frame. Zero if only one frame is held.
+    delay: int,
+    next: int,
 }
 
 export struct Hit {
@@ -212,9 +230,22 @@ export global Talk {
     callback choose(string);
     // Drop feedback for the active drag target.
     in property <string> dropping;
-    // The action must match "Save", "Save In…", "Decline" or "Stop" exactly.
+    // The action must match "View", "Save", "Save In…", "Decline" or "Stop" exactly.
     // Pass the chat ID first and the offer ID last, except "Stop" takes a row ID.
     callback file(string, string, string);
+    // Export a retained file with "Save" or "Save In…". Takes the chat ID, action and row ID.
+    callback export(string, string, string);
+    // A row with a retained picture became visible or has other needs now.
+    // Takes the chat ID, row ID, whether it plays and its width in physical pixels.
+    callback want(string, string, bool, int);
+    // Row ID, frame and generation of the decoded pictures.
+    pure callback picture(string, int, int) -> Shown;
+    in property <int> pictures;
+    in property <bool> autoplay: true;
+    // Empty when the isolated picture decoder is available.
+    in property <string> unviewable;
+    // The window is minimized or covered.
+    in property <bool> away;
     in property <bool> can-go-back;
     callback back();
     callback split-or-join();
@@ -324,9 +355,14 @@ export global Options {
     // Failure to persist the current appearance.
     in property <string> problem;
     callback choose(string, int);
+    // Automatic downloads: 0 for never, 1 for images, 2 for all supported media.
+    in property <int> downloads;
+    in property <string> media-problem;
+    // "downloads", "autoplay" or "save" to try again, with the new value
+    callback media(string, int);
     in property <[ChatItem]> blocked;
     callback unblock(string);
-    out property <[string]> names: ["My Profile", "Appearance", "Keybindings", "Privacy", "About"];
+    out property <[string]> names: ["My Profile", "Appearance", "Messages", "Keybindings", "Privacy", "About"];
 }
 
 export struct ShortcutItem {

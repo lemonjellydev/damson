@@ -10,9 +10,10 @@ use crate::hotkeys::{self, Hold, Hotkeys};
 use crate::keys::{Action, Chord, Editor, GLOBAL, Keys, LOCAL, Press, Refusal};
 use crate::link::ManageProblem::DurabilityUnknown;
 use crate::link::{
-    Answered, Ask, Bond, CallEnd, ChatId, CodeProblem, Device, FileAnswer, Layout, Management,
-    OfferId, Profile, ProfileId, RequestId, RequestMatch, RowId, Tell,
+    Answered, Ask, Bond, CallEnd, ChatId, CodeProblem, Device, FileAnswer, FileProblem, Layout,
+    Management, OfferId, Profile, ProfileId, RequestId, RequestMatch, RowId, Tell,
 };
+use crate::media::Need;
 use crate::runtime::{self, Handle};
 use crate::talks::{Change, Compared, Finding, Inviting, Joining, Talks, too_long};
 use crate::view::TalkKey;
@@ -197,6 +198,8 @@ pub struct App {
     pub snapped: bool,
     newest: i32,
     grown: i32,
+    /// Generation of the decoded pictures, for rows that already exist.
+    pictures: i32,
 }
 
 impl App {
@@ -247,6 +250,7 @@ impl App {
             snapped: false,
             newest: 0,
             grown: 0,
+            pictures: 0,
         }
     }
 }
@@ -505,6 +509,15 @@ impl App {
             self.ask(ask);
             self.show_keys();
         }
+        if change.media {
+            let ask = self.talks.next_media();
+            self.ask(ask);
+            self.show_media();
+        }
+        if change.pictures {
+            self.next_picture();
+            self.show_pictures();
+        }
         if change.chats {
             let known = |id: &ChatId| self.talks.chat(*id).is_some();
             if self.current.filter(known).is_none() {
@@ -621,9 +634,11 @@ impl App {
     /// A separate process gives each open profile its own worker and windows.
     fn open_another(&mut self) {
         let another = std::env::current_exe().and_then(|path| {
-            std::process::Command::new(path)
-                .stdin(std::process::Stdio::null())
-                .spawn()
+            crate::launch_child(|| {
+                std::process::Command::new(path)
+                    .stdin(std::process::Stdio::null())
+                    .spawn()
+            })
         });
         match another {
             // Reap the child process without blocking the UI thread.
@@ -982,12 +997,14 @@ impl App {
 
     /// Preserve the scroll position by updating only the changed range of rows.
     pub fn show_lines(&mut self, older: bool) {
+        self.talks.previews.borrow_mut().open(self.current);
         let Some(chat) = self.current else { return };
         let friend = self.talks.chat(chat).map(|c| c.name.clone());
         let friend = friend.unwrap_or_default();
         let talk = self.talks.talk(chat);
         let mut new = view::lines(&talk.rows, clock::now(), &chrono::Local);
         new.extend(talk.offer.as_ref().map(view::offered));
+        view::kept(&mut new, chat, &self.talks.previews.borrow());
         let compact = self.talks.look.now.compact;
         view::roll(&mut new, self.my_name(), &friend, compact);
         if self.listed != Some(chat) {
@@ -1272,6 +1289,7 @@ impl App {
             "Save In…" => self.ask_system(true, move |app, folder| {
                 app.answer_file(chat, OfferId(id), FileAnswer::Save(folder));
             }),
+            "View" => self.answer_file(chat, OfferId(id), FileAnswer::View),
             "Decline" => self.answer_file(chat, OfferId(id), FileAnswer::Decline),
             "Stop" => self.ask(Ask::StopFile {
                 chat,
@@ -1280,6 +1298,68 @@ impl App {
             _ => {}
         }
         self.show_lines(false);
+    }
+
+    /// Copy a retained file out of the encrypted store into an ordinary folder.
+    pub fn export_file(&mut self, chat: &str, what: &str, id: &str) {
+        let (Some(Item::Chat(chat)), Ok(id)) = (item(chat), id.parse()) else {
+            return;
+        };
+        let row = RowId(id);
+        if what == "Save In…" {
+            return self.ask_system(true, move |app, folder| app.export_to(chat, row, folder));
+        }
+        if let Some(folder) = runtime::downloads() {
+            return self.export_to(chat, row, folder);
+        }
+        let mut previews = self.talks.previews.borrow_mut();
+        previews.exported(chat, row, Err(FileProblem::Folder));
+        drop(previews);
+        self.show_lines(false);
+    }
+
+    fn export_to(&mut self, chat: ChatId, row: RowId, folder: PathBuf) {
+        let start = self.talks.previews.borrow_mut().export(chat, row);
+        self.ask(start.then_some(Ask::Export { chat, row, folder }));
+        self.show_lines(false);
+    }
+
+    /// A row with a retained picture became visible or has other needs now.
+    pub fn want(&mut self, chat: &str, id: &str, play: bool, width: i32) {
+        let (Some(Item::Chat(chat)), Ok(id)) = (item(chat), id.parse()) else {
+            return;
+        };
+        let width = u32::try_from(width).unwrap_or_default();
+        let need = Need { play, width };
+        let released = self
+            .talks
+            .previews
+            .borrow_mut()
+            .want(chat, RowId(id), need, Instant::now());
+        if released {
+            self.show_pictures();
+        }
+        self.next_picture();
+    }
+
+    fn next_picture(&mut self) {
+        let ask = self.talks.previews.borrow_mut().next(Instant::now());
+        self.ask(ask);
+    }
+
+    /// Pause animations in a window nobody can see.
+    pub fn set_away(&self, which: Which, away: bool) {
+        let [main, chat] = self.talks();
+        let talk = if which == Which::Main { main } else { chat };
+        talk.set_away(away);
+    }
+
+    /// Let the visible rows read their pixels again.
+    fn show_pictures(&mut self) {
+        self.pictures = self.pictures.wrapping_add(1);
+        for talk in self.talks() {
+            talk.set_pictures(self.pictures);
+        }
     }
 
     /// Revalidate the offer after the native directory picker returns.
@@ -1626,6 +1706,13 @@ impl App {
             }
             return !pass;
         }
+        if press == Press::Escape {
+            // An open menu has no focus of its own.
+            let menus = [Menu::get(&self.main), Menu::get(&self.chat)];
+            let open = menus.iter().any(Menu::get_open);
+            menus.iter().for_each(|menu| menu.set_open(false));
+            return open;
+        }
         let Press::Chord(chord) = press else {
             return false;
         };
@@ -1898,6 +1985,38 @@ impl App {
         let ask = self.talks.choose_look(look.normalized());
         self.ask(ask);
         self.show_look();
+    }
+
+    /// Change what downloads or plays without asking, or save the choice again.
+    pub fn choose_media(&mut self, what: &str, value: i32) {
+        let mut media = self.talks.media.now;
+        match what {
+            "downloads" => {
+                let chosen = usize::try_from(value).ok();
+                let chosen = chosen.and_then(|at| view::DOWNLOADS.get(at));
+                media.downloads = chosen.copied().unwrap_or(media.downloads);
+            }
+            "autoplay" => media.autoplay_gifs = value == 1,
+            _ => {}
+        }
+        let ask = self.talks.choose_media(media);
+        self.ask(ask);
+        self.show_media();
+    }
+
+    fn show_media(&self) {
+        let media = &self.talks.media;
+        let downloads = view::DOWNLOADS
+            .iter()
+            .position(|d| *d == media.now.downloads);
+        let problem = media.problem.map(view::media_not_saved);
+        for options in self.options() {
+            options.set_downloads(downloads.unwrap_or_default() as i32);
+            options.set_media_problem(problem.as_deref().unwrap_or_default().into());
+        }
+        for talk in self.talks() {
+            talk.set_autoplay(media.now.autoplay_gifs);
+        }
     }
 
     /// Avoid relayout on unrelated updates because scaling can reposition both windows.

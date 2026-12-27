@@ -10,6 +10,8 @@ impl Side {
             root: &self.root.0,
             session: self.session.as_mut(),
             store: &mut self.store,
+            pictures: &mut self.pictures,
+            downloads: self.downloads,
             last: &mut self.last,
             counter: &mut self.counter,
             limited: self.limited,

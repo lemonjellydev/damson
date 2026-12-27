@@ -1,7 +1,7 @@
 // Profile selection and secondary pages hosted in the conversation pane.
 import { ListView } from "std-widgets.slint";
 import { About, Art, ChatItem, Hit, Invite, Lookup, Menu, Mine, Options, ShortcutItem, Shortcuts, Skin, Start, Talk, UnfinishedItem } from "shared.slint";
-import { Field, Glyph, GlyphButton, Label, Line1, Portrait, TextButton, ThinBar } from "parts.slint";
+import { Field, Glyph, GlyphButton, Label, Line1, Portrait, Radio, TextButton, ThinBar, Tick } from "parts.slint";
 import { Head, Paragraph, Well } from "head.slint";
 
 component Title inherits Label {
@@ -388,6 +388,24 @@ component Appearance inherits VerticalLayout {
     }
 }
 
+component Messages inherits VerticalLayout {
+    spacing: 7px;
+    if Options.media-problem != "": Paragraph { text: Options.media-problem; color: Skin.problem; }
+    if Options.media-problem != "": HorizontalLayout { alignment: start; TextButton { label: "Try Again"; clicked => { Options.media("save", 0); } } }
+    if Options.media-problem != "": Rectangle { height: 5px; }
+    if Talk.unviewable != "": Paragraph { text: Talk.unviewable + " You can still save files."; }
+    if Talk.unviewable == "": Title { text: "Automatic downloads"; }
+    if Talk.unviewable == "": VerticalLayout {
+        for name[i] in ["Never", "Images only", "All supported media"]: HorizontalLayout {
+            alignment: start;
+            Radio { label: name; on: Options.downloads == i; clicked => { Options.media("downloads", i); } }
+        }
+    }
+    if Talk.unviewable == "": Paragraph { text: "Images are PNG and JPEG files. All supported media adds GIFs. Larger files and everything else wait for your answer."; }
+    if Talk.unviewable == "": Rectangle { height: 5px; }
+    if Talk.unviewable == "": HorizontalLayout { alignment: start; Tick { label: "Autoplay GIFs"; on: Talk.autoplay; clicked => { Options.media("autoplay", Talk.autoplay ? 0 : 1); } } }
+}
+
 // Name, current keys and actions of one shortcut. Put the name above the
 // other controls if they don't fit side by side.
 component Shortcut inherits VerticalLayout {
@@ -516,7 +534,7 @@ export component Parts inherits Rectangle {
     // Use a contrasting background to distinguish the selected section.
     in property <color> chosen: Skin.page;
     // Keep section indices aligned with the names model.
-    private property <[string]> symbols: ["me", "brush", "keys", "lock", "about"];
+    private property <[string]> symbols: ["me", "brush", "chat", "keys", "lock", "about"];
     clip: true;
     for name[part] in Options.names: Rectangle {
         y: 6px + part * 34px; height: 34px;
@@ -540,7 +558,7 @@ export component SettingsPage inherits Rectangle {
     Well { y: 48px; height: parent.height - 48px;
         if !root.beside: Parts { x: 1px; y: 1px; width: root.side; height: parent.height - 2px; bare: root.side < 100px; chosen: Skin.side; }
         if !root.beside: Rectangle { x: root.side; y: 1px; width: 1px; height: parent.height - 2px; background: Skin.line; }
-        if Options.part == 4: AboutPart { x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px; }
+        if Options.part == 5: AboutPart { x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px; }
         if Options.part == 0: Sheet {
             x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px;
             tall: mine.preferred-height + 36px;
@@ -553,10 +571,15 @@ export component SettingsPage inherits Rectangle {
         }
         if Options.part == 2: Sheet {
             x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px;
+            tall: messages.preferred-height + 36px;
+            messages := Messages { y: 18px; height: self.preferred-height; }
+        }
+        if Options.part == 3: Sheet {
+            x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px;
             tall: keys.preferred-height + 36px;
             keys := Keybindings { y: 18px; height: self.preferred-height; }
         }
-        if Options.part == 3: Sheet {
+        if Options.part == 4: Sheet {
             x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px;
             tall: privacy.preferred-height + 36px;
             privacy := Privacy { y: 18px; height: self.preferred-height; }

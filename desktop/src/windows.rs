@@ -387,6 +387,15 @@ pub fn listen(window: &slint::Window, which: Which) {
                 );
                 with_app(|app| app.pointed(pointer));
             }
+            WindowEvent::Occluded(hidden) => {
+                let hidden = *hidden;
+                with_app(|app| app.set_away(which, hidden));
+            }
+            // Windows reports a minimized window only through its empty size.
+            WindowEvent::Resized(size) if cfg!(windows) => {
+                let hidden = size.width == 0;
+                with_app(|app| app.set_away(which, hidden));
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button: MouseButton::Left,

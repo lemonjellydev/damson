@@ -62,8 +62,8 @@ cargo build --locked --release --manifest-path desktop/Cargo.toml
 
 ### Picture previews
 
-The preview helper decodes PNG, JPEG and GIF data in a separate process.
-Run its checks from the repository root.
+The desktop runs picture decoders in a separate process. Check the
+helper independently and test previews in the packaged application.
 
 ```sh
 cargo fmt --manifest-path desktop/preview/Cargo.toml --check
@@ -71,7 +71,12 @@ cargo test --locked --manifest-path desktop/preview/Cargo.toml --all-features
 cargo clippy --locked --manifest-path desktop/preview/Cargo.toml --all-features --all-targets -- -D warnings
 ```
 
-On Windows, build the decoder for the native architecture of the host.
+Use a decoder built for the Windows host architecture, including when
+the desktop runs under emulation. Place the x64 decoder beside `damson.exe`
+as `damson-preview.exe` and the Arm64 decoder as `damson-preview-arm64.exe`.
+A package can include both. Without a matching decoder, users can still
+save files. Place the matching decoder beside the test executable when
+running the desktop tests on Windows.
 
 ```sh
 cargo build --locked --release --manifest-path desktop/preview/Cargo.toml --bin damson-preview

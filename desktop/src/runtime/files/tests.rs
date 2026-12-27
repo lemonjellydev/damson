@@ -32,6 +32,8 @@ impl Drop for Folder {
 
 struct Side {
     files: Transfers,
+    pictures: Pictures,
+    downloads: Downloads,
     session: Option<Session>,
     store: Store,
     root: Folder,
@@ -102,6 +104,8 @@ impl Side {
         };
         Self {
             files: Transfers::default(),
+            pictures: Pictures::new(root.0.clone(), Secret::new(random().unwrap())),
+            downloads: Downloads::Never,
             session: Some(session),
             store,
             root,
@@ -121,6 +125,8 @@ impl Side {
             root: &self.root.0,
             session: self.session.as_mut(),
             store: &mut self.store,
+            pictures: &mut self.pictures,
+            downloads: self.downloads,
             last: &mut self.last,
             counter: &mut self.counter,
             limited: self.limited,
@@ -205,6 +211,267 @@ fn drive(a: &mut Side, b: &mut Side, until: impl Fn(&Side, &Side) -> bool) {
 }
 fn all_done(a: &Side, b: &Side) -> bool {
     a.idle() && b.idle()
+}
+
+const SAMPLE: &[u8] = b"private picture transfer";
+
+fn parsed(kind: crate::picture::Kind, data: &[u8]) -> Result<Picture, FileProblem> {
+    if kind != crate::picture::Kind::Png || data != SAMPLE {
+        return Err(FileProblem::Preview);
+    }
+    Ok(Picture {
+        width: 1,
+        height: 1,
+        frames: vec![PictureFrame {
+            delay_ms: 0,
+            rgba: vec![255, 0, 0, 255],
+        }],
+    })
+}
+
+#[test]
+fn viewing_saves_an_encrypted_copy_and_only_then_confirms_the_offer() {
+    let (mut a, mut b) = pair();
+    let source = Folder::new();
+    let path = source.0.join("photo.PNG");
+    fs::write(&path, SAMPLE).unwrap();
+    b.pictures.decoder = parsed;
+    a.send(&path);
+    drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+    let offer = b.ask();
+    assert!(b.files.incoming.as_ref().unwrap().preparing.is_none());
+    assert!(!b.root.0.join("pictures").exists());
+    b.run(|f, c| f.answer(c, offer, FileAnswer::View));
+    drive(&mut a, &mut b, all_done);
+    assert!(a.reopen() == [FileStatus::Complete]);
+    assert!(
+        b.reopen()
+            == [FileStatus::Retained {
+                width: 1,
+                height: 1
+            }]
+    );
+    let dir = b.root.0.join("pictures");
+    let mut copies = fs::read_dir(dir).unwrap();
+    let copy = copies.next().unwrap().unwrap().path();
+    assert!(copies.next().is_none());
+    assert!(!copy.to_str().unwrap().contains("photo"));
+    let sealed = fs::read(copy).unwrap();
+    assert!(!sealed.windows(SAMPLE.len()).any(|x| x == SAMPLE));
+    assert_eq!(source.count(), 1);
+}
+
+#[test]
+fn disabling_automatic_download_before_acceptance_keeps_the_offer_manual() {
+    let (mut a, mut b) = pair();
+    let source = Folder::new();
+    let path = source.0.join("photo.png");
+    fs::write(&path, SAMPLE).unwrap();
+    b.pictures.decoder = parsed;
+    b.downloads = Downloads::Images;
+    a.send(&path);
+    drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+    let id = b.ask();
+    assert!(b.files.incoming.as_ref().unwrap().automatic);
+    b.downloads = Downloads::Never;
+    b.run(|f, c| f.poll(c));
+    assert!(b.files.incoming.as_ref().unwrap().preparing.is_none());
+    assert!(b.files.download.is_none());
+    b.run(|f, c| f.answer(c, id, FileAnswer::Decline));
+    drive(&mut a, &mut b, all_done);
+    assert!(a.reopen() == [FileStatus::Stopped]);
+    assert!(b.reopen().is_empty());
+}
+
+#[test]
+fn automatic_pictures_wait_for_the_decoder_without_a_save_error() {
+    let (mut a, mut b) = pair();
+    let source = Folder::new();
+    let path = source.0.join("photo.png");
+    fs::write(&path, SAMPLE).unwrap();
+    b.pictures.decoder = parsed;
+    b.downloads = Downloads::Images;
+    let active = b
+        .pictures
+        .receive(FileName::new("other.png").unwrap(), 1)
+        .unwrap();
+    a.send(&path);
+    drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+    b.tick();
+    assert!(
+        !b.events
+            .try_iter()
+            .any(|e| matches!(e, Tell::FileNotSaved { .. }))
+    );
+    assert!(b.files.download.is_none());
+    drop(active);
+    drive(&mut a, &mut b, all_done);
+    assert!(matches!(
+        b.reopen().as_slice(),
+        [FileStatus::Retained { .. }]
+    ));
+    assert!(a.reopen() == [FileStatus::Complete]);
+}
+
+#[test]
+fn automatic_pictures_leave_space_for_manual_view() {
+    let (mut a, mut b) = pair();
+    let source = Folder::new();
+    let path = source.0.join("photo.png");
+    fs::write(&path, SAMPLE).unwrap();
+    let photos = b.root.0.join("pictures");
+    private_directory(&photos, true).unwrap();
+    fs::File::create(photos.join("existing"))
+        .unwrap()
+        .set_len(192 * 1024 * 1024)
+        .unwrap();
+    b.pictures.decoder = parsed;
+    b.downloads = Downloads::Images;
+    a.send(&path);
+    drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+    let id = b.ask();
+    assert!(b.files.incoming.as_ref().unwrap().preparing.is_some());
+    let destination = Folder::new();
+    b.accept(&destination.0);
+    assert!(b.events.try_iter().any(|e| matches!(e,
+        Tell::FileNotSaved { offer, why: FileProblem::Busy, .. } if offer == id
+    )));
+    drive(&mut a, &mut b, |_, b| {
+        b.files
+            .incoming
+            .as_ref()
+            .is_none_or(|o| o.preparing.is_none())
+    });
+    assert!(b.files.incoming.as_ref().is_some_and(|o| !o.automatic));
+    assert!(b.files.download.is_none());
+    assert!(
+        !b.events
+            .try_iter()
+            .any(|e| matches!(e, Tell::FileNotSaved { .. }))
+    );
+    b.run(|f, c| f.answer(c, id, FileAnswer::View));
+    drive(&mut a, &mut b, all_done);
+    assert!(matches!(
+        b.reopen().as_slice(),
+        [FileStatus::Retained { .. }]
+    ));
+    assert!(a.reopen() == [FileStatus::Complete]);
+}
+
+#[test]
+fn picture_quota_keeps_manual_save_available_without_a_receipt() {
+    let (mut a, mut b) = pair();
+    let source = Folder::new();
+    let destination = Folder::new();
+    let photos = b.root.0.join("pictures");
+    private_directory(&photos, true).unwrap();
+    fs::File::create(photos.join("existing"))
+        .unwrap()
+        .set_len(256 * 1024 * 1024)
+        .unwrap();
+    let path = source.0.join("photo.png");
+    fs::write(&path, SAMPLE).unwrap();
+    b.downloads = Downloads::Images;
+    b.pictures.decoder = parsed;
+    a.send(&path);
+    drive(&mut a, &mut b, |_, b| {
+        b.files
+            .incoming
+            .as_ref()
+            .is_some_and(|o| o.preparing.is_none())
+    });
+    assert!(b.events.try_iter().any(|e| matches!(
+        e,
+        Tell::FileNotSaved {
+            why: FileProblem::PictureStorage,
+            ..
+        }
+    )));
+    assert!(b.files.download.is_none());
+    assert!(b.files.incoming.as_ref().is_some_and(|o| !o.automatic));
+    assert!(a.files.upload.is_some());
+    b.accept(&destination.0);
+    drive(&mut a, &mut b, all_done);
+    assert_eq!(fs::read(destination.0.join("photo.png")).unwrap(), SAMPLE);
+    assert!(a.reopen() == [FileStatus::Complete]);
+    assert!(b.reopen() == [FileStatus::Complete]);
+}
+
+#[test]
+fn resending_a_failed_preview_leaves_a_manual_save_offer() {
+    let (mut a, mut b) = pair();
+    let source = Folder::new();
+    let destination = Folder::new();
+    let path = source.0.join("holiday.png");
+    let bytes = b"no preview";
+    fs::write(&path, bytes).unwrap();
+    b.pictures.decoder = parsed;
+    b.downloads = Downloads::Images;
+    a.send(&path);
+    drive(&mut a, &mut b, all_done);
+    assert!(a.reopen() == [FileStatus::Stopped]);
+
+    a.send(&path);
+    drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+    let pending = b.files.incoming.as_ref().unwrap();
+    assert!(!pending.automatic && pending.preparing.is_none());
+    assert_eq!(destination.count(), 0);
+    b.accept(&destination.0);
+    drive(&mut a, &mut b, all_done);
+    assert_eq!(fs::read(destination.0.join("holiday.png")).unwrap(), bytes);
+    for side in [&mut a, &mut b] {
+        assert!(side.reopen() == [FileStatus::Stopped, FileStatus::Complete]);
+    }
+
+    // A replacement with a different size is a new candidate for automatic receipt.
+    fs::write(&path, SAMPLE).unwrap();
+    a.send(&path);
+    drive(&mut a, &mut b, all_done);
+    assert!(matches!(
+        b.reopen().last(),
+        Some(FileStatus::Retained { .. })
+    ));
+}
+
+#[test]
+fn automatic_download_requires_an_eligible_offer_and_a_successful_decode() {
+    let (mut a, mut b) = pair();
+    let source = Folder::new();
+    b.pictures.decoder = parsed;
+    b.downloads = Downloads::Images;
+    for name in ["notes.txt", "moving.gif", "image.png.exe"] {
+        let path = source.0.join(name);
+        fs::write(&path, SAMPLE).unwrap();
+        a.send(&path);
+        drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+        assert!(b.files.incoming.as_ref().unwrap().preparing.is_none());
+        let offer = b.ask();
+        b.run(|f, c| f.answer(c, offer, FileAnswer::Decline));
+        drive(&mut a, &mut b, all_done);
+    }
+    for (name, downloads) in [("bad.png", Downloads::Images), ("bad.gif", Downloads::All)] {
+        let path = source.0.join(name);
+        fs::write(&path, b"wrong type").unwrap();
+        b.downloads = downloads;
+        a.send(&path);
+        drive(&mut a, &mut b, all_done);
+        assert!(b.events.try_iter().any(|e| matches!(
+            e,
+            Tell::Row {
+                row: Row {
+                    body: Body::File {
+                        state: FileState::Stopped(Some(FileProblem::Preview)),
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }
+        )));
+    }
+    assert!(a.reopen() == [FileStatus::Stopped; 5]);
+    assert!(b.reopen() == [FileStatus::Stopped; 2]);
+    assert_eq!(fs::read_dir(b.root.0.join("pictures")).unwrap().count(), 0);
 }
 
 #[test]

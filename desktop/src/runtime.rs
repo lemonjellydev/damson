@@ -15,6 +15,8 @@ mod keychain;
 #[cfg(windows)]
 mod win32;
 #[cfg(windows)]
+pub(crate) use files::decoder::{finish_previews, prepare_previews, previews_supported};
+#[cfg(windows)]
 use win32::keys as keychain;
 #[cfg(windows)]
 pub(crate) use win32::{downloads, window_error};
@@ -158,6 +160,7 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output, links: Option<routi
     out.emit(Tell::Opened(opened.profile(id)));
     out.emit(Tell::Status(opened.status().to_owned()));
     out.emit(Tell::Keys(opened.keys().to_vec()));
+    out.emit(Tell::Media(opened.media_settings()));
     let mut worker = Worker::new(opened, &catalog.root, out);
     worker.routes = links.map(routing::Routes::new);
     out.emit(Tell::Connection(Connection::Online));
@@ -541,6 +544,12 @@ impl<'a> Worker<'a> {
                 let result = self.profile.set_status(value);
                 self.out.emit(Tell::StatusSaved { ticket, result });
             }
+            Ask::SetMedia { ticket, value } => {
+                let result = self.profile.set_media(value);
+                self.out.emit(Tell::MediaSaved { ticket, result });
+            }
+            Ask::Preview { chat, row } => self.read_picture(chat, row, None),
+            Ask::Export { chat, row, folder } => self.read_picture(chat, row, Some(folder)),
             Ask::SetKeys { ticket, value } => {
                 let result = self.profile.set_keys(value);
                 self.out.emit(Tell::KeysSaved { ticket, result });

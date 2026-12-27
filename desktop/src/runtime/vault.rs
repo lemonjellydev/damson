@@ -1,4 +1,4 @@
-//! Small encrypted files for profile metadata and local connection offers.
+//! Encrypted profile files, received pictures and local connection offers.
 use crate::link::ProfileProblem::{self, *};
 use aws_lc_rs::aead::{AES_256_GCM_SIV, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
 #[cfg(not(windows))]
@@ -8,6 +8,8 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use zeroize::Zeroizing;
 pub(super) type Result<T> = std::result::Result<T, ProfileProblem>;
+// Random nonce and the 128-bit tag of AES-256-GCM-SIV.
+pub(super) const OVERHEAD: usize = NONCE_LEN + 16;
 pub(super) type Secret = Zeroizing<[u8; 32]>;
 
 pub(super) fn random<const N: usize>() -> Result<[u8; N]> {

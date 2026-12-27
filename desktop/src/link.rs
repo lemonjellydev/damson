@@ -22,13 +22,68 @@ pub enum FileProblem {
     Read,
     Folder,
     Full,
+    PictureStorage,
     Write,
     Leftover,
     History,
+    Preview,
+}
+
+pub use crate::picture::{Frame as PictureFrame, Picture};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Downloads {
+    Never,
+    Images,
+    All,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct MediaSettings {
+    pub downloads: Downloads,
+    pub autoplay_gifs: bool,
+}
+
+impl Default for MediaSettings {
+    fn default() -> Self {
+        Self {
+            downloads: Downloads::Never,
+            autoplay_gifs: true,
+        }
+    }
+}
+
+/// Files matching this filter still require a successful isolated decode.
+pub fn previewable(name: &FileName, size: u64) -> bool {
+    preview_kind(name, size).is_some()
+}
+
+/// An unavailable decoder must leave the offer open for manual Save.
+/// Files already kept on this device can still be exported.
+pub(crate) fn preview_kind(name: &FileName, size: u64) -> Option<crate::picture::Kind> {
+    if !crate::previews_supported() {
+        return None;
+    }
+    picture_kind(name, size)
+}
+
+pub(crate) fn picture_kind(name: &FileName, size: u64) -> Option<crate::picture::Kind> {
+    use crate::picture::{Kind, MAX_INPUT};
+    if !(1..=MAX_INPUT as u64).contains(&size) {
+        return None;
+    }
+    let (_, extension) = name.as_str().rsplit_once('.')?;
+    match extension.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => Some(Kind::Jpeg),
+        "png" => Some(Kind::Png),
+        "gif" => Some(Kind::Gif),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Eq, PartialEq)]
 pub enum FileAnswer {
+    View,
     Save(std::path::PathBuf),
     Decline,
 }
@@ -560,6 +615,19 @@ pub enum Ask {
         ticket: Ticket,
         value: String,
     },
+    SetMedia {
+        ticket: Ticket,
+        value: MediaSettings,
+    },
+    Preview {
+        chat: ChatId,
+        row: RowId,
+    },
+    Export {
+        chat: ChatId,
+        row: RowId,
+        folder: std::path::PathBuf,
+    },
     SetKeys {
         ticket: Ticket,
         value: Vec<KeyEntry>,
@@ -671,6 +739,21 @@ pub enum Tell {
     Opened(Profile),
     /// The local profile's saved status, sent immediately after opening.
     Status(String),
+    Media(MediaSettings),
+    MediaSaved {
+        ticket: Ticket,
+        result: Result<(), ProfileProblem>,
+    },
+    Preview {
+        chat: ChatId,
+        row: RowId,
+        result: Result<Picture, FileProblem>,
+    },
+    Exported {
+        chat: ChatId,
+        row: RowId,
+        result: Result<String, FileProblem>,
+    },
     Keys(Vec<KeyEntry>),
     KeysSaved {
         ticket: Ticket,

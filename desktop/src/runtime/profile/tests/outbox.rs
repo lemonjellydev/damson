@@ -170,6 +170,115 @@ fn shortcuts_survive_restart_with_and_without_a_status() {
 }
 
 #[test]
+fn shutdown_finishes_an_export_even_while_an_image_is_loading() {
+    use crate::link::{FileName, RowId};
+    use damson_core::IncomingKey;
+
+    let (pair, book, events) = Profiles::new();
+    let mut w = pair.open(Some(book));
+    let chat = ChatId(0);
+    let id = IncomingKey {
+        sender: w.profile.friend(chat).peer,
+        message: 9,
+    };
+    let name = FileName::new("photo.png").unwrap();
+    let key = Key::Incoming(id);
+    let history = &mut w.profile.history;
+    assert!(history.insert_file(key, name.clone(), 7).unwrap());
+    let row = RowId(history.locate(key).unwrap().unwrap().0);
+    w.profile.pictures.keep_sample(id, row, name.clone());
+    history.retain_file(id, &name, 7, 1, 1).unwrap();
+    let folder = pair.root.with_file_name(hex(&random::<16>().unwrap()));
+    private_directory(&folder, true).unwrap();
+    w.command(Ask::Preview { chat, row });
+    w.command(Ask::Export {
+        chat,
+        row,
+        folder: folder.clone(),
+    });
+    w.finish_files();
+    let reports: Vec<_> = events.try_iter().collect();
+    drop(w);
+    let saved = fs::read(folder.join(name.as_str()));
+    let files = fs::read_dir(&folder).unwrap().count();
+    fs::remove_dir_all(&folder).unwrap();
+    fs::remove_dir_all(pair.root).unwrap();
+    assert!(
+        reports
+            .iter()
+            .any(|e| matches!(e, Tell::Exported { result: Ok(n), .. } if n == name.as_str()))
+    );
+    assert!(
+        reports
+            .iter()
+            .any(|e| matches!(e, Tell::Preview { result: Ok(_), .. }))
+    );
+    assert_eq!(files, 1);
+    assert_eq!(saved.unwrap(), b"private");
+}
+
+#[test]
+fn media_permissions_round_trip_without_changing_shortcuts() {
+    let (pair, book, events) = Profiles::new();
+    let mut w = pair.open(Some(book));
+    assert_eq!(
+        w.profile.media_settings(),
+        MediaSettings {
+            downloads: Downloads::Never,
+            autoplay_gifs: true,
+        }
+    );
+    for downloads in [Downloads::Images, Downloads::All, Downloads::Never] {
+        let value = MediaSettings {
+            downloads,
+            autoplay_gifs: false,
+        };
+        w.command(Ask::SetMedia {
+            ticket: Ticket(1),
+            value,
+        });
+        assert!(
+            events
+                .try_iter()
+                .any(|e| matches!(e, Tell::MediaSaved { result: Ok(()), .. }))
+        );
+        drop(w);
+        w = pair.open(None);
+        assert_eq!(w.profile.media_settings(), value);
+        let mut bytes = w.profile.book.encode(false).unwrap();
+        assert_eq!(bytes[0], 6);
+        for invalid in [3, 0x80] {
+            bytes[6] = invalid;
+            assert!(matches!(Book::decode(&bytes), Err(IncompleteHistory)));
+        }
+        let keys = vec![KeyEntry {
+            action: 11,
+            modifiers: 0,
+            key: "F8".into(),
+        }];
+        w.profile.set_keys(keys.clone()).unwrap();
+        drop(w);
+        w = pair.open(None);
+        assert_eq!(w.profile.keys(), keys);
+        assert_eq!(w.profile.media_settings(), value);
+    }
+    w.profile.set_media(MediaSettings::default()).unwrap();
+    assert_eq!(w.profile.book.encode(false).unwrap()[0], 5);
+    w.profile.dir = pair.dir.join("absent");
+    assert!(
+        w.profile
+            .set_media(MediaSettings {
+                downloads: Downloads::All,
+                autoplay_gifs: true
+            })
+            .is_err()
+    );
+    assert_eq!(w.profile.media_settings().downloads, Downloads::Never);
+    drop(w);
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
 fn failed_shortcut_updates_do_not_replace_the_saved_preference() {
     let (pair, book, events) = Profiles::new();
     let mut w = pair.open(Some(book));
@@ -1200,5 +1309,32 @@ fn reconnecting_cannot_skip_a_text_wait_or_confirm_an_unread_message() {
     assert!(worker.talks[0].queued.is_empty());
     assert!(shown(&rx).contains(&("queued".into(), Delivery::Delivered)));
     drop((other, worker, history));
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
+fn unavailable_preview_and_export_requests_always_get_one_answer() {
+    let (pair, book, events) = Profiles::new();
+    let mut w = pair.open(Some(book));
+    let row = crate::link::RowId(1);
+    for chat in [ChatId(0), ChatId(u64::MAX)] {
+        w.command(Ask::Preview { chat, row });
+        w.command(Ask::Export {
+            chat,
+            row,
+            folder: pair.root.clone(),
+        });
+        let mut answers = events
+            .try_iter()
+            .filter(|e| matches!(e, Tell::Preview { .. } | Tell::Exported { .. }));
+        assert!(
+            matches!(answers.next(), Some(Tell::Preview { chat: who, row: id, result: Err(_) }) if who == chat && id == row)
+        );
+        assert!(
+            matches!(answers.next(), Some(Tell::Exported { chat: who, row: id, result: Err(_) }) if who == chat && id == row)
+        );
+        assert!(answers.next().is_none());
+    }
+    drop(w);
     fs::remove_dir_all(pair.root).unwrap();
 }

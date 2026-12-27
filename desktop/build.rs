@@ -10,6 +10,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         let out = env::var("OUT_DIR")?;
         for (source, object, flag) in [
             ("src/runtime/keychain.c", "keychain.o", "-std=c11"),
+            (
+                "src/runtime/files/decoder/channel.m",
+                "channel.o",
+                "-fobjc-arc",
+            ),
             ("src/runtime/devices/queue.m", "queue.o", "-fobjc-arc"),
             ("src/hotkeys/mac.c", "hotkeys.o", "-std=c11"),
         ] {

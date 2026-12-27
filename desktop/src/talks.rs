@@ -6,14 +6,17 @@ use crate::calls::Calls;
 use crate::keys::Keys;
 use crate::link::{
     Answered, Appearance, Ask, Bond, CallId, Chat, ChatId, CodeProblem, Connection, FileAnswer,
-    FileName, FileProblem, Invitation, ManageProblem, Management, OfferId, Presence, Problem,
-    Profile, ProfileId, ProfileProblem, Request, RequestId, RequestMatch, Resume, Row, RowId,
-    Sending, StatusProblem, Tell, Ticket, Unfinished, put, same_name,
+    FileName, FileProblem, Invitation, ManageProblem, Management, MediaSettings, OfferId, Presence,
+    Problem, Profile, ProfileId, ProfileProblem, Request, RequestId, RequestMatch, Resume, Row,
+    RowId, Sending, StatusProblem, Tell, Ticket, Unfinished, put, same_name,
 };
+use crate::media::Previews;
 use damson_core::frame::valid_status;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// Conversation errors that can remain visible across worker updates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -518,6 +521,9 @@ pub struct Talks {
     pub me: Me,
     pub look: Setting<Appearance>,
     pub keys: Setting<Keys>,
+    pub media: Setting<MediaSettings>,
+    /// Shared with the rows, which read their pixels while they are drawn.
+    pub previews: Rc<RefCell<Previews>>,
     pub status: Status,
     pub search: Search,
     pub chats: Vec<Chat>,
@@ -552,6 +558,10 @@ pub struct Change {
     pub look: bool,
     /// Shortcuts or their save result changed.
     pub keys: bool,
+    /// Download and playback settings or their save result changed.
+    pub media: bool,
+    /// The decoder answered, so the next picture can be requested.
+    pub pictures: bool,
     /// The profile bio or its save result changed.
     pub status: bool,
     pub chats: bool,
@@ -617,6 +627,23 @@ impl Talks {
         Some(Ask::SetKeys { ticket, value })
     }
 
+    /// Saving the same choice again retries a failed save.
+    pub fn choose_media(&mut self, value: MediaSettings) -> Option<Ask> {
+        let again = self.media.problem.take().is_some();
+        self.media.now = value;
+        self.save_media(again)
+    }
+
+    pub fn next_media(&mut self) -> Option<Ask> {
+        self.save_media(false)
+    }
+
+    fn save_media(&mut self, again: bool) -> Option<Ask> {
+        let ticket = self.ticket()?;
+        let value = self.media.next(again, ticket)?;
+        Some(Ask::SetMedia { ticket, value })
+    }
+
     /// Settings to hand over before shutdown.
     pub fn last_settings(&mut self) -> Vec<Ask> {
         let Some(ticket) = self.ticket() else {
@@ -624,12 +651,14 @@ impl Talks {
         };
         let look = self.look.last(ticket);
         let keys = self.keys.last(ticket);
+        let media = self.media.last(ticket);
         let look = look.map(|value| Ask::SetAppearance { ticket, value });
         let keys = keys.map(|keys| Ask::SetKeys {
             ticket,
             value: keys.entries().to_vec(),
         });
-        look.into_iter().chain(keys).collect()
+        let media = media.map(|value| Ask::SetMedia { ticket, value });
+        look.into_iter().chain(keys).chain(media).collect()
     }
 
     /// A ticket for a profile command. None before a profile is open.
@@ -1125,6 +1154,23 @@ impl Talks {
             }
             Tell::KeysSaved { ticket, result } => {
                 change.keys = self.keys.saved(ticket, result);
+            }
+            Tell::Media(value) => {
+                self.media = Setting::loaded(value);
+                change.media = true;
+            }
+            Tell::MediaSaved { ticket, result } => {
+                change.media = self.media.saved(ticket, result);
+            }
+            Tell::Preview { chat, row, result } => {
+                change.pictures = true;
+                if self.previews.borrow_mut().hear(chat, row, result) {
+                    change.talk = Some(chat);
+                }
+            }
+            Tell::Exported { chat, row, result } => {
+                self.previews.borrow_mut().exported(chat, row, result);
+                change.talk = Some(chat);
             }
             Tell::Status(value) => {
                 self.status = Status {
@@ -2386,6 +2432,41 @@ mod tests {
         let mut talks = Talks::default();
         assert!(talks.choose_look(DARK).is_none() && talks.last_settings().is_empty());
         assert!(talks.look.now == DARK);
+    }
+
+    #[test]
+    fn a_media_choice_that_is_not_saved_stays_and_can_be_saved_again() {
+        use crate::link::Downloads;
+        let submitted = |ask: Option<Ask>| match ask {
+            Some(Ask::SetMedia { ticket, value }) => (ticket, value),
+            _ => panic!("no media settings are being saved"),
+        };
+        let mut talks = looking(PLAIN);
+        assert!(talks.hear(Tell::Media(MediaSettings::default())).media);
+        assert!(talks.next_media().is_none() && talks.last_settings().is_empty());
+        let images = MediaSettings {
+            downloads: Downloads::Images,
+            autoplay_gifs: true,
+        };
+        let (ticket, value) = submitted(talks.choose_media(images));
+        assert!(value == images);
+        let result = Err(ProfileProblem::DiskFull);
+        assert!(talks.hear(Tell::MediaSaved { ticket, result }).media);
+        assert!(talks.media.now == images && talks.media.problem.is_some());
+        assert!(talks.next_media().is_none(), "never again on its own");
+        let (ticket, _) = submitted(talks.choose_media(images));
+        let quiet = MediaSettings {
+            autoplay_gifs: false,
+            ..images
+        };
+        assert!(talks.choose_media(quiet).is_none(), "one at a time");
+        let last = submitted(talks.last_settings().pop());
+        assert!(last.1 == quiet, "handed over before the end");
+        let result = Ok(());
+        assert!(!talks.hear(Tell::MediaSaved { ticket, result }).media);
+        let (ticket, result) = (last.0, Ok(()));
+        assert!(talks.hear(Tell::MediaSaved { ticket, result }).media);
+        assert!(talks.media.problem.is_none());
     }
 
     fn saved_keys(ask: Option<Ask>) -> (Ticket, Vec<KeyEntry>) {

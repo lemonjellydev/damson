@@ -1,7 +1,7 @@
 // Renders conversation history, transfer actions and the draft editor.
 // Scroll and focus state belong to the window hosting the conversation.
 import { ListView } from "std-widgets.slint";
-import { Bell, Call, Line, Lookup, Menu, Mine, Person, Question, Shortcuts, Skin, Talk, Tip } from "shared.slint";
+import { Art, Bell, Call, Line, Lookup, Menu, Mine, Person, Question, Shortcuts, Shown, Skin, Talk, Tip } from "shared.slint";
 import { Glyph, GlyphButton, Label, Portrait, TextButton, ThinBar } from "parts.slint";
 import { CallPanel } from "call.slint";
 import { Head, Well } from "head.slint";
@@ -32,7 +32,8 @@ component FileName inherits Rectangle {
 
 component FileCard inherits Rectangle {
     in property <Line> line;
-    private property <length> buttons: line.offer ? save.width + 42px : line.moving ? 42px : 12px;
+    private property <bool> can-save: line.offer || line.kept;
+    private property <length> buttons: root.can-save ? root.width - (line.view ? look.x : save.x) + 6px : line.moving ? 42px : 12px;
     border-radius: 5px;
     border-width: 1px;
     border-color: Skin.line;
@@ -43,17 +44,83 @@ component FileCard inherits Rectangle {
         Rectangle { x: 0px; width: parent.width * line.part; border-radius: 3.5px; background: Skin.pick; }
     }
     Label { x: line.bar ? 141px : 12px; y: 28px; height: 15px; width: parent.width - self.x - (line.bar ? 12px : root.buttons); text: line.detail; color: Skin.dim; overflow: elide; }
-    save := TextButton {
-        visible: line.offer; enabled: !line.answered;
-        x: parent.width - self.width - 38px; y: 13px;
-        label: line.elsewhere && Talk.can-choose ? "Save In…" : "Save";
+    look := TextButton {
+        visible: line.view; enabled: !line.answered;
+        x: save.x - self.width - 6px; y: 13px;
+        label: "View";
         clicked => { Talk.file(Talk.id, self.label, line.id); }
+    }
+    save := TextButton {
+        visible: root.can-save; enabled: !line.answered;
+        x: parent.width - self.width - (line.offer ? 38px : 12px); y: 13px;
+        label: line.elsewhere && Talk.can-choose ? "Save In…" : "Save";
+        clicked => {
+            if line.kept { Talk.export(Talk.id, self.label, line.id); }
+            else { Talk.file(Talk.id, self.label, line.id); }
+        }
     }
     if line.offer || line.moving: GlyphButton {
         x: parent.width - 34px; y: 12px;
         glyph: "close"; above: true; faded: line.answered;
         label: line.offer ? "Decline" : "Stop";
         clicked => { Talk.file(Talk.id, self.label, line.id); }
+    }
+}
+
+// A retained picture. The timer belongs to the row, so an animation runs only
+// while the list keeps that row for display.
+component Shot inherits Rectangle {
+    in property <Line> line;
+    // Width with enough room. A narrow window reduces it further.
+    in property <length> most;
+    private property <string> id: line.id;
+    private property <int> pixels: round(root.most / 1px * Art.scale);
+    private property <bool> playing;
+    private property <int> at;
+    private property <Shown> now: Talk.picture(root.id, root.at, Talk.pictures);
+    private property <bool> runs: root.playing && root.now.delay > 0;
+    function play(on: bool) {
+        root.playing = on;
+        root.at = 0;
+        Talk.want(Talk.id, root.id, on, root.pixels);
+    }
+    // Ask only for a row that stays, and repeat it until the pixels arrive. Opening
+    // a chat draws its first rows before the list moves to the newest one, and
+    // scrolling passes many others. The timer ends with the row.
+    private property <bool> fresh: true;
+    Timer {
+        interval: 50ms;
+        running: root.fresh || root.now.image.width == 0;
+        triggered => {
+            if root.fresh { root.playing = Talk.autoplay; }
+            root.fresh = false;
+            Talk.want(Talk.id, root.id, root.playing, root.pixels);
+        }
+    }
+    // The list can assign another message to an existing row.
+    changed id => { root.playing = false; root.at = 0; root.fresh = true; }
+    changed pixels => { if !root.fresh { Talk.want(Talk.id, root.id, root.playing, root.pixels); } }
+    background: Skin.touch;
+    Image { width: parent.width; height: parent.height; source: root.now.image; image-fit: contain; }
+    Rectangle { border-width: 1px; border-color: Skin.line; }
+    Timer {
+        interval: root.now.delay * 1ms;
+        running: root.runs && !Talk.away;
+        triggered => { root.at = root.now.next; }
+    }
+    if root.now.moves: Rectangle {
+        accessible-role: button;
+        accessible-label: root.runs ? "Stop" : "Play";
+        accessible-action-default => { root.play(!root.runs); }
+        TouchArea { mouse-cursor: pointer; clicked => { root.play(!root.runs); } }
+        if !root.runs: Rectangle {
+            width: min(44px, parent.width); height: self.width; border-radius: self.width / 2;
+            background: #1a1020b0; border-width: 1px; border-color: #ffffff90;
+            Path {
+                x: parent.width * 0.38; y: parent.height * 0.3; width: parent.width * 0.32; height: parent.height * 0.4;
+                viewbox-width: 8; viewbox-height: 10; commands: "M0 0L8 5L0 10Z"; fill: white;
+            }
+        }
     }
 }
 
@@ -70,8 +137,11 @@ component Post inherits Rectangle {
     private property <length> room: root.width - root.left - root.edge;
     private property <length> top: line.space + (line.first && !root.compact ? 21px : 0px);
     private property <bool> file: line.kind == "file";
-    private property <length> body: root.file ? 52px : max(18px, ceil(text.preferred-height / 1px) * 1px);
-    height: root.top + root.body + (root.file ? 4px : 1px) + (line.note != "" ? 18px : 0px);
+    private property <bool> shot: line.kind == "picture";
+    private property <length> shot-most: min(line.wide, root.compact ? 240px : 320px);
+    private property <length> shot-width: min(root.shot-most, root.room);
+    private property <length> body: root.file ? 52px : root.shot ? max(24px, round(line.high * (root.shot-width / max(line.wide, 1px)) / 1px) * 1px) : max(18px, ceil(text.preferred-height / 1px) * 1px);
+    height: root.top + root.body + (root.file || root.shot ? 4px : 1px) + (line.note != "" ? 18px : 0px);
     accessible-role: list-item;
     accessible-label: line.name + ": " + line.label + (line.detail != "" ? ", " + line.detail : "") + (line.mark != "" ? ", " + line.mark : "") + (line.note != "" && line.mark != "queued" ? ", " + line.note : "");
     // Forward the window's secondary click because selectable text consumes the pointer event.
@@ -91,9 +161,10 @@ component Post inherits Rectangle {
         }
         if line.first && root.compact: Label { x: 6px; y: root.top; height: 18px; width: root.names; horizontal-alignment: right; text: line.name; font-size: 13px; font-weight: 700; color: line.mine ? Skin.accent-text : Skin.text; overflow: elide; }
         if line.first && root.compact: Label { x: parent.width - self.width - 32px; y: root.top; height: 18px; text: line.clock; font-size: 11px; color: Skin.dim; }
-        if root.file: FileCard { x: root.left; y: root.top; width: min(290px, root.room); height: root.body; line: line; }
+        if root.file: FileCard { x: root.left; y: root.top; width: min(line.view ? 340px : 290px, root.room); height: root.body; line: line; }
+        if root.shot: Shot { x: root.left; y: root.top; width: root.shot-width; height: root.body; most: root.shot-most; line: line; }
         text := StyledText {
-            visible: !root.file;
+            visible: line.kind == "text";
             x: root.left; y: root.top;
             width: min(self.preferred-width, root.room);
             height: self.preferred-height;
@@ -104,8 +175,8 @@ component Post inherits Rectangle {
             default-color: line.mark == "sending" || line.mark == "queued" ? Skin.dim : Skin.text;
         }
         if line.mark == "delivered": Mark { x: root.width - 28px; y: root.top + root.body - 17px; kind: "check"; label: "Delivered"; size: 12px; }
-        if line.note != "" && line.mark != "queued": Glyph { x: root.left; y: parent.height - 16px; width: 13px; height: 13px; kind: "warn"; ink: Skin.problem; }
-        if line.note != "": Label { x: root.left + (line.mark == "queued" ? 0px : 18px); y: parent.height - 17px; height: 15px; width: root.room; text: line.note; font-size: 11px; color: line.mark == "queued" ? Skin.dim : Skin.problem; overflow: elide; }
+        if line.note != "" && !line.calm: Glyph { x: root.left; y: parent.height - 16px; width: 13px; height: 13px; kind: "warn"; ink: Skin.problem; }
+        if line.note != "": Label { x: root.left + (line.calm ? 0px : 18px); y: parent.height - 17px; height: 15px; width: root.room; text: line.note; font-size: 11px; color: line.calm ? Skin.dim : Skin.problem; overflow: elide; }
     }
 }
 
@@ -173,6 +244,7 @@ component ChatPane inherits Rectangle {
     private property <string> aim;
     private property <string> aim-chat;
     private property <string> aim-id;
+    private property <bool> aim-kept;
     private property <int> times: Menu.times;
     changed times => {
         if Menu.from == "write" {
@@ -181,7 +253,10 @@ component ChatPane inherits Rectangle {
             if Menu.picked == "Paste" { input.paste(); }
             if Menu.picked == "Select All" { input.select-all(); }
         }
-        if Menu.from == "message" && Menu.picked != "Copy" && Menu.picked != "Copy Name" { Talk.file(root.aim-chat, Menu.picked, root.aim-id); }
+        if Menu.from == "message" && Menu.picked != "Copy" && Menu.picked != "Copy Name" {
+            if root.aim-kept { Talk.export(root.aim-chat, Menu.picked, root.aim-id); }
+            else { Talk.file(root.aim-chat, Menu.picked, root.aim-id); }
+        }
         else if Menu.from == "message" { clipboard.text = root.aim; clipboard.select-all(); clipboard.copy(); clipboard.text = ""; }
     }
     // Use a hidden text field for native clipboard operations.
@@ -221,19 +296,22 @@ component ChatPane inherits Rectangle {
                 }
                 for line in Talk.lines: Rectangle {
                     width: log.visible-width;
-                    height: line.kind == "text" || line.kind == "file" ? tall : line.kind == "day" ? 24px + line.space : 18px + line.space;
+                    property <bool> post: line.kind != "day" && line.kind != "lost";
+                    height: self.post ? tall : line.kind == "day" ? 24px + line.space : 18px + line.space;
                     property <length> tall;
-                    if line.kind == "text" || line.kind == "file": Post {
+                    if self.post: Post {
                         x: 0px; y: 0px;
                         width: parent.width;
                         line: line;
                         init => { tall = self.height; }
                         changed height => { tall = self.height; }
                         menu(x, y) => {
-                            root.aim = line.label; root.aim-chat = Talk.id; root.aim-id = line.id;
+                            root.aim = line.label; root.aim-chat = Talk.id; root.aim-id = line.id; root.aim-kept = line.kept;
                             Menu.show("message", x, y, line.kind == "text" ? ["Copy"]
                                 : line.moving ? ["Copy Name", "-", "Stop"]
+                                : line.kept && !line.answered ? (Talk.can-choose ? ["Save", "Save In…", "Copy Name"] : ["Save", "Copy Name"])
                                 : !line.offer || line.answered ? ["Copy Name"]
+                                : line.view ? (Talk.can-choose ? ["View", "Save", "Save In…", "Copy Name", "-", "Decline"] : ["View", "Save", "Copy Name", "-", "Decline"])
                                 : Talk.can-choose ? ["Save", "Save In…", "Copy Name", "-", "Decline"]
                                 : ["Save", "Copy Name", "-", "Decline"], "");
                         }

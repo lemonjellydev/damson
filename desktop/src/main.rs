@@ -10,6 +10,9 @@ mod dock;
 mod hotkeys;
 mod keys;
 mod link;
+mod media;
+#[path = "../preview/src/lib.rs"]
+pub mod picture;
 mod runtime;
 use runtime::routing;
 #[cfg(test)]
@@ -26,6 +29,34 @@ use std::rc::Rc;
 use windows::{Ending, Which, center, finish, listen, show_scale};
 
 slint::include_modules!();
+
+/// Windows decoder pipes are inheritable only during process creation.
+/// A profile launched in that interval could keep a pipe open past its deadline.
+fn launch_child<T>(start: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    #[cfg(windows)]
+    static LAUNCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[cfg(windows)]
+    let _guard = LAUNCH.lock().map_err(|_| std::io::ErrorKind::Other)?;
+    start()
+}
+
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "Query availability of XPC peer checks")]
+fn previews_supported() -> bool {
+    unsafe extern "C" {
+        fn damson_preview_supported() -> bool;
+    }
+    // SAFETY: The native availability query takes no arguments or resources.
+    unsafe { damson_preview_supported() }
+}
+
+#[cfg(windows)]
+use runtime::previews_supported;
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn previews_supported() -> bool {
+    false
+}
 
 fn connect_art(art: Art) {
     let pixels = |size: f32, scale: f32| (size * scale).round().max(0.0) as u32;
@@ -78,6 +109,7 @@ fn fill_about(about: About) {
 
 fn connect_talk(talk: Talk, lines: &Rc<VecModel<Line>>) {
     talk.set_lines(ModelRc::from(Rc::clone(lines)));
+    talk.set_unviewable(view::unviewable(previews_supported()).into());
     talk.on_submit(|| with_app(App::submit));
     talk.on_typed(|draft, from, to, cursor| {
         with_app(|app| app.typed(&draft, (from, to), cursor));
@@ -89,6 +121,10 @@ fn connect_talk(talk: Talk, lines: &Rc<VecModel<Line>>) {
     talk.on_choose(|chat| soon(move |app| app.choose_file(&chat)));
     talk.on_detach(|| soon(App::detach));
     talk.on_file(|chat, what, id| soon(move |app| app.file(&chat, &what, &id)));
+    talk.on_export(|chat, what, id| soon(move |app| app.export_file(&chat, &what, &id)));
+    talk.on_want(|chat, id, play, width| {
+        soon(move |app| app.want(&chat, &id, play, width));
+    });
     talk.on_looked(|| soon(App::look));
     talk.on_back(|| soon(|app| app.show_page(Page::Talk)));
     talk.on_help(|what| soon(move |app| app.help(&what)));
@@ -193,6 +229,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         (Options::get(&chat), Which::Chat),
     ] {
         options.on_choose(|what, value| soon(move |app| app.choose(&what, value)));
+        options.on_media(|what, value| soon(move |app| app.choose_media(&what, value)));
         options.on_unblock(move |id| {
             soon(move |app| {
                 if let Some(Item::Chat(chat)) = item(&id) {
@@ -225,6 +262,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     main.show()?;
     let core = runtime::start(wake, links.clone());
     let app = App::new(main, chat, list, lines, core);
+    for talk in app.talks() {
+        let previews = Rc::clone(&app.talks.previews);
+        talk.on_picture(move |id, at, _| view::shown(&previews.borrow(), &id, at));
+    }
     for call in [Call::get(&app.main), Call::get(&app.chat)] {
         call.set_now(ModelRc::from(Rc::clone(&app.calls)));
     }
@@ -269,7 +310,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(windows)]
 fn main() {
     // A GUI launch has no console for a startup or event-loop error.
-    if !matches!(std::panic::catch_unwind(run), Ok(Ok(()))) {
+    runtime::prepare_previews();
+    let result = std::panic::catch_unwind(run);
+    runtime::finish_previews();
+    if !matches!(result, Ok(Ok(()))) {
         runtime::window_error();
         std::process::exit(1);
     }

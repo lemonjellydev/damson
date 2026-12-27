@@ -130,11 +130,28 @@ with that name already exists, Damson tries a numbered name. The folder
 must support hard links and the system's download marker. Damson never
 opens a download for you. Only open files you trust.
 
+Use **View** to open a PNG, JPEG or GIF of up to 12 MiB in the chat.
+Damson checks the picture in a separate process and stores the original
+in the encrypted profile. Right-click a received picture to save a copy
+outside Damson. Outgoing pictures appear as files on the sender's side.
+On macOS, previews require version 14.4 or later. You can still save the
+file if a preview is unavailable.
+
+**Settings** > **Messages** can download pictures from friends without
+asking. This is off until you choose it. Other files always wait for your
+answer. The same page controls whether GIFs play by themselves. Click a GIF
+to play or stop it.
+
 Both people must stay connected during the transfer. Reconnecting does
 not resume it. If the sender sees no confirmation, the recipient may
 still have a copy. File history records the original name, size and
-outcome. It cannot restore a deleted file. The first file record upgrades
-older history so earlier versions of Damson cannot open it.
+outcome. Only pictures retained in the profile can be exported again.
+Each profile can hold up to 1,024 pictures or 256 MiB of picture data,
+whichever limit comes first.
+
+The first file record and the first retained picture each upgrade the
+history format. Older versions that lack support for either format will
+refuse to open the upgraded profile.
 
 ### Voice calls
 

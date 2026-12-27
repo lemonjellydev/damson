@@ -1,6 +1,9 @@
 //! File offers live only on the current authenticated session. A history row
 //! belongs to one local attempt and is never used to restart a transfer.
+pub(super) mod decoder;
 mod io;
+mod pictures;
+pub(super) use pictures::Pictures;
 mod reports;
 mod save;
 #[cfg(test)]
@@ -36,6 +39,8 @@ struct Context<'a> {
     root: &'a Path,
     session: Option<&'a mut Session>,
     store: &'a mut Store,
+    pictures: &'a mut Pictures,
+    downloads: Downloads,
     last: &'a mut Option<RowId>,
     counter: &'a mut u64,
     /// A local call in a different chat shares this link.
@@ -99,10 +104,16 @@ impl Receipt {
         };
         self.show(c, state);
     }
-    fn commit(&self, store: &mut Store) -> std::io::Result<()> {
-        store
-            .complete_file(self.key, &self.name, self.size)
-            .map_err(|_| std::io::ErrorKind::Other.into())
+    fn commit(&self, store: &mut Store, state: &FileState) -> std::io::Result<()> {
+        if let FileState::Retained { width, height } = state {
+            let Key::Incoming(id) = self.key else {
+                return Err(std::io::ErrorKind::InvalidInput.into());
+            };
+            store.retain_file(id, &self.name, self.size, *width, *height)
+        } else {
+            store.complete_file(self.key, &self.name, self.size)
+        }
+        .map_err(|_| std::io::ErrorKind::Other.into())
     }
 }
 
@@ -195,7 +206,19 @@ struct Offer {
     name: FileName,
     size: u64,
     preparing: Option<Writer>,
+    automatic: bool,
 }
+fn automatic(downloads: Downloads, name: &FileName, size: u64) -> bool {
+    use crate::picture::Kind;
+    matches!(
+        (downloads, preview_kind(name, size)),
+        (
+            Downloads::Images | Downloads::All,
+            Some(Kind::Png | Kind::Jpeg)
+        ) | (Downloads::All, Some(Kind::Gif))
+    )
+}
+
 struct Download {
     file: FileId,
     receipt: Receipt,
@@ -382,20 +405,32 @@ impl Transfers {
         let Some(offer) = self.incoming.as_mut().filter(|o| o.id == id) else {
             return Ok(());
         };
+        if offer.preparing.is_none() {
+            offer.automatic = false;
+        }
         match answer {
             FileAnswer::Decline => {
                 let file = offer.file;
                 self.close_offer(c);
                 self.refuse(c, file)?;
             }
-            FileAnswer::Save(_) if self.discarding.is_some() => c.failed(id, FileProblem::Busy),
-            FileAnswer::Save(folder) if offer.preparing.is_none() => {
+            FileAnswer::View if offer.preparing.is_none() && self.discarding.is_none() => {
+                match c
+                    .pictures
+                    .receive(offer.name.clone(), offer.size)
+                    .and_then(|receive| Writer::picture(receive, false))
+                {
+                    Ok(writer) => offer.preparing = Some(writer),
+                    Err(why) => c.failed(id, why),
+                }
+            }
+            FileAnswer::Save(folder) if offer.preparing.is_none() && self.discarding.is_none() => {
                 match Writer::open(c.root.to_owned(), folder, offer.name.clone(), offer.size) {
                     Ok(w) => offer.preparing = Some(w),
                     Err(why) => c.failed(id, why),
                 }
             }
-            FileAnswer::Save(_) => {}
+            FileAnswer::View | FileAnswer::Save(_) => c.failed(id, FileProblem::Busy),
         }
         Ok(())
     }
@@ -404,11 +439,47 @@ impl Transfers {
         let Some(offer) = self.incoming.as_mut() else {
             return Ok(());
         };
+        // A preference change or a failed preview in this chat can revoke
+        // automatic receipt while the offer waits for capacity.
+        if offer.automatic
+            && (!automatic(c.downloads, &offer.name, offer.size)
+                || c.pictures
+                    .requires_save_offer(c.peer, &offer.name, offer.size))
+        {
+            let preparing = offer.preparing.take();
+            offer.automatic = false;
+            self.discard(preparing);
+            return Ok(());
+        }
+        if offer.automatic && offer.preparing.is_none() && self.discarding.is_none() {
+            let receive = match c.pictures.receive(offer.name.clone(), offer.size) {
+                Ok(receive) => receive,
+                Err(FileProblem::Busy) => return Ok(()),
+                Err(why) => {
+                    offer.automatic = false;
+                    c.failed(offer.id, why);
+                    return Ok(());
+                }
+            };
+            match Writer::picture(receive, true) {
+                Ok(writer) => offer.preparing = Some(writer),
+                Err(why) => {
+                    offer.automatic = false;
+                    c.failed(offer.id, why);
+                }
+            }
+            return Ok(());
+        }
         let Some(writer) = offer.preparing.as_ref() else {
             return Ok(());
         };
         match writer.events.try_recv() {
             Err(TryRecvError::Empty) => return Ok(()),
+            Ok(WriteEvent::AwaitChoice) if offer.automatic => {
+                offer.preparing = None;
+                offer.automatic = false;
+                return Ok(());
+            }
             Ok(WriteEvent::Ready) => {}
             result => {
                 let why = match result {
@@ -416,6 +487,7 @@ impl Transfers {
                     _ => FileProblem::Leftover,
                 };
                 offer.preparing = None;
+                offer.automatic = false;
                 c.failed(offer.id, why);
                 return Ok(());
             }
@@ -424,6 +496,7 @@ impl Transfers {
             Ok(row) => row,
             Err(why) => {
                 let writer = offer.preparing.take();
+                offer.automatic = false;
                 c.failed(offer.id, why);
                 self.discard(writer);
                 return Ok(());
@@ -504,6 +577,7 @@ impl Transfers {
                     name: name.clone(),
                     size,
                     preparing: None,
+                    automatic: automatic(c.downloads, &name, size),
                 });
                 c.out.emit(Tell::FileOffer {
                     chat: c.chat,
@@ -511,6 +585,7 @@ impl Transfers {
                     name,
                     size,
                 });
+                self.prepared(c)?;
             }
             Accepted(file) => {
                 self.count_offer();
@@ -550,13 +625,16 @@ impl Transfers {
                     .filter(|d| d.file == file)
                     .ok_or(())?;
                 d.receipt.show(c, FileState::Finishing);
-                if !d.writer.finish() {
+                let Key::Incoming(key) = d.receipt.key else {
+                    return Err(());
+                };
+                if !d.writer.finish(key, d.receipt.id) {
                     return Err(());
                 }
             }
             Saved(file) => {
                 let mut u = self.upload.take().filter(|u| u.file == file).ok_or(())?;
-                let state = if u.receipt.commit(c.store).is_ok() {
+                let state = if u.receipt.commit(c.store, &FileState::Saved(None)).is_ok() {
                     FileState::Saved(None)
                 } else {
                     FileState::Unconfirmed(Some(FileProblem::History))
@@ -654,11 +732,17 @@ impl Transfers {
             ..
         } = self.download.take().unwrap();
         match event {
-            WriteEvent::Published(name) => {
-                let saved = FileState::Saved((name != receipt.name.as_str()).then_some(name));
+            WriteEvent::Published(_) | WriteEvent::Retained { .. } => {
+                let saved = match event {
+                    WriteEvent::Published(name) => {
+                        FileState::Saved((name != receipt.name.as_str()).then_some(name))
+                    }
+                    WriteEvent::Retained { width, height } => FileState::Retained { width, height },
+                    _ => unreachable!(),
+                };
                 // Never send a receipt on a replacement connection.
                 if detached {
-                    let state = if receipt.commit(c.store).is_ok() {
+                    let state = if receipt.commit(c.store, &saved).is_ok() {
                         saved
                     } else {
                         FileState::Unconfirmed(Some(FileProblem::History))
@@ -667,7 +751,8 @@ impl Transfers {
                     return Ok(());
                 }
                 let session = c.session.as_deref_mut().ok_or(())?;
-                let result = session.confirm_file(file, RESPONSE, || receipt.commit(c.store));
+                let result =
+                    session.confirm_file(file, RESPONSE, || receipt.commit(c.store, &saved));
                 match result {
                     Ok(()) => receipt.show(c, saved),
                     Err(FileConfirmationError::ReceiptLost(_)) => {
@@ -687,6 +772,10 @@ impl Transfers {
                 }
             }
             WriteEvent::Failed(why) => {
+                if matches!(why, FileProblem::Preview) {
+                    c.pictures
+                        .preview_failed(c.peer, &receipt.name, receipt.size);
+                }
                 receipt.stop(c, Some(why));
                 if !detached && !canceling {
                     self.refuse(c, file)?;
@@ -753,6 +842,11 @@ impl Worker<'_> {
             chat,
             root: self.root,
             peer: self.profile.friend(chat).peer,
+            downloads: match self.profile.friend(chat).bond {
+                Some(Bond::Friend) => self.profile.media_settings().downloads,
+                _ => Downloads::Never,
+            },
+            pictures: &mut self.profile.pictures,
             store: &mut self.profile.history,
             last: &mut talk.last,
             counter: &mut self.request_id,
@@ -791,11 +885,14 @@ impl Worker<'_> {
         });
     }
     pub(super) fn poll_files(&mut self) -> bool {
-        let mut active = false;
+        // Shutdown drains the same jobs as the event loop, including exports
+        // that may still have an unencrypted temporary file open.
+        let mut active = self.profile.pictures.poll(self.out);
         for i in 0..self.talks.len() {
             let files = &self.talks[i].files;
             if files.active()
                 || files.disk_active()
+                || files.incoming.as_ref().is_some_and(|o| o.automatic)
                 || files.canceled.is_some()
                 || files.refused.is_some()
             {

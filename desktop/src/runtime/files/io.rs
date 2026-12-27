@@ -1,8 +1,10 @@
 //! One bounded disk job per active transfer. Opening the source pins the
 //! chosen file, but no bytes are read until the recipient accepts.
 use super::super::vault;
+use super::pictures::Receive;
 use super::save::{Problem, Saving};
-use crate::link::{FileName, FileProblem};
+use crate::link::{FileName, FileProblem, RowId};
+use damson_core::IncomingKey;
 use damson_core::file::{CHUNK_BYTES, MAX_FILE_BYTES, WINDOW_BYTES};
 use std::fs::{File, Metadata};
 use std::io::Read;
@@ -85,7 +87,7 @@ fn source_info(path: &Path) -> Result<Metadata, FileProblem> {
     Ok(meta)
 }
 
-fn ordinary_folder(root: &Path, folder: &Path) -> Option<PathBuf> {
+pub(super) fn ordinary_folder(root: &Path, folder: &Path) -> Option<PathBuf> {
     if !local_path(folder) {
         return None;
     }
@@ -183,15 +185,17 @@ fn read_file(
 
 pub(super) enum WriteEvent {
     Ready,
+    AwaitChoice,
     Written(u64),
     Published(String),
+    Retained { width: u32, height: u32 },
     Failed(FileProblem),
     Stopped,
 }
 
 enum Action {
     Write(u64, Vec<u8>),
-    Finish,
+    Finish(IncomingKey, RowId),
 }
 
 pub(super) struct Writer {
@@ -206,13 +210,25 @@ impl Writer {
         name: FileName,
         size: u64,
     ) -> Result<Self, FileProblem> {
+        Self::spawn(move |rx, report| write_file(&root, &folder, name, size, rx, report))
+    }
+
+    pub fn picture(receive: Receive, automatic: bool) -> Result<Self, FileProblem> {
+        Self::spawn(move |rx, report| receive_picture(receive, automatic, rx, report))
+    }
+
+    fn spawn(
+        job: impl FnOnce(Receiver<Action>, &SyncSender<WriteEvent>) -> Result<WriteEvent, FileProblem>
+        + Send
+        + 'static,
+    ) -> Result<Self, FileProblem> {
         let (tx, rx) = mpsc::sync_channel(PIECES);
         // Even after the last allowed piece, shutdown must be able to
         // deliver a cleanup error without waiting for a progress consumer.
         let (report, events) = mpsc::sync_channel(PIECES + 2);
         thread::Builder::new()
             .spawn(move || {
-                let result = write_file(&root, &folder, name, size, rx, &report);
+                let result = job(rx, &report);
                 let _ = report.send(result.unwrap_or_else(WriteEvent::Failed));
             })
             .map_err(|_| FileProblem::Busy)?;
@@ -226,17 +242,17 @@ impl Writer {
             .as_ref()
             .is_some_and(|s| s.try_send(Action::Write(offset, bytes)).is_ok())
     }
-    pub fn finish(&mut self) -> bool {
+    pub fn finish(&mut self, key: IncomingKey, row: RowId) -> bool {
         self.tx
             .take()
-            .is_some_and(|s| s.try_send(Action::Finish).is_ok())
+            .is_some_and(|s| s.try_send(Action::Finish(key, row)).is_ok())
     }
     pub fn stop(&mut self) {
         self.tx.take();
     }
 }
 
-fn problem(why: Problem) -> FileProblem {
+pub(super) fn problem(why: Problem) -> FileProblem {
     match why {
         Problem::Full => FileProblem::Full,
         Problem::Folder | Problem::Denied | Problem::Taken | Problem::Unmarked => {
@@ -245,6 +261,42 @@ fn problem(why: Problem) -> FileProblem {
         Problem::Leftover => FileProblem::Leftover,
         Problem::Size | Problem::Changed | Problem::Storage => FileProblem::Write,
     }
+}
+
+fn receive_picture(
+    receive: Receive,
+    automatic: bool,
+    rx: Receiver<Action>,
+    tx: &SyncSender<WriteEvent>,
+) -> Result<WriteEvent, FileProblem> {
+    let Some(mut data) = receive.allocate(automatic)? else {
+        return Ok(WriteEvent::AwaitChoice);
+    };
+    if tx.send(WriteEvent::Ready).is_ok() {
+        while let Ok(command) = rx.recv() {
+            match command {
+                Action::Write(offset, bytes) => {
+                    let bytes = zeroize::Zeroizing::new(bytes);
+                    if bytes.is_empty()
+                        || bytes.len() > CHUNK_BYTES
+                        || data.len() as u64 != offset
+                        || (data.len() + bytes.len()) as u64 > receive.size
+                    {
+                        return Err(FileProblem::Write);
+                    }
+                    data.extend_from_slice(&bytes);
+                    if tx.send(WriteEvent::Written(data.len() as u64)).is_err() {
+                        break;
+                    }
+                }
+                Action::Finish(key, row) => {
+                    let (width, height) = receive.publish(key, row, data)?;
+                    return Ok(WriteEvent::Retained { width, height });
+                }
+            }
+        }
+    }
+    Ok(WriteEvent::Stopped)
 }
 
 fn write_file(
@@ -278,7 +330,7 @@ fn write_file(
                         break;
                     }
                 }
-                Action::Finish => {
+                Action::Finish(..) => {
                     return writer.finish().map(WriteEvent::Published).map_err(problem);
                 }
             }

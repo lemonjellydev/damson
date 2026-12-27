@@ -6,8 +6,8 @@ use super::{
     vault::{self, Result, Secret, disk, hex, private_directory, random},
 };
 use crate::link::{
-    Appearance, Bond, ChatId, KeyEntry, Layout, ManageProblem, Management, Problem, Profile,
-    ProfileId,
+    Appearance, Bond, ChatId, Downloads, KeyEntry, Layout, ManageProblem, Management,
+    MediaSettings, Problem, Profile, ProfileId,
     ProfileProblem::{self, *},
 };
 use aws_lc_rs::signature::{ML_DSA_65_SIGNING, PqdsaKeyPair};
@@ -79,6 +79,7 @@ struct Book {
     appearance: Appearance,
     status: String,
     keys: Vec<KeyEntry>,
+    media: MediaSettings,
     name: String,
     signing: Zeroizing<Vec<u8>>,
     history: Secret,
@@ -130,7 +131,9 @@ impl Book {
         ));
         // Older clients must not interpret a retired contact as a pending
         // pairing. Upgrade only when the new fields are actually needed.
-        let extended = !self.keys.is_empty()
+        let custom_media = self.media != MediaSettings::default();
+        let extended = custom_media
+            || !self.keys.is_empty()
             || !self.status.is_empty()
             || self
                 .friends
@@ -143,7 +146,9 @@ impl Book {
             let flags = u8::from(a.dark)
                 | (u8::from(a.compact) << 1)
                 | (u8::from(a.layout == Layout::Shelf) << 2);
-            let version = if !self.keys.is_empty() {
+            let version = if custom_media {
+                6
+            } else if !self.keys.is_empty() {
                 5
             } else if !self.status.is_empty() {
                 4
@@ -162,7 +167,19 @@ impl Book {
                 buf.extend_from_slice(&(self.status.len() as u16).to_be_bytes());
                 buf.extend_from_slice(self.status.as_bytes());
             }
-            if version == 5 {
+            if version == 6 {
+                let downloads = match self.media.downloads {
+                    Downloads::Never => 0,
+                    Downloads::Images => 1,
+                    Downloads::All => 2,
+                };
+                buf.push(
+                    downloads
+                        | (u8::from(self.media.autoplay_gifs) << 2)
+                        | (u8::from(!self.keys.is_empty()) << 3),
+                );
+            }
+            if !self.keys.is_empty() {
                 shortcuts::write(&mut buf, &self.keys)?;
             }
         }
@@ -200,7 +217,7 @@ impl Book {
         let [version] = r.array()?;
         let appearance = match version {
             1 => Appearance::default(),
-            2..=5 => {
+            2..=6 => {
                 let [flags] = r.array()?;
                 if flags & !7 != 0 {
                     return Err(IncompleteHistory);
@@ -232,7 +249,23 @@ impl Book {
         } else {
             String::new()
         };
-        let keys = if version == 5 {
+        let mut media = MediaSettings::default();
+        let mut has_keys = version == 5;
+        if version == 6 {
+            let [flags] = r.array()?;
+            if flags & !15 != 0 {
+                return Err(IncompleteHistory);
+            }
+            media.autoplay_gifs = flags & 4 != 0;
+            has_keys = flags & 8 != 0;
+            media.downloads = match flags & 3 {
+                0 => Downloads::Never,
+                1 => Downloads::Images,
+                2 => Downloads::All,
+                _ => return Err(IncompleteHistory),
+            };
+        }
+        let keys = if has_keys {
             shortcuts::read(&mut r)?
         } else {
             Vec::new()
@@ -303,6 +336,7 @@ impl Book {
             appearance,
             status,
             keys,
+            media,
             name,
             signing,
             history,
@@ -491,6 +525,7 @@ impl Catalog {
             appearance: Appearance::default(),
             status: String::new(),
             keys: Vec::new(),
+            media: MediaSettings::default(),
             name: name.to_owned(),
             signing: Zeroizing::new(signing.as_ref().to_vec()),
             history: Zeroizing::new(random()?),
@@ -538,6 +573,7 @@ pub(super) struct Opened {
     book: Book,
     pub identity: Identity,
     pub history: Store,
+    pub pictures: super::files::Pictures,
     trust_retry: Option<Instant>,
     _guard: File,
 }
@@ -584,6 +620,7 @@ impl Opened {
         .map_err(profile_error)?;
         let mut opened = Self {
             trust_retry: None,
+            pictures: super::files::Pictures::new(dir.clone(), key.clone()),
             account,
             dir,
             key,
@@ -668,6 +705,20 @@ impl Opened {
             return Err(StatusProblem::Storage(why));
         }
         Ok(self.book.status.clone())
+    }
+
+    pub fn media_settings(&self) -> MediaSettings {
+        self.book.media
+    }
+
+    pub fn set_media(&mut self, value: MediaSettings) -> Result<()> {
+        self.book.media = value;
+        if let Err(why) = self.save() {
+            // A failed preference change never enables automatic downloads.
+            self.book.media.downloads = Downloads::Never;
+            return Err(why);
+        }
+        Ok(())
     }
 
     pub fn keys(&self) -> &[KeyEntry] {
@@ -999,6 +1050,7 @@ mod tests {
             appearance: Appearance::default(),
             status: String::new(),
             keys: Vec::new(),
+            media: MediaSettings::default(),
             name: "Local".into(),
             signing: Zeroizing::new(signing.as_ref().to_vec()),
             history: Zeroizing::new(random().unwrap()),
@@ -1137,6 +1189,7 @@ mod tests {
             appearance: Appearance::default(),
             status: String::new(),
             keys: Vec::new(),
+            media: MediaSettings::default(),
             name: "Local".into(),
             signing: Zeroizing::new(random::<32>().unwrap().to_vec()),
             history: Zeroizing::new(random().unwrap()),
@@ -1203,6 +1256,7 @@ mod tests {
             appearance: Appearance::default(),
             status: String::new(),
             keys: Vec::new(),
+            media: MediaSettings::default(),
             name: "Local".into(),
             signing: Zeroizing::new(signing.as_ref().to_vec()),
             history: Zeroizing::new(random().unwrap()),
@@ -2163,6 +2217,7 @@ mod tests {
             appearance: Appearance::default(),
             status: String::new(),
             keys: Vec::new(),
+            media: MediaSettings::default(),
             name: String::from("Local"),
             signing: Zeroizing::new(random::<32>().unwrap().to_vec()),
             history: Zeroizing::new(random().unwrap()),

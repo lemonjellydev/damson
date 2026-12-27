@@ -7,12 +7,14 @@ use crate::clock::Moment;
 use crate::keys::{Action, Chord, Refusal};
 use crate::link::{
     Answered, Body, Bond, CallEnd, CallId, CallPhase, Chat, ChatId, CodeProblem, Connection,
-    Delivery, Device, FileName, FileProblem, FileState, ManageProblem, Management, Presence,
-    Problem, ProfileProblem, Request, RequestMatch, Resume, Route, Row, StatusProblem, Unfinished,
-    match_start, same_name,
+    Delivery, Device, Downloads, FileName, FileProblem, FileState, ManageProblem, Management,
+    Presence, Problem, ProfileProblem, Request, RequestMatch, Resume, Route, Row, RowId,
+    StatusProblem, Unfinished, match_start, previewable, same_name,
 };
+use crate::media::{Export, Previews};
+use crate::picture::{MAX_HEIGHT, MAX_WIDTH};
 use crate::talks::{Compared, Finding, Joining, Offer, Parcel, Search, Talk, Talks, Trouble};
-use crate::{CallItem, ChatItem, Hit, Line, ShortcutItem, UnfinishedItem};
+use crate::{CallItem, ChatItem, Hit, Line, ShortcutItem, Shown, UnfinishedItem};
 use chrono::TimeZone;
 use slint::StyledText;
 
@@ -224,6 +226,7 @@ pub fn lines(rows: &[Row], now: i64, zone: &impl TimeZone) -> Vec<Line> {
             clock: at.map(Moment::time).unwrap_or_default().into(),
             mark: mark.into(),
             note: note.into(),
+            calm: delivery == Some(Delivery::Queued),
             mine,
             first,
             ..Default::default()
@@ -245,6 +248,7 @@ fn file(mine: bool, name: &FileName, size: u64, state: &FileState) -> Line {
         part.min(1.0) as f32
     };
     let (mut detail, mut note, mut moving, mut part) = (whole.clone(), String::new(), false, 0.0);
+    let mut preview = None;
     match state {
         FileState::Waiting => {
             moving = true;
@@ -261,10 +265,13 @@ fn file(mine: bool, name: &FileName, size: u64, state: &FileState) -> Line {
             part = 1.0;
             detail = "Finishing".into();
         }
-        FileState::Retained { .. } => detail = format!("{whole}, stored in chat"),
         FileState::Saved(None) if mine => {}
         FileState::Saved(None) => detail = format!("{whole}, saved"),
         FileState::Saved(Some(name)) => detail = format!("{whole}, saved as {name}"),
+        FileState::Retained { width, height } => {
+            detail = format!("{whole}, stored in chat");
+            preview = Some((*width, *height));
+        }
         FileState::Stopped(None) => detail = format!("{whole}, stopped"),
         FileState::Stopped(Some(why)) => {
             detail = format!("{whole}, stopped");
@@ -282,8 +289,11 @@ fn file(mine: bool, name: &FileName, size: u64, state: &FileState) -> Line {
         }
     }
     let (start, end) = name.shown();
+    let (wide, high) = preview.map_or((0.0, 0.0), |(w, h)| preview_size(w, h));
     Line {
-        kind: "file".into(),
+        kind: if preview.is_some() { "picture" } else { "file" }.into(),
+        wide,
+        high,
         label: name.as_str().into(),
         file: start.into(),
         file_end: end.into(),
@@ -310,10 +320,96 @@ pub fn offered(offer: &Offer) -> Line {
         note: offer.problem.map_or("", file_problem).into(),
         offer: true,
         answered: offer.answered,
-        // Destination failures that permit retrying in another directory.
-        elsewhere: matches!(offer.problem, Some(FileProblem::Folder | FileProblem::Full)),
+        elsewhere: offer.problem.is_some_and(elsewhere),
+        view: previewable(&offer.name, offer.size),
         ..Default::default()
     }
+}
+
+/// Largest preview at 100% scale. The decoder's limit is twice that, which
+/// keeps it sharp on a screen with 200% scale.
+const PREVIEW: (f32, f32) = (MAX_WIDTH as f32 / 2.0, MAX_HEIGHT as f32 / 2.0);
+
+/// Keep a flat or narrow picture large enough to point at.
+const LEAST: f32 = 24.0;
+
+/// Reserve the space of a retained picture before its pixels arrive, so the
+/// conversation doesn't move.
+fn preview_size(width: u32, height: u32) -> (f32, f32) {
+    let (width, height) = (width.max(1) as f32, height.max(1) as f32);
+    let scale = (PREVIEW.0 / width).min(PREVIEW.1 / height).min(1.0);
+    let side = |length: f32| (length * scale).round().max(LEAST);
+    (side(width), side(height))
+}
+
+/// Add what this session knows about retained files: a picture that can't be
+/// shown becomes a file again, and a copy reports its outcome.
+pub fn kept(lines: &mut [Line], chat: ChatId, previews: &Previews) {
+    for line in lines.iter_mut().filter(|l| l.kind == "picture") {
+        let Ok(row) = line.id.parse().map(RowId) else {
+            continue;
+        };
+        line.kept = true;
+        if previews.failed(row) {
+            line.kind = "file".into();
+            line.note = file_problem(FileProblem::Preview).into();
+        }
+        match previews.exporting(chat, row) {
+            Some(Export::Running) => line.answered = true,
+            Some(Export::Saved(name)) => {
+                line.note = format!("Saved as {name}").into();
+                line.calm = true;
+            }
+            Some(Export::Failed(why)) => {
+                line.note = file_problem(*why).into();
+                line.elsewhere = elsewhere(*why);
+            }
+            None => {}
+        }
+    }
+}
+
+/// Destination failures that permit retrying in another directory.
+fn elsewhere(why: FileProblem) -> bool {
+    matches!(why, FileProblem::Folder | FileProblem::Full)
+}
+
+/// One frame of a retained picture, or an empty image until it arrives.
+pub fn shown(previews: &Previews, id: &str, at: i32) -> Shown {
+    let row = id.parse().map(RowId).ok();
+    let Some(kept) = row.and_then(|row| previews.shown(row)) else {
+        return Shown::default();
+    };
+    let count = kept.frames.len();
+    let at = usize::try_from(at).ok().filter(|at| *at < count);
+    let at = at.unwrap_or_default();
+    let frame = &kept.frames[at];
+    let delay = if count > 1 { frame.delay_ms } else { 0 };
+    Shown {
+        image: frame.image.clone(),
+        moves: kept.moves,
+        delay: delay as i32,
+        next: ((at + 1) % count) as i32,
+    }
+}
+
+/// Explain when the system cannot run the isolated picture decoder.
+pub fn unviewable(supported: bool) -> &'static str {
+    if supported {
+        ""
+    } else if cfg!(target_os = "macos") {
+        "Picture previews need macOS 14.4 or later."
+    } else {
+        "Picture previews are unavailable on this system."
+    }
+}
+
+/// Download choices in the order of the settings page.
+pub const DOWNLOADS: [Downloads; 3] = [Downloads::Never, Downloads::Images, Downloads::All];
+
+pub fn media_not_saved(problem: ProfileProblem) -> String {
+    let why = profile_problem(problem);
+    format!("Your choice isn't saved, so nothing downloads automatically. {why}")
 }
 
 /// Split the attachment name for display and prioritize validation errors over size.
@@ -351,6 +447,8 @@ fn bytes(size: u64, whole: u64) -> String {
 fn transfer_outcome(problem: FileProblem) -> &'static str {
     match problem {
         FileProblem::NotConnected => "The connection ended.",
+        // Nothing was kept, so the friend has to offer the file again.
+        FileProblem::Preview => "The picture can't be shown. If it's sent again, you can save it.",
         other => file_problem(other),
     }
 }
@@ -366,9 +464,11 @@ fn file_problem(problem: FileProblem) -> &'static str {
         FileProblem::Read => "The file can't be read, or it has changed.",
         FileProblem::Folder => "It can't be saved in this folder.",
         FileProblem::Full => "The disk is full.",
+        FileProblem::PictureStorage => "Picture storage is full. You can still save this file.",
         FileProblem::Write => "The file couldn't be saved.",
         FileProblem::Leftover => "An unfinished file is still in your folder.",
         FileProblem::History => "The chat couldn't be saved.",
+        FileProblem::Preview => "The picture can't be shown.",
     }
 }
 
@@ -377,7 +477,7 @@ pub fn roll(lines: &mut [Line], me: &str, friend: &str, compact: bool) {
     // A day separator or an unreadable row breaks the sender group.
     let mut last = None;
     for (i, line) in lines.iter_mut().enumerate() {
-        if line.kind != "text" && line.kind != "file" {
+        if line.kind == "day" || line.kind == "lost" {
             last = None;
             line.space = if i == 0 { 6.0 } else { 12.0 };
             continue;
@@ -1125,7 +1225,8 @@ pub fn grouped(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::calls::Calls;
-    use crate::link::{Ask, CallState, Playing, Request, RequestId, RowId, Tell, Ticket, Voice};
+    use crate::link::{Ask, CallState, Playing, Request, RequestId, Tell, Ticket, Voice};
+    use crate::media::Need;
 
     const NOW: i64 = 1_798_145_400;
 
@@ -1219,6 +1320,123 @@ mod tests {
             assert_eq!((item.muted, item.deaf), (voice.muted, voice.deaf), "{case}");
             assert_eq!(item.stage, "on", "it stays a call that I can end, {case}");
         }
+    }
+
+    const NEED: Need = Need {
+        play: true,
+        width: 320,
+    };
+
+    /// A retained picture as the worker reports it, in the first conversation.
+    fn retained(width: u32, height: u32) -> Vec<Line> {
+        let name = FileName::new("coast.jpg").unwrap();
+        let state = FileState::Retained { width, height };
+        let mut line = file(false, &name, 1_400_000, &state);
+        line.id = "7".into();
+        vec![line]
+    }
+
+    #[test]
+    fn a_retained_picture_reserves_its_final_space() {
+        for (decoded, shown) in [
+            ((640, 480), (320.0, 240.0)),
+            ((100, 50), (100.0, 50.0)),
+            ((320, 480), (160.0, 240.0)),
+            ((640, 1), (320.0, LEAST)),
+            ((0, 0), (LEAST, LEAST)),
+            ((u32::MAX, u32::MAX), (240.0, 240.0)),
+            ((1, u32::MAX), (LEAST, 240.0)),
+        ] {
+            let line = &retained(decoded.0, decoded.1)[0];
+            assert_eq!((line.wide, line.high), shown, "{decoded:?}");
+            assert_eq!(line.kind, "picture");
+        }
+    }
+
+    #[test]
+    fn a_picture_that_fails_stays_a_file_that_can_be_saved() {
+        let (chat, row) = (ChatId(1), RowId(7));
+        let mut previews = Previews::default();
+        previews.open(Some(chat));
+        let line = |previews: &Previews| {
+            let mut lines = retained(64, 64);
+            kept(&mut lines, chat, previews);
+            lines.remove(0)
+        };
+        assert!(line(&previews).kind == "picture" && line(&previews).kept);
+        previews.want(chat, row, NEED, std::time::Instant::now());
+        previews.next(std::time::Instant::now());
+        previews.hear(chat, row, Err(FileProblem::Preview));
+        let failed = line(&previews);
+        assert!(failed.kind == "file" && failed.kept && !failed.calm);
+        assert_eq!(failed.note, "The picture can't be shown.");
+        previews.export(chat, row);
+        assert!(line(&previews).answered, "one copy at a time");
+        previews.exported(chat, row, Err(FileProblem::Full));
+        let full = line(&previews);
+        assert!(full.elsewhere && !full.answered && !full.calm);
+        previews.exported(chat, row, Ok("coast (2).jpg".into()));
+        let saved = line(&previews);
+        assert!(saved.calm && !saved.elsewhere);
+        assert_eq!(saved.note, "Saved as coast (2).jpg");
+    }
+
+    #[test]
+    fn a_row_shows_the_frame_it_asks_for() {
+        let (chat, row) = (ChatId(1), RowId(7));
+        let mut previews = Previews::default();
+        previews.open(Some(chat));
+        assert_eq!(shown(&previews, "7", 0), Shown::default());
+        let frame = |delay_ms| crate::link::PictureFrame {
+            delay_ms,
+            rgba: vec![0; 4],
+        };
+        let picture = |delays: &[u32]| crate::link::Picture {
+            width: 1,
+            height: 1,
+            frames: delays.iter().copied().map(frame).collect(),
+        };
+        previews.want(chat, row, NEED, std::time::Instant::now());
+        previews.next(std::time::Instant::now());
+        previews.hear(chat, row, Ok(picture(&[20, 30, 40])));
+        let seen = |at| {
+            let shown = shown(&previews, "7", at);
+            (shown.moves, shown.delay, shown.next)
+        };
+        assert_eq!(
+            [0, 1, 2].map(seen),
+            [(true, 20, 1), (true, 30, 2), (true, 40, 0)]
+        );
+        assert_eq!([3, -1].map(seen), [(true, 20, 1); 2], "never out of range");
+        assert_eq!(shown(&previews, "x", 0), Shown::default());
+        // Without the other frames there is nothing to play.
+        previews.want(
+            chat,
+            row,
+            Need {
+                play: false,
+                ..NEED
+            },
+            std::time::Instant::now(),
+        );
+        let stopped = shown(&previews, "7", 2);
+        assert_eq!((stopped.moves, stopped.delay, stopped.next), (true, 0, 0));
+    }
+
+    #[test]
+    fn only_pictures_can_be_viewed_before_saving() {
+        let offer = |name: &str, size| {
+            let mut talks = Talks::default();
+            talks.hear(Tell::FileOffer {
+                chat: ChatId(1),
+                offer: crate::link::OfferId(1),
+                name: FileName::new(name).unwrap(),
+                size,
+            });
+            offered(talks.talk(ChatId(1)).offer.as_ref().unwrap())
+        };
+        assert!(offer("coast.JPG", 5).view && offer("ball.gif", 5).view);
+        assert!(!offer("notes.txt", 5).view && !offer("coast.jpg", 100_000_000).view);
     }
 
     #[test]
