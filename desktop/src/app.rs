@@ -885,10 +885,7 @@ impl App {
         let can_go_back = chat.is_some() || !matches!(self.page, Page::Talk | Page::Add);
         for talk in self.talks() {
             talk.set_page(page.into());
-            talk.set_id(
-                self.current
-                    .map_or("".into(), |c| format!("c{}", c.0).into()),
-            );
+            talk.set_id(self.current.map_or("".into(), |c| view::chat_id(c).into()));
             talk.set_initial(view::initial(&name).into());
             talk.set_name(name.as_str().into());
             talk.set_state(state.into());
@@ -1093,7 +1090,9 @@ impl App {
         let what = |c: &CallItem| (c.id.clone(), c.stage.clone());
         if item.as_ref().map(what) != old.as_ref().map(what) {
             // Discard the tooltip when its control disappears.
-            Tip::get(&self.main).set_text("".into());
+            for tip in [Tip::get(&self.main), Tip::get(&self.chat)] {
+                tip.set_text("".into());
+            }
         }
         match item {
             // Recreate controls so a pending click cannot target the next call.

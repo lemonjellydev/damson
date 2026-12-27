@@ -116,13 +116,16 @@ export global Skin {
 export struct CallItem {
     // The worker and UI distinguish calls by direction and sequence.
     id: string,
+    // Conversation of the call, as in `Talk.id`.
+    chat: string,
     name: string,
     initial: string,
     state: string,
     // "calling", "asks", "starting", "on", "ending" or "over"
     stage: string,
     doing: string,
-    // Dim the status text independently of mute and deafen.
+    // Emphasize the status text of a device problem or a finished call,
+    // independently of mute and deafen.
     silent: bool,
     // Answer, decline and redial wait for the control activation delay.
     ready: bool,
@@ -140,6 +143,8 @@ export global Call {
     in property <bool> here;
     // An incoming call has its own pop-up instead of the strip.
     out property <bool> asks: now.length > 0 && now[0].stage == "asks";
+    // The open conversation shows its call above the messages.
+    out property <bool> panel: now.length > 0 && !asks && now[0].chat == Talk.id && Talk.page == "talk";
     // Dispatch the action with the ID of the call that rendered it.
     callback do(string, string);
 }

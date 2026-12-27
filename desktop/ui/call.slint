@@ -1,6 +1,6 @@
 // Presents a call in the window that shows it.
-import { Call, Skin } from "shared.slint";
-import { Label, Portrait, TextButton } from "parts.slint";
+import { Call, CallItem, Mine, Person, Skin, Talk } from "shared.slint";
+import { GlyphButton, Label, Portrait, TextButton } from "parts.slint";
 
 // Pop-up for an unanswered call. It never takes the keyboard focus, so typing
 // cannot answer or decline, and the rest of the window stays usable.
@@ -35,5 +35,99 @@ export component IncomingCall inherits Rectangle {
                 }
             }
         }
+    }
+}
+
+component MuteButton inherits GlyphButton {
+    in property <CallItem> call;
+    glyph: "mic";
+    label: call.muted ? "Unmute" : "Mute";
+    struck: call.muted || call.deaf;
+    faded: call.deaf;
+    clicked => { Call.do(call.id, "Mute"); }
+}
+
+component DeafenButton inherits GlyphButton {
+    in property <CallItem> call;
+    glyph: "headset";
+    label: call.deaf ? "Undeafen" : "Deafen";
+    struck: call.deaf;
+    clicked => { Call.do(call.id, "Deafen"); }
+}
+
+component HangUpButton inherits GlyphButton {
+    in property <CallItem> call;
+    glyph: "hangup";
+    label: call.stage == "calling" ? "Cancel" : "Hang Up";
+    ink: Skin.stop;
+    clicked => { Call.do(call.id, "End"); }
+}
+
+component CloseButton inherits GlyphButton {
+    in property <CallItem> call;
+    glyph: "close";
+    label: "Close";
+    clicked => { Call.do(call.id, "Close"); }
+}
+
+// Mute and deafen during a call, and redial after it.
+export component SoundButtons inherits HorizontalLayout {
+    in property <CallItem> call;
+    width: self.preferred-width; height: 28px;
+    if call.stage == "on": MuteButton { call: call; above: true; }
+    if call.stage == "on": DeafenButton { call: call; above: true; }
+    if call.stage == "over": GlyphButton { above: true; glyph: "phone"; label: "Call Again"; faded: !call.ready || !call.again; clicked => { Call.do(call.id, "Call Again"); } }
+}
+
+// Hang up during a call, and dismiss its result after it.
+export component EndButtons inherits HorizontalLayout {
+    in property <CallItem> call;
+    width: self.preferred-width; height: 28px;
+    if call.stage == "calling" || call.stage == "starting" || call.stage == "on": HangUpButton { call: call; above: true; }
+    if call.stage == "over": CloseButton { call: call; above: true; }
+}
+
+// The participants and the call controls above the messages of the open chat.
+// The height decides between one row and large pictures. The heading already has
+// the friend and the button for another call, so a finished call shows neither.
+export component CallPanel inherits Rectangle {
+    in property <CallItem> call;
+    private property <bool> over: call.stage == "over";
+    private property <bool> tall: root.height > 100px;
+    private property <length> face: root.tall ? 64px : 36px;
+    private property <length> step: root.tall ? 96px : 41px;
+    private property <length> from: root.tall ? round((root.width - root.step - root.face) / 2px) * 1px : 21px;
+    background: Skin.page;
+    accessible-role: groupbox;
+    accessible-label: call.name + ": " + call.doing;
+    Rectangle { y: parent.height - 1px; height: 1px; background: Skin.line; }
+    if !root.over: friend := TouchArea {
+        x: root.from; y: root.tall ? 14px : 6px; width: root.face; height: root.face;
+        mouse-cursor: pointer;
+        clicked => { Person.show(Talk.id, self.absolute-position.x, self.absolute-position.y + self.height + 6px); }
+        accessible-role: button;
+        accessible-label: call.name + ", Profile";
+        accessible-action-default => { self.clicked(); }
+        Portrait { width: root.face; height: root.face; initial: call.initial; state: call.state; }
+    }
+    if !root.over: Portrait { x: root.from + root.step; y: root.tall ? 14px : 6px; width: root.face; height: root.face; initial: Mine.initial; state: Mine.standing == "Online" ? "online" : "offline"; }
+    if root.tall: Label { x: root.from - 14px; y: 82px; width: root.face + 28px; height: 16px; text: call.name; font-weight: 700; horizontal-alignment: center; overflow: elide; }
+    if root.tall: Label { x: root.from + root.step - 14px; y: 82px; width: root.face + 28px; height: 16px; text: Mine.name; font-weight: 700; horizontal-alignment: center; overflow: elide; }
+    Label {
+        x: root.tall ? 12px : root.over ? 21px : root.from + root.step + root.face + 10px;
+        y: root.tall ? 101px : round((parent.height - self.height) / 2px) * 1px - 1px;
+        width: max(0px, root.tall ? root.width - 24px : controls.x - self.x - 6px); height: 15px;
+        text: call.doing; color: call.silent ? Skin.text : Skin.dim;
+        horizontal-alignment: root.tall ? center : left; overflow: elide;
+    }
+    controls := HorizontalLayout {
+        x: root.tall ? round((root.width - self.width) / 2px) * 1px : root.width - self.width - 8px;
+        y: root.tall ? 122px : round((parent.height - self.height) / 2px) * 1px;
+        width: self.preferred-width; height: root.tall ? 30px : 28px;
+        spacing: root.tall ? 6px : 0px;
+        if call.stage == "on": MuteButton { call: call; framed: root.tall; width: root.tall ? 44px : 28px; height: parent.height; }
+        if call.stage == "on": DeafenButton { call: call; framed: root.tall; width: root.tall ? 44px : 28px; height: parent.height; }
+        if call.stage == "calling" || call.stage == "starting" || call.stage == "on": HangUpButton { call: call; framed: root.tall; width: root.tall ? 44px : 28px; height: parent.height; }
+        if root.over: CloseButton { call: call; }
     }
 }

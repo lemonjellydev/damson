@@ -5,7 +5,7 @@ import "../fonts/Scada-Bold.ttf";
 import { About, Art, Bell, Call, CallItem, ChatItem, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, Skin, Start, Talk, Tip, UnfinishedItem } from "shared.slint";
 import { Band, Field, GlyphButton, Label, MenuLayer, Portrait, ThinBar } from "parts.slint";
 import { BellButton, BellLayer } from "bell.slint";
-import { IncomingCall } from "call.slint";
+import { EndButtons, IncomingCall, SoundButtons } from "call.slint";
 import { Pane } from "chat.slint";
 import { PersonLayer } from "person.slint";
 import { Parts, StartPage } from "pages.slint";
@@ -143,8 +143,9 @@ component Finder inherits HorizontalLayout {
     GlyphButton { glyph: "add"; label: "Add Friend"; on: Talk.page == "add"; clicked => { root.add(); } }
 }
 
-// Keep the call accessible across page changes. Replacing the call also replaces
-// its controls so a pointer release cannot activate a different call.
+// Keep the call accessible while its conversation is not open in this window.
+// Replacing the call also replaces its controls so a pointer release cannot
+// activate a different call.
 component CallStrip inherits Rectangle {
     in property <CallItem> call;
     in property <bool> narrow;
@@ -166,21 +167,16 @@ component CallStrip inherits Rectangle {
     }
     Portrait { x: root.narrow ? round((parent.width - 36px) / 2px) * 1px : 11px; y: 6px; width: 36px; height: 36px; initial: call.initial; state: call.state; }
     if !root.narrow: Label { x: 57px; y: 7px; height: 19px; width: start.x - 61px; text: call.name; color: Skin.text; font-size: 15px; font-weight: 700; overflow: elide; }
-    if !root.narrow: Label { x: 57px; y: 25px; height: 14px; width: start.x - 61px; text: call.doing; font-size: 11px; color: call.silent ? Skin.dim : Skin.play; overflow: elide; }
-    start := HorizontalLayout {
+    if !root.narrow: Label { x: 57px; y: 25px; height: 14px; width: start.x - 61px; text: call.doing; font-size: 11px; color: call.silent ? Skin.text : Skin.dim; overflow: elide; }
+    start := SoundButtons {
+        call: call;
         x: !root.narrow ? stop.x - self.width : root.two-rows ? round((parent.width - self.width) / 2px) * 1px : stop.x - self.width;
         y: root.narrow ? 46px : 10px;
-        width: self.preferred-width; height: 28px;
-        if call.stage == "on": GlyphButton { above: true; glyph: "mic"; label: call.muted ? "Unmute" : "Mute"; struck: call.muted || call.deaf; faded: call.deaf; clicked => { root.do("Mute"); } }
-        if call.stage == "on": GlyphButton { above: true; glyph: "headset"; label: call.deaf ? "Undeafen" : "Deafen"; struck: call.deaf; clicked => { root.do("Deafen"); } }
-        if call.stage == "over": GlyphButton { above: true; glyph: "phone"; label: "Call Again"; faded: !call.ready || !call.again; clicked => { root.do("Call Again"); } }
     }
-    stop := HorizontalLayout {
+    stop := EndButtons {
+        call: call;
         x: !root.narrow ? parent.width - self.width - 6px : root.two-rows ? round((parent.width - self.width) / 2px) * 1px : round((parent.width - self.width + start.width) / 2px) * 1px;
         y: root.two-rows ? 74px : start.y;
-        width: self.preferred-width; height: 28px;
-        if call.stage == "calling" || call.stage == "starting" || call.stage == "on": GlyphButton { above: true; glyph: "hangup"; label: call.stage == "calling" ? "Cancel" : "Hang Up"; ink: Skin.stop; clicked => { root.do("End"); } }
-        if call.stage == "over": GlyphButton { above: true; glyph: "close"; label: "Close"; clicked => { root.do("Close"); } }
     }
 }
 
@@ -264,7 +260,8 @@ export component MainWindow inherits Window {
     callback settings();
     // Extent retained by the contact list after detaching the conversation, including the frame.
     out property <length> keep: root.layout == 2 ? 133px + root.call : root.wide;
-    out property <length> call: Call.now.length == 0 || Call.asks ? 0px : !root.narrow || root.layout == 2 ? 48px : Call.now[0].stage == "on" ? 108px : 80px;
+    out property <length> call: Call.panel && root.joined ? 0px : root.strip;
+    private property <length> strip: Call.now.length == 0 || Call.asks ? 0px : !root.narrow || root.layout == 2 ? 48px : Call.now[0].stage == "on" ? 108px : 80px;
     private property <length> block: root.width < 600px ? 190px : 250px;
     callback sort(string);
     callback friend(string, string);
@@ -298,7 +295,8 @@ export component MainWindow inherits Window {
     // Beside or below the list, the chat keeps the room it has in its own window
     // at the minimum size of `ChatWindow`. Smaller pages hide their buttons.
     min-width: !root.joined ? 220px : root.layout == 2 ? 280px : 340px;
-    min-height: (!root.joined ? 134px : root.layout == 2 ? 344px : 240px) + root.call;
+    // Reserve the strip during the whole call so another chat can't resize the window.
+    min-height: (!root.joined ? 134px : root.layout == 2 ? 344px : 240px) + root.strip;
     default-font-family: "Scada";
     default-font-size: 12px;
 
@@ -346,7 +344,7 @@ export component MainWindow inherits Window {
             for call in Call.now: Rectangle {
                 x: 0px; y: root.layout == 2 ? 104px : parent.height - me.height - root.call;
                 width: parent.width; height: root.call;
-                if call.stage != "asks": CallStrip { call: call; narrow: root.narrow && root.layout == 1; }
+                if root.call > 0px: CallStrip { call: call; narrow: root.narrow && root.layout == 1; }
             }
             me := Me {
                 x: root.layout == 2 ? parent.width - self.width : 0px; y: root.layout == 2 ? 2px : parent.height - self.height;

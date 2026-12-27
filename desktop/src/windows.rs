@@ -113,14 +113,14 @@ impl App {
         if more == 0.0 || self.place == Place::Inside || self.side() != Side::Below {
             return;
         }
-        let more = (more * window.scale_factor()).round() as i32;
-        let now = rect(window);
-        let to = Rect {
-            y: now.y - more,
-            h: now.h + more,
-            ..now
-        };
-        place(window, self.screen().map_or(to, |s| dock::on_screen(to, s)));
+        place(window, self.raised(rect(window), more));
+    }
+
+    /// Add logical pixels at the top of a horizontal list, within the screen.
+    fn raised(&self, list: Rect, more: f32) -> Rect {
+        let more = (more * self.main.window().scale_factor()).round() as i32;
+        let list = dock::grow_up(list, more);
+        self.screen().map_or(list, |s| dock::on_screen(list, s))
     }
 
     fn screen(&self) -> Option<Rect> {
@@ -153,12 +153,19 @@ impl App {
         }
         let scale = self.main.window().scale_factor();
         let whole = rect(self.main.window());
-        let (list, mut chat) = dock::split(whole, self.keep(), self.side());
+        let (mut list, mut chat) = dock::split(whole, self.keep(), self.side());
         chat.w = chat.w.max((MIN_CHAT * scale) as i32);
         self.keep_draft();
         self.chat_size = (chat.w as f32 / scale, chat.h as f32 / scale);
+        let strip = self.main.get_call();
         self.place = Place::Outside;
         self.show_talk();
+        if self.side() == Side::Below {
+            // The detached list shows the current call as well. Without room
+            // above, move the chat instead of covering its title bar.
+            list = self.raised(list, self.main.get_call() - strip);
+            chat.y = chat.y.max(list.bottom());
+        }
         // Position the detached window before showing it to prevent a visible jump.
         let window = self.chat.window();
         window.set_size(PhysicalSize::new(chat.w as u32, chat.h as u32));
@@ -188,15 +195,21 @@ impl App {
             h: (self.chat_size.1 * scale).round() as i32,
             ..Rect::default()
         };
-        let whole = dock::join(self.list_part(), chat, self.side());
-        let whole = match self.screen() {
-            Some(screen) => dock::on_screen(whole, screen),
-            None => whole,
-        };
+        let (mut list, strip) = (self.list_part(), self.main.get_call());
         self.place = Place::Inside;
         self.snapped = false;
         Question::get(&self.chat).set_open(false);
         self.show_talk();
+        if self.side() == Side::Below {
+            // The open conversation can take over the call from the list.
+            let more = (self.main.get_call() - strip) * scale;
+            list = dock::grow_up(list, more.round() as i32);
+        }
+        let whole = dock::join(list, chat, self.side());
+        let whole = match self.screen() {
+            Some(screen) => dock::on_screen(whole, screen),
+            None => whole,
+        };
         place(self.main.window(), whole);
         later(HANDOVER, |app| {
             if app.place == Place::Inside {

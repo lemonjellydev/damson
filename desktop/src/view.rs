@@ -5,9 +5,10 @@
 use crate::calls::{Call, Stage};
 use crate::clock::Moment;
 use crate::link::{
-    Answered, Body, Bond, CallEnd, CallId, CallPhase, Chat, CodeProblem, Connection, Delivery,
-    Device, FileName, FileProblem, FileState, ManageProblem, Management, Presence, Problem,
-    ProfileProblem, Request, RequestMatch, Resume, Route, Row, Unfinished, match_start, same_name,
+    Answered, Body, Bond, CallEnd, CallId, CallPhase, Chat, ChatId, CodeProblem, Connection,
+    Delivery, Device, FileName, FileProblem, FileState, ManageProblem, Management, Presence,
+    Problem, ProfileProblem, Request, RequestMatch, Resume, Route, Row, Unfinished, match_start,
+    same_name,
 };
 use crate::talks::{Compared, Finding, Joining, Offer, Parcel, Search, Talk, Talks, Trouble};
 use crate::{CallItem, ChatItem, Hit, Line, UnfinishedItem};
@@ -86,7 +87,7 @@ pub fn initial(name: &str) -> String {
 
 fn row(chat: &Chat) -> ChatItem {
     ChatItem {
-        id: format!("c{}", chat.id.0).into(),
+        id: chat_id(chat.id).into(),
         name: chat.name.as_str().into(),
         initial: initial(&chat.name).into(),
         bond: bond(chat).into(),
@@ -652,6 +653,10 @@ pub fn ready(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) -> 
         && (talk.parcel.is_none() || reachable(broken, connection, chat, talk))
 }
 
+pub fn chat_id(id: ChatId) -> String {
+    format!("c{}", id.0)
+}
+
 /// Encode both direction and sequence so simultaneous call IDs remain distinct.
 pub fn call_id(id: CallId) -> String {
     match id {
@@ -733,6 +738,7 @@ pub fn call(call: &Call, chat: &Chat, again: bool) -> CallItem {
     let voice = call.voice();
     CallItem {
         id: call_id(call.id).into(),
+        chat: chat_id(chat.id).into(),
         name: chat.name.as_str().into(),
         initial: initial(&chat.name).into(),
         state: state(chat).into(),
@@ -1024,7 +1030,7 @@ pub fn grouped(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::calls::Calls;
-    use crate::link::{Ask, CallState, ChatId, Playing, Request, RequestId, RowId, Tell, Voice};
+    use crate::link::{Ask, CallState, Playing, Request, RequestId, RowId, Tell, Ticket, Voice};
 
     const NOW: i64 = 1_798_145_400;
 
@@ -1118,6 +1124,16 @@ mod tests {
             assert_eq!((item.muted, item.deaf), (voice.muted, voice.deaf), "{case}");
             assert_eq!(item.stage, "on", "it stays a call that I can end, {case}");
         }
+    }
+
+    /// The open conversation finds its call by comparing the two.
+    #[test]
+    fn a_call_names_its_conversation_like_the_list() {
+        let mut calls = Calls::default();
+        calls.start(CallId::Mine(Ticket(9)), ChatId(1));
+        let friend = chat(1, "Juno", Presence::Online, None);
+        assert_eq!(strip(&calls).chat, row(&friend).id);
+        assert_ne!(strip(&calls).chat, strip(&calls).id);
     }
 
     #[test]

@@ -1,8 +1,9 @@
 // Renders conversation history, transfer actions and the draft editor.
 // Scroll and focus state belong to the window hosting the conversation.
 import { ListView } from "std-widgets.slint";
-import { Bell, Line, Lookup, Menu, Mine, Person, Question, Skin, Talk, Tip } from "shared.slint";
+import { Bell, Call, Line, Lookup, Menu, Mine, Person, Question, Skin, Talk, Tip } from "shared.slint";
 import { Glyph, GlyphButton, Label, Portrait, TextButton, ThinBar } from "parts.slint";
+import { CallPanel } from "call.slint";
 import { Head, Well } from "head.slint";
 import { AddPage, RequestPage, SearchPage, SettingsPage } from "pages.slint";
 
@@ -184,7 +185,16 @@ component ChatPane inherits Rectangle {
         under-color: Skin.tone(Talk.state);
     }
 
-    Well { x: 0px; y: 48px; height: parent.height - 48px;
+    // Pictures and controls share one row in a low window. A finished call only
+    // leaves its result.
+    private property <length> call: !Call.panel ? 0px : Call.now[0].stage == "over" ? 36px : root.height < 420px ? 48px : 162px;
+    // A new call replaces the controls so a pending click cannot reach it.
+    for call in Call.now: Rectangle {
+        y: 48px; height: root.call;
+        if Call.panel: CallPanel { call: call; }
+    }
+
+    Well { x: 0px; y: 48px + root.call; height: parent.height - self.y;
         Rectangle {
             x: 1px; y: 1px;
             width: parent.width - 2px;

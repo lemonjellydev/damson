@@ -68,6 +68,15 @@ pub fn split(joined: Rect, keep: i32, side: Side) -> (Rect, Rect) {
     }
 }
 
+/// Extend the list away from a chat below it. A negative height takes it back.
+pub fn grow_up(list: Rect, more: i32) -> Rect {
+    Rect {
+        y: list.y - more,
+        h: list.h + more,
+        ..list
+    }
+}
+
 /// Rejoin the windows without moving the contact list.
 pub fn join(list: Rect, chat: Rect, side: Side) -> Rect {
     match side {
@@ -138,6 +147,16 @@ mod tests {
             assert_eq!(join(list, chat, side), WHOLE);
             assert_eq!(snap(list, chat, side, 1.0), Some((0, 0)));
         }
+    }
+
+    /// A detached list shows the current call, a combined window doesn't.
+    #[test]
+    fn a_list_that_grew_for_a_call_still_gives_the_same_window_back() {
+        let (list, chat) = split(WHOLE, 140, Side::Below);
+        let taller = grow_up(list, 48);
+        assert_eq!((taller.h, taller.bottom()), (188, chat.y));
+        assert_eq!(snap(taller, chat, Side::Below, 1.0), Some((0, 0)));
+        assert_eq!(join(grow_up(taller, -48), chat, Side::Below), WHOLE);
     }
 
     #[test]
