@@ -1,7 +1,11 @@
 //! A call belongs only to its authenticated connection. No invitation, sample
 //! or call state goes to disk or to an offline retry queue.
+mod screen;
 use super::{Frame, Role, Session};
+use damson_core::voice::screen::{Screen, View};
 use damson_core::voice::{Packet, Samples};
+pub use screen::PICTURE_INTERVAL;
+use screen::Update;
 use std::io;
 use std::time::{Duration, Instant};
 const LIVE_WAIT: Duration = Duration::from_secs(30);
@@ -143,6 +147,10 @@ pub enum CallEvent {
     NoAnswer(CallId),
     Pulse(CallId, Instant),
     Playback(CallId, Samples),
+    Screen(CallId, Screen),
+    Picture(CallId, View, Vec<u8>),
+    /// The viewer has the whole picture. Time since its first piece was sent.
+    PictureSent(CallId, Duration),
     Ignored,
 }
 impl std::fmt::Debug for CallEvent {
@@ -187,6 +195,7 @@ struct Call {
     deadline: Instant,
     refresh: Instant,
     settings: Controls,
+    sharing: screen::Sharing,
     sent: u32,
     received: u32,
     credit: Duration,
@@ -210,6 +219,7 @@ impl Call {
             deadline: now + LIVE_WAIT,
             refresh: now + REFRESH,
             settings: Controls::default(),
+            sharing: screen::Sharing::default(),
             sent: 0,
             received: 0,
             credit: BURST,
@@ -290,6 +300,11 @@ impl Calls {
             .iter()
             .flatten()
             .any(|c| !c.closing && c.phase != Phase::Ringing)
+    }
+    pub(super) fn bulk(&self) -> crate::Bulk {
+        let live = self.slots.iter().flatten().filter(|c| !c.closing);
+        live.map(|c| c.sharing.bulk())
+            .fold(Default::default(), crate::Bulk::join)
     }
     fn active(&mut self, id: CallId) -> io::Result<&mut Call> {
         self.slots
@@ -410,6 +425,21 @@ impl Calls {
                 }
             }
             P::Audio { sequence, samples } => (c.audio(sequence, samples, now)?, None),
+            P::Screen(_) if c.phase == Phase::Active && (c.closing || now >= c.deadline) => {
+                (Ignored, None)
+            }
+            P::Screen(packet) if c.phase == Phase::Active => {
+                use damson_core::voice::screen::Screen as S;
+                let got = |view| Some(P::Screen(S::Got(view)));
+                match c.sharing.receive(packet, now)? {
+                    Update::Ignored => (Ignored, None),
+                    Update::Control(S::Sound(..)) if c.settings.deafened() => (Ignored, None),
+                    Update::Control(packet) => (Screen(c.token, packet), None),
+                    Update::Piece(view) => (Ignored, got(view)),
+                    Update::Picture(view, bytes) => (Picture(c.token, view, bytes), got(view)),
+                    Update::Sent(took) => (PictureSent(c.token, took), None),
+                }
+            }
             _ => return Err(invalid()),
         };
         Ok(event)
@@ -441,6 +471,9 @@ impl Session {
         packet: Packet,
         until: Instant,
     ) -> io::Result<CallEvent> {
+        if matches!(packet, Packet::Screen(_)) && !self.supports_screen() {
+            return Err(invalid());
+        }
         let (event, response) = self.calls()?.receive(id, packet, Instant::now())?;
         if let Some(reply) = response {
             self.voice_packet(id, reply, until)?;

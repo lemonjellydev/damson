@@ -11,6 +11,7 @@ use crate::link::{
     RowId, Sending, StatusProblem, Tell, Ticket, Unfinished, put, same_name,
 };
 use crate::media::Previews;
+use crate::screens::Screen;
 use damson_core::frame::valid_status;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -546,6 +547,8 @@ pub struct Talks {
     /// Action numbers sent to the worker and not yet answered.
     resumed: Vec<u64>,
     pub calls: Calls,
+    /// Shared with the windows, which read the pixels while they draw.
+    pub screen: Rc<RefCell<Screen>>,
     tickets: u64,
 }
 
@@ -562,6 +565,8 @@ pub struct Change {
     pub media: bool,
     /// The decoder answered, so the next picture can be requested.
     pub pictures: bool,
+    /// The watched screen sent a picture, and whether it can be drawn.
+    pub screen: Option<bool>,
     /// The profile bio or its save result changed.
     pub status: bool,
     pub chats: bool,
@@ -1465,6 +1470,18 @@ impl Talks {
             }
             Tell::CallEnded { call, why } => {
                 change.call = self.calls.hear_end(call, why);
+            }
+            Tell::Sharing { call, state } => {
+                change.call = self.calls.hear_sharing(call, state);
+            }
+            Tell::ScreenFrame {
+                call,
+                share,
+                frame,
+                picture,
+            } => {
+                let mut screen = self.screen.borrow_mut();
+                change.screen = screen.hear((call, share), frame, picture);
             }
             Tell::Answered { request, how } => {
                 let at = self.answering.iter().position(|(r, _)| r.id == request);

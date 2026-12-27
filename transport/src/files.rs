@@ -5,7 +5,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::{Frame, Session};
+use super::{Bulk, Frame, Session, bulk::Pace};
 use aws_lc_rs::{
     digest::{Context, SHA256},
     rand,
@@ -86,6 +86,7 @@ struct Transfer {
     sent: u64,
     written: u64,
     sent_at: Option<Instant>,
+    pace: Pace,
     stopping: bool,
 }
 
@@ -111,6 +112,10 @@ impl Transfer {
         } else {
             0
         }
+    }
+
+    fn unconfirmed(&self) -> u64 {
+        (self.sent - self.written).div_ceil(CHUNK_BYTES as u64)
     }
 
     fn chunk(&mut self, bytes: &[u8]) -> io::Result<()> {
@@ -173,6 +178,7 @@ impl Direction {
             sent: 0,
             written: 0,
             sent_at: None,
+            pace: Pace::default(),
             stopping: false,
         });
         Ok(file)
@@ -195,6 +201,16 @@ pub(super) struct Files {
 }
 
 impl Files {
+    pub(super) fn bulk(&self) -> Bulk {
+        self.outgoing
+            .active
+            .as_ref()
+            .map_or_else(Bulk::default, |t| {
+                let sending = matches!(t.phase, Phase::Streaming(_)) && !t.stopping;
+                Bulk::sender(sending && t.sent < t.size, t.sent_at, &t.pace)
+            })
+    }
+
     fn receive(&mut self, id: u128, packet: Packet) -> io::Result<(FileEvent, Option<Packet>)> {
         if let Packet::Offer { name, size } = packet {
             if self.incoming.active.is_some() || self.incoming.sequence.checked_add(1) != Some(id) {
@@ -232,6 +248,7 @@ impl Files {
             }
             Packet::Progress(written) => {
                 transfer.progress(written)?;
+                transfer.pace.confirmed(Instant::now());
                 FileEvent::Progress { file, written }
             }
             Packet::End(sha256) => {
@@ -323,9 +340,10 @@ impl Session {
         self.send_packet(id, Packet::Accept, until)
     }
 
-    /// Maximum outstanding file chunks while a call uses the connection.
+    /// Maximum unconfirmed chunks of files and pictures during a call.
     pub const CALL_FILE_CHUNKS: u64 = 2;
-    /// Minimum interval between file chunks during a call.
+    /// Interval between chunks of files and pictures during a call. It gets
+    /// shorter on a line that confirms them without delay.
     pub const CALL_FILE_INTERVAL: Duration = Duration::from_millis(40);
 
     /// Reserve bandwidth for a call on a different session. Clearing this flag
@@ -351,10 +369,8 @@ impl Session {
             .as_ref()
             .filter(|t| t.file == file && !t.stopping)
             .filter(|t| {
-                (t.sent - t.written < Self::CALL_FILE_CHUNKS * CHUNK_BYTES as u64
-                    && t.sent_at
-                        .is_none_or(|sent| sent.elapsed() >= Self::CALL_FILE_INTERVAL))
-                    || !limited
+                let now = Instant::now();
+                !limited || self.uplink().admits(t.unconfirmed(), t.sent_at, now)
             })
             .map_or(0, Transfer::allowance)
     }
@@ -371,7 +387,9 @@ impl Session {
         let side = &mut self.files()?.outgoing;
         let transfer = side.local(file)?;
         transfer.chunk(&bytes).map_err(|_| inactive())?;
-        transfer.sent_at = Some(Instant::now());
+        let now = Instant::now();
+        transfer.sent_at = Some(now);
+        transfer.pace.sent(transfer.unconfirmed(), now);
         let id = side.sequence;
         self.send_packet(id, Packet::Chunk(bytes), until)
     }

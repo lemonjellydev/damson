@@ -223,6 +223,8 @@ export component Glyph inherits Rectangle {
         : root.kind == "chat" ? "M2.6 2.5H13.4C14 2.5 14.5 3 14.5 3.6V10C14.5 10.6 14 11.1 13.4 11.1H7.6L4.2 14V11.1H2.6C2 11.1 1.5 10.6 1.5 10V3.6C1.5 3 2 2.5 2.6 2.5Z"
         : root.kind == "me" ? "M11 5A3 3 0 1 1 5 5A3 3 0 1 1 11 5M2.5 14C2.5 11 4.8 9.8 8 9.8C11.2 9.8 13.5 11 13.5 14"
         : root.kind == "keys" ? "M2.5 3.5H13.5C14.1 3.5 14.5 3.9 14.5 4.5V11.5C14.5 12.1 14.1 12.5 13.5 12.5H2.5C1.9 12.5 1.5 12.1 1.5 11.5V4.5C1.5 3.9 1.9 3.5 2.5 3.5M4 6.5H5M7.5 6.5H8.5M11 6.5H12M5 9.7H11"
+        : root.kind == "screen" ? "M1.5 2.8H14.5V11.2H1.5ZM5 13.8H11M8 9V5.2M6.1 6.9L8 5L9.9 6.9"
+        : root.kind == "full" ? "M2 6V2H6M10 2H14V6M14 10V14H10M6 14H2V10"
         : root.kind == "about" ? "M14.5 8A6.5 6.5 0 1 1 1.5 8A6.5 6.5 0 1 1 14.5 8M8 7.4V11.4M8 4.7V5"
         : "";
     }
@@ -263,6 +265,8 @@ export component Field inherits Rectangle {
 
 export component SplitButton inherits Rectangle {
     in property <bool> joined;
+    in property <string> label: root.joined ? "Pop out" : "Join";
+    in property <bool> above;
     callback clicked();
     private property <color> ink: area.has-hover ? Skin.text : Skin.dim;
     width: 26px;
@@ -270,12 +274,12 @@ export component SplitButton inherits Rectangle {
     border-radius: 3px;
     background: area.pressed ? Skin.press : area.has-hover ? Skin.touch : transparent;
     accessible-role: button;
-    accessible-label: root.joined ? "Pop out" : "Join";
+    accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
     area := TouchArea {
         clicked => { Tip.text = ""; root.clicked(); }
         changed has-hover => {
-            if self.has-hover { Tip.show(root.accessible-label, root.absolute-position.x + root.width / 2, root.absolute-position.y + root.height + 7px); }
+            if self.has-hover { Tip.show(root.accessible-label, root.absolute-position.x + root.width / 2, root.absolute-position.y + (root.above ? -28px : root.height + 7px)); }
             else { Tip.text = ""; }
         }
     }

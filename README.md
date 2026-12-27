@@ -134,8 +134,6 @@ Use **View** to open a PNG, JPEG or GIF of up to 12 MiB in the chat.
 Damson checks the picture in a separate process and stores the original
 in the encrypted profile. Right-click a received picture to save a copy
 outside Damson. Outgoing pictures appear as files on the sender's side.
-On macOS, previews require version 14.4 or later. You can still save the
-file if a preview is unavailable.
 
 **Settings** > **Messages** can download pictures from friends without
 asking. This is off until you choose it. Other files always wait for your
@@ -164,6 +162,21 @@ the list of chats.
 **Mute** turns off your microphone. **Deafen** silences both directions and
 remembers your mute setting. A disconnect ends the call.
 Damson does not save call audio or automatically restart a call.
+
+Choose **Share Screen** during a call to share a display or a window.
+The system asks which one. On macOS you can also select system audio in
+the menu each time you share. It may include other apps. **Mute** and
+**Deafen** don't turn it off. The call shows what you share and whether
+your friend is watching. Choose **Stop Sharing** to end it.
+
+A screen that your friend shares appears as a tile in the call. Damson
+doesn't show it until you choose **Watch**. You can watch in the call, in
+a separate window or in full screen. Press **Escape** to leave full
+screen. Pictures pause while nothing on your side shows them.
+
+On macOS, sharing requires macOS 14 or later. Viewing pictures and shared
+screens requires macOS 14.4 or later. You can still save files when a
+preview is unavailable.
 
 When you make or answer a call, Damson slows file transfers to leave
 bandwidth for audio. This also applies to files in other chats.

@@ -6,10 +6,10 @@ use crate::calls::{Call, Stage};
 use crate::clock::Moment;
 use crate::keys::{Action, Chord, Refusal};
 use crate::link::{
-    Answered, Body, Bond, CallEnd, CallId, CallPhase, Chat, ChatId, CodeProblem, Connection,
-    Delivery, Device, Downloads, FileName, FileProblem, FileState, ManageProblem, Management,
-    Presence, Problem, ProfileProblem, Request, RequestMatch, Resume, Route, Row, RowId,
-    StatusProblem, Unfinished, match_start, previewable, same_name,
+    Answered, Body, Bond, CallEnd, CallId, CallPhase, Casting, Chat, ChatId, CodeProblem,
+    Connection, Delivery, Device, Downloads, FileName, FileProblem, FileState, ManageProblem,
+    Management, Presence, Problem, ProfileProblem, Request, RequestMatch, Resume, Route, Row,
+    RowId, StatusProblem, Unfinished, Voice, match_start, previewable, same_name,
 };
 use crate::media::{Export, Previews};
 use crate::picture::{MAX_HEIGHT, MAX_WIDTH};
@@ -393,14 +393,15 @@ pub fn shown(previews: &Previews, id: &str, at: i32) -> Shown {
     }
 }
 
-/// Explain when the system cannot run the isolated picture decoder.
+/// Returns an empty string when the isolated decoder is available.
+/// Only incoming pictures and screen frames require the decoder.
 pub fn unviewable(supported: bool) -> &'static str {
     if supported {
         ""
     } else if cfg!(target_os = "macos") {
-        "Picture previews need macOS 14.4 or later."
+        "Pictures and shared screens need macOS 14.4 or later."
     } else {
-        "Picture previews are unavailable on this system."
+        "Pictures and shared screens can't be shown on this system."
     }
 }
 
@@ -816,6 +817,27 @@ fn talk_key((keys, state): (&Chord, TalkKey)) -> String {
     }
 }
 
+/// What the user shares. The screen of the friend has its own tile instead.
+/// Mute and Deafen don't stop system audio, so the text has to say that it
+/// continues.
+fn sharing(local: Casting, voice: Voice) -> Option<&'static str> {
+    match local {
+        Casting::Off => None,
+        Casting::Choosing => Some("Choose what to share"),
+        Casting::Live { audio: true, .. } if voice.muted || voice.deaf => {
+            Some("System audio still on")
+        }
+        Casting::Live {
+            audio: true,
+            viewer: true,
+        } => Some("Friend is watching, with audio"),
+        Casting::Live { viewer: true, .. } => Some("Friend is watching"),
+        Casting::Live { audio: true, .. } => Some("Sharing with audio"),
+        Casting::Live { .. } => Some("Sharing screen"),
+        Casting::Failed => Some("Couldn't share the screen"),
+    }
+}
+
 /// Derive call controls from the current phase and the contact's redial eligibility.
 /// `talk` is present while push to talk is on.
 pub fn call(call: &Call, chat: &Chat, again: bool, talk: Option<(&Chord, TalkKey)>) -> CallItem {
@@ -858,12 +880,33 @@ pub fn call(call: &Call, chat: &Chat, again: bool, talk: Option<(&Chord, TalkKey
     let open = stage == "on" && wrong.is_none() && !voice.muted && !voice.deaf;
     let talk = talk.filter(|_| open);
     let failed = talk.is_some_and(|(_, state)| state == TalkKey::Failed);
-    let doing = match talk {
-        Some(talk) => talk_key(talk),
-        None => wrong.unwrap_or(doing).into(),
+    let screens = call.sharing();
+    let audio = talk.map(talk_key).or(wrong.map(Into::into));
+    // A fault stays in front, where a narrow strip can't cut it off.
+    let mut parts = [sharing(screens.local, voice).map(String::from), audio];
+    if failed || wrong.is_some() {
+        parts.reverse();
+    }
+    let parts: Vec<_> = parts.into_iter().flatten().collect();
+    let offer = match screens.remote {
+        None => "",
+        Some(_) if screens.watching => "watching",
+        Some(_) if screens.view_failed => "failed",
+        Some(_) => "offered",
+    };
+    let doing = if parts.is_empty() {
+        doing.into()
+    } else {
+        parts.join(" · ")
+    };
+    let brief = if parts.is_empty() && offer == "offered" {
+        "Shares a screen".into()
+    } else {
+        doing.clone()
     };
     let silent = failed
         || wrong.is_some()
+        || screens.local == Casting::Failed
         || matches!(call.stage, Stage::Ending | Stage::Closing | Stage::Over(_));
     CallItem {
         id: call_id(call.id).into(),
@@ -878,6 +921,17 @@ pub fn call(call: &Call, chat: &Chat, again: bool, talk: Option<(&Chord, TalkKey
         again,
         muted: voice.muted,
         deaf: voice.deaf,
+        brief: brief.into(),
+        can_share: screens.available,
+        share: match screens.local {
+            Casting::Off => "",
+            Casting::Choosing | Casting::Live { .. } => "on",
+            Casting::Failed => "failed",
+        }
+        .into(),
+        share_audio: matches!(screens.local, Casting::Live { audio: true, .. }),
+        offer: offer.into(),
+        offer_audio: screens.remote.is_some_and(|o| o.audio),
     }
 }
 
@@ -1225,7 +1279,9 @@ pub fn grouped(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::calls::Calls;
-    use crate::link::{Ask, CallState, Playing, Request, RequestId, Tell, Ticket, Voice};
+    use crate::link::{
+        Ask, CallState, Playing, Request, RequestId, ScreenOffer, Sharing, Tell, Ticket,
+    };
     use crate::media::Need;
 
     const NOW: i64 = 1_798_145_400;
@@ -1468,6 +1524,114 @@ mod tests {
         let mut calls = Calls::default();
         calls.start(CallId::Mine(Ticket(9)), ChatId(1));
         assert_eq!(doing(&calls, TalkKey::Ready).0, "Waiting for an answer");
+    }
+
+    fn sharing(local: Casting, remote: Option<ScreenOffer>) -> Sharing {
+        Sharing {
+            available: true,
+            local,
+            remote,
+            ..Sharing::default()
+        }
+    }
+
+    #[test]
+    fn a_call_says_what_is_shared() {
+        use Casting::{Choosing, Failed, Live, Off};
+        let live = |audio, viewer| Live { audio, viewer };
+        for (local, doing, share, audio) in [
+            (Off, "In a call", "", false),
+            (Choosing, "Choose what to share", "on", false),
+            (live(false, false), "Sharing screen", "on", false),
+            (live(true, false), "Sharing with audio", "on", true),
+            (live(false, true), "Friend is watching", "on", false),
+            (
+                live(true, true),
+                "Friend is watching, with audio",
+                "on",
+                true,
+            ),
+            (Failed, "Couldn't share the screen", "failed", false),
+        ] {
+            let mut calls = talking(OPEN, Device::On, Device::On);
+            calls.hear_sharing(CALL, sharing(local, None));
+            let item = strip(&calls);
+            assert_eq!((item.doing.as_str(), item.brief.as_str()), (doing, doing));
+            assert_eq!((item.share.as_str(), item.share_audio), (share, audio));
+            assert_eq!(item.silent, local == Failed);
+            // Nothing is shared once the call ends, whatever was reported.
+            assert!(calls.end(CALL).is_some());
+            assert_eq!(
+                (strip(&calls).doing.as_str(), strip(&calls).share.as_str()),
+                ("Ending", "")
+            );
+        }
+    }
+
+    #[test]
+    fn shared_system_audio_stays_visible_after_mute_and_deafen() {
+        for voice in [MUTED, DEAF] {
+            for (audio, viewer, doing) in [
+                (true, false, "System audio still on"),
+                (true, true, "System audio still on"),
+                (false, false, "Sharing screen"),
+                (false, true, "Friend is watching"),
+            ] {
+                let mut calls = talking(voice, Device::Off, Device::On);
+                calls.hear_sharing(CALL, sharing(Casting::Live { audio, viewer }, None));
+                assert_eq!(strip(&calls).doing.as_str(), doing, "{voice:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn faults_come_before_sharing_and_push_to_talk_after_it() {
+        let live = Casting::Live {
+            audio: false,
+            viewer: false,
+        };
+        let keys = Chord::new(0, "F8");
+        for (mic, state, text) in [
+            (
+                Device::On,
+                TalkKey::Ready,
+                "Sharing screen · Hold F8 to talk",
+            ),
+            (
+                Device::On,
+                TalkKey::Failed,
+                "Key unavailable · Sharing screen",
+            ),
+            (
+                Device::Stuck,
+                TalkKey::Ready,
+                "Mic may be on · Sharing screen",
+            ),
+        ] {
+            let mut calls = talking(OPEN, mic, Device::On);
+            calls.hear_sharing(CALL, sharing(live, None));
+            let chat = chat(1, "Juno", Presence::Online, None);
+            let item = super::call(&calls.now.unwrap(), &chat, true, Some((&keys, state)));
+            assert_eq!(item.doing, text);
+        }
+    }
+
+    #[test]
+    fn only_the_strip_mentions_an_offered_screen() {
+        let offer = Some(ScreenOffer { id: 4, audio: true });
+        let mut calls = talking(OPEN, Device::On, Device::On);
+        let mut hear = |change: fn(&mut Sharing)| {
+            let mut state = sharing(Casting::Off, offer);
+            change(&mut state);
+            calls.hear_sharing(CALL, state);
+            let item = strip(&calls);
+            assert!(item.offer_audio && item.doing == "In a call");
+            (item.offer.to_string(), item.brief.to_string())
+        };
+        let said = |offer: &str, brief: &str| (offer.to_owned(), brief.to_owned());
+        assert_eq!(hear(|_| ()), said("offered", "Shares a screen"));
+        assert_eq!(hear(|s| s.watching = true), said("watching", "In a call"));
+        assert_eq!(hear(|s| s.view_failed = true), said("failed", "In a call"));
     }
 
     /// The open conversation finds its call by comparing the two.

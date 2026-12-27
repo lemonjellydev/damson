@@ -1,4 +1,4 @@
-//! Initializes the Slint event loop and binds both windows to a single profile worker.
+//! Initializes the Slint event loop and binds the windows to a single profile worker.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
@@ -14,6 +14,7 @@ mod media;
 #[path = "../preview/src/lib.rs"]
 pub mod picture;
 mod runtime;
+mod screens;
 use runtime::routing;
 #[cfg(test)]
 mod scrolling;
@@ -179,11 +180,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // Keep small text rendering consistent across both windows.
         .renderer_name("software".into());
     selector.select()?;
-    let (main, chat) = (MainWindow::new()?, ChatWindow::new()?);
+    let (main, chat, screen) = (MainWindow::new()?, ChatWindow::new()?, ScreenWindow::new()?);
     let (list, lines) = (Rc::default(), Rc::default());
     main.set_chats(ModelRc::from(Rc::clone(&list)));
     connect_art(Art::get(&main));
     connect_art(Art::get(&chat));
+    connect_art(Art::get(&screen));
     connect_talk(Talk::get(&main), &lines);
     connect_talk(Talk::get(&chat), &lines);
     connect_invite(Invite::get(&main), links.is_some());
@@ -205,12 +207,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     fill_about(About::get(&chat));
     connect_band!(main, Which::Main);
     connect_band!(chat, Which::Chat);
-    for call in [Call::get(&main), Call::get(&chat)] {
+    connect_band!(screen, Which::Screen);
+    for call in [Call::get(&main), Call::get(&chat), Call::get(&screen)] {
         call.on_do(|id, what| soon(move |app| app.call_button(&id, &what)));
+        call.set_system_audio(screens::SYSTEM_AUDIO);
+        call.on_share(|id, audio| soon(move |app| app.share_screen(&id, audio)));
+        call.on_watch(|id, to| soon(move |app| app.watch_screen(&id, &to)));
     }
     main.on_add(|| soon(|app| app.show_page(Page::Add)));
     main.on_shut(|| soon(App::quit));
     chat.on_shut(|| soon(App::close_chat));
+    screen.on_shut(|| soon(App::stop_watching));
     main.on_pick(|id| with_app(|app| app.pick(&id)));
     main.on_step(|by| with_app(|app| app.step(by)));
     main.on_settings(|| soon(App::settings));
@@ -256,18 +263,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         soon(App::close_chat);
         slint::CloseRequestResponse::KeepWindowShown
     });
+    screen.window().on_close_requested(|| {
+        soon(App::stop_watching);
+        slint::CloseRequestResponse::KeepWindowShown
+    });
     listen(main.window(), Which::Main);
     listen(chat.window(), Which::Chat);
+    listen(screen.window(), Which::Screen);
 
     main.show()?;
     let core = runtime::start(wake, links.clone());
-    let app = App::new(main, chat, list, lines, core);
+    let app = App::new(main, chat, screen, list, lines, core);
     for talk in app.talks() {
         let previews = Rc::clone(&app.talks.previews);
         talk.on_picture(move |id, at, _| view::shown(&previews.borrow(), &id, at));
     }
-    for call in [Call::get(&app.main), Call::get(&app.chat)] {
+    for call in app.phones() {
         call.set_now(ModelRc::from(Rc::clone(&app.calls)));
+        let screen = Rc::clone(&app.talks.screen);
+        call.on_picture(move |_, width| {
+            // Only a window that draws evaluates this.
+            soon(App::picture_drawn);
+            screen.borrow().draw(usize::try_from(width).unwrap_or(0))
+        });
     }
     for invite in app.invites() {
         invite.set_requests(ModelRc::from(Rc::clone(&app.requests)));
@@ -286,7 +304,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     slint::run_event_loop_until_quit()?;
     let hidden = match APP.take() {
-        Some(app) => app.chat.hide().and(app.main.hide()),
+        Some(app) => {
+            let _ = app.screen_window.hide();
+            app.chat.hide().and(app.main.hide())
+        }
         None => Ok(()),
     };
     // The worker has already saved the profile. An endpoint that misses its

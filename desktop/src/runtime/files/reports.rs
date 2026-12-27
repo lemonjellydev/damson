@@ -97,12 +97,13 @@ mod tests {
         arrivals: Vec<u64>,
         last_report: u64,
     }
-    fn full(_: u64) -> bool {
-        false
+    fn full(_: u64) -> u64 {
+        0
     }
 
-    /// `own` models a simultaneous call at the sending endpoint.
-    fn run(line: &Line, size: u64, own: impl Fn(u64) -> bool) -> Run {
+    /// `senders` is the number of files and pictures that share the uplink
+    /// during a call at the sending endpoint. Zero models no such call.
+    fn run(line: &Line, size: u64, senders: impl Fn(u64) -> u64) -> Run {
         let zero = Instant::now();
         let at = |ms| zero + Duration::from_millis(ms);
         let mut reports = Reports::new(size, zero);
@@ -123,7 +124,10 @@ mod tests {
                 return result;
             }
             loop {
-                let (window, wait) = if own(ms) { (TRANSIT, 40) } else { (WINDOW, 0) };
+                let (window, wait) = match senders(ms) {
+                    0 => (WINDOW, 0),
+                    n => ((TRANSIT / n).max(1), 40 * n),
+                };
                 if sent == size
                     || sent - known + (size - sent).min(PIECE) > window * PIECE
                     || last_sent.is_some_and(|t| ms < t + wait)
@@ -171,17 +175,17 @@ mod tests {
 
     #[test]
     fn two_limited_sides_keep_most_of_the_speed() {
-        for travel in [0, 25] {
+        for (travel, senders) in [(0, 1), (25, 1), (0, 2), (25, 2), (0, 4), (25, 4)] {
             let line = Line {
                 pieces: 200,
                 piece: 5,
                 travel,
             };
-            let r = run(&line, line.pieces * PIECE, |_| true);
+            let r = run(&line, line.pieces * PIECE, |_| senders);
             let longest = r.arrivals.windows(2).map(|w| w[1] - w[0]).max().unwrap();
             assert!(longest <= 400, "no piece for {longest} ms");
             let time = *r.arrivals.last().unwrap();
-            assert!(time < 200 * 40 * 3 / 2, "took {time} ms");
+            assert!(time < 200 * 40 * senders * 3 / 2, "took {time} ms");
         }
     }
 
@@ -193,7 +197,7 @@ mod tests {
                 piece,
                 travel: 25,
             };
-            let r = run(&line, line.pieces * PIECE, |ms| ms < 5000);
+            let r = run(&line, line.pieces * PIECE, |ms| (ms < 5000).into());
             let end = *r.arrivals.last().unwrap() as usize;
             let most = r.transit[5000 + wait..end].iter().max().unwrap();
             assert!(*most <= TRANSIT, "{most} pieces in transit");
@@ -232,8 +236,8 @@ mod tests {
                 piece: 5,
                 travel: 25,
             };
-            for own in [false, true] {
-                let r = run(&line, size, |_| own);
+            for senders in 0..3 {
+                let r = run(&line, size, |_| senders);
                 assert_eq!(r.arrivals.len() as u64, line.pieces);
                 assert_eq!(r.last_report, *r.arrivals.last().unwrap());
             }

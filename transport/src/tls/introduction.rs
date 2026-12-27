@@ -3,7 +3,7 @@
 //! inside the original connection.
 
 use super::{
-    Identity, Link, Role, SIGNATURE, client_connection, exact_peer, provider, refused,
+    Identity, Link, Protocol, Role, SIGNATURE, client_connection, exact_peer, provider, refused,
     server_connection, validate,
 };
 use crate::stream::Wire;
@@ -39,9 +39,10 @@ enum RequesterTrust {
 
 const INTRODUCE: &[u8] = b"damson-invite/1";
 const CONFIRM: &[u8] = b"damson-confirm/1";
-// Negotiate routing and status frames inside the profile handshake. Both versions use
-// the same pinned credentials, channel binding and TLS requirements.
+// Version 2 adds routing and status. Version 3 adds screen sharing during calls.
+// Every version requires the same pinned credentials and channel binding.
 const CONFIRM_V2: &[u8] = b"damson-confirm/2";
+const CONFIRM_V3: &[u8] = b"damson-confirm/3";
 
 fn fingerprint(spki: &[u8]) -> [u8; 32] {
     let mut result = [0; 32];
@@ -99,6 +100,7 @@ impl Identity {
                     .dangerous()
                     .with_custom_certificate_verifier(Arc::new(pin))
                     .with_client_cert_resolver(self.key.clone());
+                config.alpn_protocols.push(CONFIRM_V3.to_vec());
                 config.alpn_protocols.push(CONFIRM_V2.to_vec());
                 client_connection(config, protocol)
             }
@@ -111,6 +113,7 @@ impl Identity {
                         algorithms: pin.algorithms,
                     }))
                     .with_cert_resolver(self.server.clone());
+                config.alpn_protocols.push(CONFIRM_V3.to_vec());
                 config.alpn_protocols.push(CONFIRM_V2.to_vec());
                 server_connection(config, protocol)
             }
@@ -446,8 +449,13 @@ impl Link {
         self.socket.deadline = deadline;
         self.socket.remaining()?;
         inner.complete_io(self)?;
-        let protocol_v2 = inner.alpn_protocol() == Some(CONFIRM_V2);
-        validate(&inner, if protocol_v2 { CONFIRM_V2 } else { CONFIRM })?;
+        let (version, protocol) = match inner.alpn_protocol() {
+            Some(CONFIRM_V3) => (Protocol::Screen, CONFIRM_V3),
+            Some(CONFIRM_V2) => (Protocol::Routing, CONFIRM_V2),
+            Some(CONFIRM) => (Protocol::Basic, CONFIRM),
+            _ => return Err(refused()),
+        };
+        validate(&inner, protocol)?;
         if !exact_peer(inner.peer_certificates(), expected) {
             return Err(refused());
         }
@@ -477,7 +485,7 @@ impl Link {
         }
         self.socket.remaining()?;
         let comparison = Comparison::new(&inner, role)?;
-        self.protocol_v2 = protocol_v2;
+        self.protocol = version;
         Ok(comparison)
     }
 }

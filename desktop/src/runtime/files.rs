@@ -896,6 +896,7 @@ impl Worker<'_> {
                 || files.canceled.is_some()
                 || files.refused.is_some()
             {
+                self.share_uplink(i);
                 self.file_action(ChatId(i as u64), |f, c| f.poll(c));
                 active |= self.talks[i].files.disk_active();
             }

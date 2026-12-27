@@ -134,6 +134,34 @@ pub enum CallId {
     Theirs(u64),
 }
 
+/// Only a live, confirmed call can advertise a source or watch a share.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Casting {
+    #[default]
+    Off,
+    Choosing,
+    Live {
+        audio: bool,
+        viewer: bool,
+    },
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenOffer {
+    pub id: u32,
+    pub audio: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sharing {
+    pub available: bool,
+    pub local: Casting,
+    pub remote: Option<ScreenOffer>,
+    pub watching: bool,
+    pub view_failed: bool,
+}
+
 /// Capture requires both flags to be clear. Deafen preserves the mute
 /// preference so restoring playback cannot implicitly unmute the microphone.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -712,6 +740,24 @@ pub enum Ask {
     AnswerCall(CallId),
     /// Cancel, decline or hang up according to the current phase.
     EndCall(CallId),
+    /// Open the system picker. On Windows the owning window hosts the dialog.
+    StartSharing {
+        call: CallId,
+        owner: isize,
+        audio: bool,
+    },
+    StopSharing(CallId),
+    WatchScreen {
+        call: CallId,
+        share: u32,
+        watch: bool,
+    },
+    /// Acknowledge presentation so only one frame can wait for the UI.
+    ScreenShown {
+        call: CallId,
+        share: u32,
+        frame: u64,
+    },
     SetVoice {
         call: CallId,
         voice: Voice,
@@ -898,6 +944,16 @@ pub enum Tell {
     },
     /// Emitted on a call state change and after each `SetVoice` for that call.
     Call(CallState),
+    Sharing {
+        call: CallId,
+        state: Sharing,
+    },
+    ScreenFrame {
+        call: CallId,
+        share: u32,
+        frame: u64,
+        picture: Picture,
+    },
     /// Device status changes are scoped to the current call.
     Sound {
         call: CallId,

@@ -160,7 +160,7 @@ fn a_status_requires_agreement_before_sending_or_receiving() -> io::Result<()> {
     })?;
     for s in [&mut client, &mut server] {
         assert!(s.uses_v2());
-        s.link.as_mut().unwrap().protocol_v2 = false;
+        s.link.as_mut().unwrap().protocol = crate::tls::Protocol::Basic;
         assert!(!s.sync_status("Away", until)?);
         assert!(s.peer_status().is_empty());
     }
@@ -449,4 +449,194 @@ fn revoking_contact_interrupts_even_without_a_pending_text() {
     mine.interrupt();
     assert_eq!(line.interrupted.load(SeqCst), 1);
     assert_eq!(mine.finish().count(), 0);
+}
+
+#[test]
+fn screen_requires_a_live_viewer_and_does_not_consume_text_receipts() -> io::Result<()> {
+    use crate::voice::CallEvent;
+    use damson_core::voice::{
+        SAMPLES,
+        screen::{Screen::*, View},
+    };
+    let (mut a, mut b, _) = both();
+    let next = |s: &mut Session| s.next_event(soon(), &mut Store).unwrap();
+    let offer = || Offer {
+        share: 1,
+        audio: true,
+    };
+    let view = View { share: 1, watch: 1 };
+    let picture = || vec![13; 36 * 1024];
+    let audio = || Sound(view, Box::new([-91; SAMPLES]));
+    assert!(a.supports_screen() && b.supports_screen());
+    let mine = a.ring(soon())?;
+    assert!(a.screen(mine, offer(), soon()).is_err());
+    let Event::Call(CallEvent::Incoming(theirs)) = next(&mut b) else {
+        panic!()
+    };
+    b.answer(theirs, soon())?;
+    assert!(next(&mut a) == Event::Call(CallEvent::Connected(mine)));
+    assert!(next(&mut b) == Event::Call(CallEvent::Connected(theirs)));
+    assert!(a.screen(mine, offer(), soon())?);
+    assert!(next(&mut b) == Event::Call(CallEvent::Screen(theirs, offer())));
+    assert!(a.picture(mine, view, picture()).is_err());
+    assert!(a.screen(mine, audio(), soon()).is_err());
+    assert!(b.screen(theirs, Watch(view), soon())?);
+    assert!(next(&mut a) == Event::Call(CallEvent::Screen(mine, Watch(view))));
+    let by_hand = Piece {
+        view,
+        last: true,
+        bytes: vec![13],
+    };
+    assert!(a.screen(mine, by_hand, soon()).is_err());
+    assert!(a.picture(mine, view, picture())?);
+    assert!(a.picture(mine, view, picture()).is_err());
+    a.advance_picture(mine, soon())?;
+    let key = a.send("Hello".into(), soon(), &mut Store).unwrap();
+    // The text overtakes the rest of the picture.
+    assert!(next(&mut b) == Event::Call(CallEvent::Ignored));
+    assert!(matches!(next(&mut b), Event::Received { .. }));
+    let mut events = vec![];
+    let until = soon();
+    while events.len() < 3 && Instant::now() < until {
+        a.advance_picture(mine, soon())?;
+        for s in [&mut a, &mut b] {
+            let event = s.poll_event(soon(), &mut Store).unwrap();
+            events.extend(event.filter(|e| *e != Event::Call(CallEvent::Ignored)));
+        }
+    }
+    assert!(events[0] == Event::Delivered(key));
+    assert!(events[1] == Event::Call(CallEvent::Picture(theirs, view, picture())));
+    assert!(matches!(events[2], Event::Call(CallEvent::PictureSent(id, _)) if id == mine));
+    assert!(a.screen(mine, audio(), soon())?);
+    assert!(next(&mut b) == Event::Call(CallEvent::Screen(theirs, audio())));
+    b.control(theirs)?.deafen(true);
+    assert!(a.screen(mine, audio(), soon())?);
+    assert!(next(&mut b) == Event::Call(CallEvent::Ignored));
+    b.control(theirs)?.deafen(false);
+    assert!(b.screen(theirs, Next(view), soon())?);
+    assert!(next(&mut a) == Event::Call(CallEvent::Screen(mine, Next(view))));
+    // The sample was already in transit when the viewer clicked Stop.
+    assert!(a.screen(mine, audio(), soon())?);
+    assert!(b.screen(theirs, Leave(view), soon())?);
+    assert!(next(&mut b) == Event::Call(CallEvent::Ignored));
+    assert!(next(&mut a) == Event::Call(CallEvent::Screen(mine, Leave(view))));
+    assert!(a.picture(mine, view, picture()).is_err());
+    assert!(a.screen(mine, audio(), soon()).is_err());
+    a.hang_up(mine, soon())?;
+    assert!(a.screen(mine, offer(), soon()).is_err());
+    a.advance_picture(mine, soon())?;
+    assert!(next(&mut b) == Event::Call(CallEvent::Ended(theirs)));
+    assert!(next(&mut a) == Event::Call(CallEvent::Ignored));
+    let (mut new, peer, _) = both();
+    assert!(new.screen(mine, offer(), soon()).is_err());
+    for session in [a, b, new, peer] {
+        assert_eq!(session.finish().count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_file_and_a_picture_take_turns_during_a_call() -> io::Result<()> {
+    use crate::voice::CallEvent;
+    use damson_core::file::CHUNK_BYTES;
+    use damson_core::voice::screen::{Screen::*, View};
+    let (mut a, mut b, _) = both();
+    let next = |s: &mut Session| s.next_event(soon(), &mut Store).unwrap();
+    let pause = || std::thread::sleep(Session::CALL_FILE_INTERVAL);
+    let mine = a.ring(soon())?;
+    let Event::Call(CallEvent::Incoming(theirs)) = next(&mut b) else {
+        panic!()
+    };
+    b.answer(theirs, soon())?;
+    let (connected, _) = (next(&mut a), next(&mut b));
+    assert!(connected == Event::Call(CallEvent::Connected(mine)));
+    let (share, audio) = (1, false);
+    let view = View { share, watch: 1 };
+    assert!(a.screen(mine, Offer { share, audio }, soon())?);
+    next(&mut b);
+    assert!(b.screen(theirs, Watch(view), soon())?);
+    next(&mut a);
+    let name = FileName::new("example.bin").unwrap();
+    let file = a.offer_file(name, 9 * CHUNK_BYTES as u64, soon())?;
+    let Event::File(FileEvent::Offered { file: offered, .. }) = next(&mut b) else {
+        panic!()
+    };
+    b.accept_file(offered, soon())?;
+    assert!(next(&mut a) == Event::File(FileEvent::Accepted(file)));
+
+    let chunk = || vec![3; CHUNK_BYTES];
+    a.send_file_chunk(file, chunk(), soon())?;
+    assert!(a.picture(mine, view, vec![5; 3 * CHUNK_BYTES])?);
+    a.advance_picture(mine, soon())?;
+    assert!(matches!(next(&mut b), Event::File(FileEvent::Chunk { .. })));
+    assert!(!b.readable_now()?, "the pause applies to both");
+    pause();
+    a.advance_picture(mine, soon())?;
+    assert!(next(&mut b) == Event::Call(CallEvent::Ignored));
+    assert!(next(&mut a) == Event::Call(CallEvent::Ignored));
+    // Each kind learns from its own confirmations.
+    let shorter = Some(Session::CALL_FILE_INTERVAL - Duration::from_millis(5));
+    assert_eq!(a.calls.as_ref().unwrap().bulk().pause, shorter);
+    let of_file = |a: &Session| a.files.as_ref().unwrap().bulk().pause;
+    assert_eq!(of_file(&a), Some(Session::CALL_FILE_INTERVAL));
+    // The file has waited long enough, but its chunk is still unconfirmed.
+    pause();
+    pause();
+    assert_eq!(a.file_allowance(file), 0);
+    b.file_written(offered, CHUNK_BYTES as u64, soon())?;
+    assert!(matches!(
+        next(&mut a),
+        Event::File(FileEvent::Progress { .. })
+    ));
+    assert_eq!(of_file(&a), shorter);
+    assert_eq!(a.file_allowance(file), CHUNK_BYTES);
+    // What other chats send counts as well.
+    a.send_file_chunk(file, chunk(), soon())?;
+    let others = a.bulk();
+    let (mut c, _d, _) = both();
+    c.share_uplink(others);
+    assert!(!c.uplink().admits(0, None, Instant::now()));
+    b.hang_up(theirs, soon())?;
+    Ok(())
+}
+
+#[test]
+fn older_sessions_keep_voice_without_screen_sharing() -> io::Result<()> {
+    use crate::voice::CallEvent;
+    use damson_core::voice::screen::Screen;
+    let (mut a, mut b, _) = both();
+    for s in [&mut a, &mut b] {
+        s.link.as_mut().unwrap().protocol = crate::tls::Protocol::Routing;
+        assert!(s.uses_v2());
+        assert!(!s.supports_screen());
+    }
+    let mine = a.ring(soon())?;
+    let Event::Call(CallEvent::Incoming(theirs)) = b.next_event(soon(), &mut Store).unwrap() else {
+        panic!()
+    };
+    b.answer(theirs, soon())?;
+    assert!(a.next_event(soon(), &mut Store).unwrap() == Event::Call(CallEvent::Connected(mine)));
+    assert!(b.next_event(soon(), &mut Store).unwrap() == Event::Call(CallEvent::Connected(theirs)));
+    assert_eq!(
+        a.screen(
+            mine,
+            Screen::Offer {
+                share: 1,
+                audio: false
+            },
+            soon()
+        )
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::Unsupported
+    );
+    let voice = || Box::new([24; damson_core::voice::SAMPLES]);
+    assert!(a.voice(mine, voice(), soon())?);
+    assert!(
+        b.next_event(soon(), &mut Store).unwrap()
+            == Event::Call(CallEvent::Playback(theirs, voice()))
+    );
+    assert_eq!(a.finish().count(), 0);
+    assert_eq!(b.finish().count(), 0);
+    Ok(())
 }

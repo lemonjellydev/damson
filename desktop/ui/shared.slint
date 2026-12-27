@@ -152,6 +152,16 @@ export struct CallItem {
     muted: bool,
     // Deafen suspends microphone capture and playback together.
     deaf: bool,
+    // Status for the strip, which has no tile for the screen of the friend.
+    brief: string,
+    // Both sides can share screens in this call.
+    can-share: bool,
+    // Local screen, "on" from the choice in the system picker, "failed" or empty.
+    share: string,
+    share-audio: bool,
+    // Screen of the friend, "offered", "watching", "failed" or empty.
+    offer: string,
+    offer-audio: bool,
 }
 
 export global Call {
@@ -165,6 +175,22 @@ export global Call {
     out property <bool> panel: now.length > 0 && !asks && now[0].chat == Talk.id && Talk.page == "talk";
     // Dispatch the action with the ID of the call that rendered it.
     callback do(string, string);
+    // View of the watched screen, "inline", "apart", "full" or empty.
+    in property <string> view;
+    // Width of its picture for a height of 1. Zero until there is one.
+    in property <float> shape;
+    in property <int> picture-number;
+    // Number and width in physical pixels. Evaluating it counts as drawing the
+    // picture and requests the next one.
+    pure callback picture(int, int) -> image;
+    // Height that the user chose for a panel with a screen, or zero.
+    in-out property <length> tall;
+    // Whether screen capture on this system can include system audio.
+    in property <bool> system-audio;
+    // Call ID and whether to include system audio.
+    callback share(string, bool);
+    // Call ID and view. "full" toggles.
+    callback watch(string, string);
 }
 
 // Slint globals are window-local. The UI controller synchronizes these properties
@@ -242,7 +268,7 @@ export global Talk {
     pure callback picture(string, int, int) -> Shown;
     in property <int> pictures;
     in property <bool> autoplay: true;
-    // Empty when the isolated picture decoder is available.
+    // Why this system can't show pictures and shared screens, or empty.
     in property <string> unviewable;
     // The window is minimized or covered.
     in property <bool> away;

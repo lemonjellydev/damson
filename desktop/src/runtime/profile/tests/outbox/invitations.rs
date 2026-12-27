@@ -425,3 +425,228 @@ fn repair_after_close(reply: bool) {
     drop((w, peer));
     fs::remove_dir_all(p.root).unwrap();
 }
+
+#[test]
+fn watching_is_bound_to_the_announced_source_and_the_connected_call() {
+    use crate::link::{CallId, Casting};
+    use damson_core::voice::screen::{Screen, View};
+    let (p, b, rx) = Profiles::new();
+    let mut w = p.open(Some(b));
+    let mut other = p.connect(&mut w);
+    let mut store = Store::create(
+        &p.root.join("peer"),
+        EncryptedRecords::new(&random().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let (token, call) = answer_call(&mut w, &mut other, &rx, &mut store);
+    assert!(
+        rx.try_iter()
+            .any(|e| matches!(e, Tell::Sharing{state,..} if state.available))
+    );
+    let (tx, queue) = sync_channel(1);
+    let start = Ask::StartSharing {
+        call,
+        audio: false,
+        owner: 0,
+    };
+    assert!(p.out.audio.submit(&tx, start).is_ok());
+    // A full command queue still revokes a pending picker immediately.
+    assert!(p.out.audio.submit(&tx, Ask::StopSharing(call)).is_err());
+    assert!(!p.out.audio.sharing(call));
+    w.command(queue.try_recv().unwrap());
+    assert!(
+        !rx.try_iter()
+            .any(|e| matches!(e,Tell::Sharing{state,..} if state.local!=Casting::Off))
+    );
+    assert!(
+        other
+            .screen(
+                token,
+                Screen::Offer {
+                    share: 1,
+                    audio: false
+                },
+                until()
+            )
+            .unwrap()
+    );
+    wait(|| w.receive(0));
+    assert!(rx.try_iter().any(|e|matches!(e,Tell::Sharing{state,..} if !state.watching && state.remote.is_some_and(|s|s.id==1))));
+    let watch = |call, share, watch| Ask::WatchScreen { call, share, watch };
+    w.command(watch(CallId::Mine(Ticket(7)), 1, true));
+    w.command(watch(call, 2, true));
+    assert!(
+        !rx.try_iter()
+            .any(|e| matches!(e,Tell::Sharing{state,..} if state.watching))
+    );
+    w.command(watch(call, 1, true));
+    let expected = View { share: 1, watch: 1 };
+    assert!(matches!(other.next_event(until(),&mut store),
+        Ok(Event::Call(CallEvent::Screen(_,Screen::Watch(view)))) if view==expected));
+    w.command(Ask::ScreenShown {
+        call,
+        share: 1,
+        frame: 1,
+    });
+    w.command(watch(call, 1, false));
+    assert!(matches!(other.next_event(until(),&mut store),
+        Ok(Event::Call(CallEvent::Screen(_,Screen::Leave(view)))) if view==expected));
+    assert!(other.picture(token, expected, vec![1]).is_err());
+    other.hang_up(token, until()).unwrap();
+    wait(|| {
+        w.receive(0);
+        w.media.is_none()
+    });
+    drop((w, other, store));
+    fs::remove_dir_all(&p.root).unwrap();
+}
+
+#[test]
+fn a_rate_limited_watch_follows_without_another_click() {
+    use damson_core::voice::screen::{Screen, View};
+    let (p, b, rx) = Profiles::new();
+    let mut w = p.open(Some(b));
+    let mut other = p.connect(&mut w);
+    let mut store = Store::create(
+        &p.root.join("peer"),
+        EncryptedRecords::new(&random().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let (token, call) = answer_call(&mut w, &mut other, &rx, &mut store);
+    let (share, audio) = (1, false);
+    let offer = Screen::Offer { share, audio };
+    assert!(other.screen(token, offer, until()).unwrap());
+    wait(|| w.receive(0));
+    let click = |watch| Ask::WatchScreen { call, share, watch };
+    let watching = || {
+        rx.try_iter().filter_map(|e| match e {
+            Tell::Sharing { state, .. } => Some(state.watching),
+            _ => None,
+        })
+    };
+    let mut views = 0;
+    // Click until a request has to wait. The view shows it all the same.
+    loop {
+        w.command(click(true));
+        assert_eq!(watching().last(), Some(true));
+        if !other
+            .wait_readable(Instant::now() + Duration::from_millis(50))
+            .unwrap()
+        {
+            break;
+        }
+        views += 1;
+        assert!(views < 40, "nothing waits");
+        w.command(click(false));
+        assert_eq!(watching().last(), Some(false));
+        for packet in [Screen::Watch, Screen::Leave] {
+            let expected = packet(View {
+                share,
+                watch: views,
+            });
+            assert!(matches!(other.next_event(until(), &mut store),
+                Ok(Event::Call(CallEvent::Screen(_, packet))) if packet == expected));
+        }
+    }
+    // Leaving withdraws the waiting request, so nothing is sent for it.
+    w.command(click(false));
+    assert_eq!(watching().last(), Some(false));
+    thread::sleep(Duration::from_millis(300));
+    assert!(w.pump_audio());
+    let soon = Instant::now() + Duration::from_millis(50);
+    assert!(!other.wait_readable(soon).unwrap());
+
+    // Use up the new allowance, then only pump.
+    let mut next = |other: &mut Session| {
+        let event = other.next_event(until(), &mut store);
+        let Ok(Event::Call(CallEvent::Screen(_, packet))) = event else {
+            panic!()
+        };
+        packet
+    };
+    w.command(click(true));
+    assert!(
+        next(&mut other)
+            == Screen::Watch(View {
+                share,
+                watch: views + 1
+            })
+    );
+    w.command(click(false));
+    assert!(
+        next(&mut other)
+            == Screen::Leave(View {
+                share,
+                watch: views + 1
+            })
+    );
+    w.command(click(true));
+    wait(|| {
+        assert!(w.pump_audio());
+        other.readable_now().unwrap()
+    });
+    assert!(
+        next(&mut other)
+            == Screen::Watch(View {
+                share,
+                watch: views + 2
+            })
+    );
+    assert_eq!(watching().last(), Some(true));
+    drop((w, other, store));
+    fs::remove_dir_all(&p.root).unwrap();
+}
+
+#[test]
+fn files_in_other_chats_leave_less_room_during_a_call() {
+    use damson_core::file::{CHUNK_BYTES, FileName as Name};
+    let (p, mut book, rx) = Profiles::new();
+    let second = super::super::capacity::identity();
+    let mut contact = friend(9);
+    contact.bond = Some(Bond::Friend);
+    contact.public = second.public_key().to_vec();
+    book.friends.push(contact);
+    let mut w = p.open(Some(book));
+    let mut store = Store::create(
+        &p.root.join("peer"),
+        EncryptedRecords::new(&random().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let mut other = p.connect(&mut w);
+    let (ours, mut third) = p.sessions(&w, 1, &second);
+    w.talks[1].session = Some(ours);
+    answer_call(&mut w, &mut other, &rx, &mut store);
+
+    let mut start = |w: &mut Worker<'_>, i: usize, friend: &mut Session| {
+        let session = w.talks[i].session.as_mut().unwrap();
+        let name = Name::new("example.bin").unwrap();
+        let file = session
+            .offer_file(name, 9 * CHUNK_BYTES as u64, until())
+            .unwrap();
+        let offered = friend.next_event(until(), &mut store);
+        let Ok(Event::File(FileEvent::Offered { file: offered, .. })) = offered else {
+            panic!()
+        };
+        friend.accept_file(offered, until()).unwrap();
+        let answer = session.next_event(until(), &mut w.profile.history);
+        assert!(matches!(answer, Ok(Event::File(FileEvent::Accepted(_)))));
+        file
+    };
+    let room = |w: &Worker<'_>, file| w.talks[0].session.as_ref().unwrap().file_allowance(file);
+    let file = start(&mut w, 0, &mut other);
+    let session = w.talks[0].session.as_mut().unwrap();
+    session
+        .send_file_chunk(file, vec![1; CHUNK_BYTES], until())
+        .unwrap();
+    thread::sleep(Session::CALL_FILE_INTERVAL);
+    w.share_uplink(0);
+    assert_eq!(room(&w, file), CHUNK_BYTES, "a second chunk may follow");
+    start(&mut w, 1, &mut third);
+    w.share_uplink(0);
+    assert_eq!(room(&w, file), 0, "each file has one chunk on its way");
+    w.talks[1].session = None;
+    w.share_uplink(0);
+    assert_eq!(room(&w, file), CHUNK_BYTES);
+    drop((w, other, third, store));
+    fs::remove_dir_all(&p.root).unwrap();
+}

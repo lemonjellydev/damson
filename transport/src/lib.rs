@@ -7,6 +7,7 @@
 //! Use a separate worker for each connection. Dispatch work only after
 //! authentication. Keep the same profile store for the entire session.
 
+mod bulk;
 mod files;
 pub mod pairing;
 mod route;
@@ -16,6 +17,7 @@ pub use route::Rendezvous;
 mod tls;
 pub mod voice;
 
+pub use bulk::Bulk;
 pub use files::{FileConfirmationError, FileEvent, FileId};
 pub use stream::RelayStream;
 
@@ -192,6 +194,7 @@ pub struct Session {
     files: Option<files::Files>,
     calls: Option<voice::Calls>,
     status: status::Status,
+    others: Bulk,
 }
 
 impl Session {
@@ -214,6 +217,7 @@ impl Session {
             files: None,
             calls: None,
             status: Default::default(),
+            others: Default::default(),
         })
     }
 

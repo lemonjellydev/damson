@@ -1,4 +1,6 @@
 //! Control and 20 ms mono blocks on a live, authenticated call.
+pub mod screen;
+use screen::Screen;
 use std::io;
 pub const SAMPLES: usize = 320;
 pub type Samples = Box<[i16; SAMPLES]>;
@@ -15,17 +17,22 @@ pub enum Packet {
     Ended,
     NoAnswer,
     Pulse,
+    Screen(Screen),
     Audio { sequence: u32, samples: Samples },
 }
 
 pub(crate) fn valid(kind: u8, size: usize) -> bool {
     matches!((kind, size), (SIGNAL, 1) | (AUDIO, SIZE))
+        || (kind == screen::KIND && screen::valid_size(size))
 }
 pub(crate) fn decode(kind: u8, payload: &[u8]) -> io::Result<Packet> {
     if !valid(kind, payload.len()) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     use Packet::*;
+    if kind == screen::KIND {
+        return screen::Screen::decode(payload).map(Screen);
+    }
     if kind == SIGNAL {
         return match payload[0] {
             0 => Ok(Ring),
@@ -48,7 +55,7 @@ pub(crate) fn decode(kind: u8, payload: &[u8]) -> io::Result<Packet> {
     }
     Ok(Audio { sequence, samples })
 }
-pub(crate) fn encode(packet: &Packet) -> (u8, Vec<u8>) {
+pub(crate) fn encode(packet: &Packet) -> io::Result<(u8, Vec<u8>)> {
     use Packet::*;
     let signal = match packet {
         Ring => 0,
@@ -58,14 +65,15 @@ pub(crate) fn encode(packet: &Packet) -> (u8, Vec<u8>) {
         Ended => 4,
         NoAnswer => 5,
         Pulse => 6,
+        Screen(frame) => return frame.encode(),
         Audio { sequence, samples } => {
             let mut data = Vec::with_capacity(SIZE);
             data.extend_from_slice(&sequence.to_be_bytes());
             for sample in samples.iter() {
                 data.extend_from_slice(&sample.to_le_bytes());
             }
-            return (AUDIO, data);
+            return Ok((AUDIO, data));
         }
     };
-    (SIGNAL, vec![signal])
+    Ok((SIGNAL, vec![signal]))
 }

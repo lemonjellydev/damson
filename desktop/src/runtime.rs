@@ -5,6 +5,7 @@ mod audio;
 mod devices;
 mod media;
 mod playback;
+mod screen;
 use audio::Port;
 mod delivery;
 mod drafts;
@@ -199,9 +200,11 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output, links: Option<routi
             Ok(ask) => worker.command(ask),
             Err(RecvTimeoutError::Timeout) => {}
         }
+        // A voice block that is ready goes out ahead of the next file chunk.
+        let talking = worker.pump_audio();
         let disk = worker.poll_files();
         delay = worker.poll();
-        if worker.pump_audio() || disk {
+        if talking || disk {
             delay = delay.min(Duration::from_millis(2));
         }
         if worker.advance_search() {
@@ -624,6 +627,10 @@ impl<'a> Worker<'a> {
             Ask::AnswerCall(id) => self.answer_call(id),
             Ask::SetVoice { call, voice } => self.set_voice(call, voice),
             Ask::EndCall(id) => self.end_call(id),
+            Ask::StartSharing { call, .. }
+            | Ask::StopSharing(call)
+            | Ask::WatchScreen { call, .. }
+            | Ask::ScreenShown { call, .. } => self.control_screen(call, ask),
             Ask::Invite => self.invite(),
             Ask::StopInviting => self.stop_inviting(),
             Ask::Revoke => self.revoke(),

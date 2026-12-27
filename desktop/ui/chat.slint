@@ -269,9 +269,13 @@ component ChatPane inherits Rectangle {
         under-color: Skin.tone(Talk.state);
     }
 
+    // A watched screen leaves room for the heading, the editor and some messages.
+    private property <length> room: max(162px, root.height - 48px - root.foot - 110px);
+    private property <length> screen: Call.tall > 0px ? Call.tall : min(root.height * 0.55, (root.width - 24px) / max(0.5, Call.shape) + 62px);
     // Pictures and controls share one row in a low window. A finished call only
     // leaves its result.
-    private property <length> call: !Call.panel ? 0px : Call.now[0].stage == "over" ? 36px : root.height < 420px ? 48px : 162px;
+    private property <length> call: !Call.panel ? 0px : Call.now[0].stage == "over" ? 36px : root.height < 420px ? 48px
+        : Call.view != "inline" ? 162px : round(min(root.room, max(162px, root.screen)) / 1px) * 1px;
     // A new call replaces the controls so a pending click cannot reach it.
     for call in Call.now: Rectangle {
         y: 48px; height: root.call;

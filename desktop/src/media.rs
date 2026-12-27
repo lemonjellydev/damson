@@ -221,13 +221,8 @@ fn kept(row: RowId, picture: &Picture, need: Need) -> Option<Kept> {
         return None;
     }
     let from = (width as usize, height as usize);
-    let to = fit(from, need.width as usize);
     let frame = |f: &PictureFrame| Frame {
-        image: if to == from {
-            image(&f.rgba, to)
-        } else {
-            image(&shrink(&f.rgba, from, to), to)
-        },
+        image: scaled(&f.rgba, from, need.width as usize),
         delay_ms: f.delay_ms,
     };
     let shown = if need.play { count } else { 1 };
@@ -237,6 +232,68 @@ fn kept(row: RowId, picture: &Picture, need: Need) -> Option<Kept> {
         frames: picture.frames.iter().take(shown).map(frame).collect(),
         moves: count > 1,
     })
+}
+
+/// Pixels for a width on the screen. `rgba` has to hold exactly `from`.
+pub fn scaled(rgba: &[u8], from: (usize, usize), width: usize) -> Image {
+    let to = fit(from, width);
+    if to == from {
+        image(rgba, to)
+    } else {
+        image(&shrink(rgba, from, to), to)
+    }
+}
+
+/// Blend neighboring source pixels for a larger width. The software renderer
+/// repeats single pixels instead, which makes small text uneven. The colors
+/// aren't weighted by alpha, so the picture has to be opaque.
+pub fn enlarged(rgba: &[u8], from: (usize, usize), width: usize) -> Image {
+    let to = (width, ((from.1 * width + from.0 / 2) / from.0).max(1));
+    image(&enlarge(rgba, from, to), to)
+}
+
+/// The two source pixels around a target pixel and the share of the second in 1/256.
+fn between(at: usize, from: usize, to: usize) -> (usize, usize, u16) {
+    let center = ((2 * at + 1) * from * 128 / to).saturating_sub(128);
+    let first = (center >> 8).min(from - 1);
+    (first, (first + 1).min(from - 1), (center & 255) as u16)
+}
+
+fn blend(a: u8, b: u8, share: u16) -> u8 {
+    ((u16::from(a) * (256 - share) + u16::from(b) * share) >> 8) as u8
+}
+
+fn enlarge(rgba: &[u8], from: (usize, usize), to: (usize, usize)) -> Vec<u8> {
+    let columns: Vec<_> = (0..to.0).map(|x| between(x, from.0, to.0)).collect();
+    let stretch = |row: usize| -> Vec<u8> {
+        let row = rgba[row * from.0 * 4..][..from.0 * 4].as_chunks::<4>().0;
+        let pixel = |&(a, b, share): &(usize, usize, u16)| {
+            [0, 1, 2, 3].map(|c| blend(row[a][c], row[b][c], share))
+        };
+        columns.iter().flat_map(pixel).collect()
+    };
+    // Each source row is stretched once and used for several target rows.
+    let (mut above, mut below) = ((0, stretch(0)), (0, stretch(0)));
+    let mut out = Vec::with_capacity(to.0 * to.1 * 4);
+    for y in 0..to.1 {
+        let (first, second, share) = between(y, from.1, to.1);
+        if below.0 == first {
+            std::mem::swap(&mut above, &mut below);
+        }
+        for (held, row) in [(&mut above, first), (&mut below, second)] {
+            if held.0 != row {
+                *held = (row, stretch(row));
+            }
+        }
+        out.extend(
+            above
+                .1
+                .iter()
+                .zip(&below.1)
+                .map(|(a, b)| blend(*a, *b, share)),
+        );
+    }
+    out
 }
 
 fn image(rgba: &[u8], (width, height): (usize, usize)) -> Image {
@@ -609,5 +666,39 @@ mod tests {
         previews.exported(CHAT, RowId(1), Err(FileProblem::Full));
         let failed = Export::Failed(FileProblem::Full);
         assert_eq!(previews.exporting(CHAT, RowId(1)), Some(&failed));
+    }
+
+    #[test]
+    fn enlarging_blends_neighbors_and_keeps_the_edges() {
+        let gray =
+            |values: &[u8]| -> Vec<u8> { values.iter().flat_map(|v| [*v, *v, *v, 255]).collect() };
+        let values = |rgba: &[u8]| -> Vec<u8> {
+            let pixels = rgba.as_chunks::<4>().0;
+            assert!(pixels.iter().all(|p| p[0] == p[1] && p[3] == 255));
+            pixels.iter().map(|p| p[0]).collect()
+        };
+        // Pixel centers stay in place, so the outer ones aren't blended.
+        assert_eq!(
+            values(&enlarge(&gray(&[0, 128]), (2, 1), (4, 1))),
+            [0, 32, 96, 128]
+        );
+        assert_eq!(
+            values(&enlarge(&gray(&[0, 128]), (1, 2), (1, 4))),
+            [0, 32, 96, 128]
+        );
+        // Rows are reused, and the result doesn't depend on that.
+        let source: Vec<u8> = (0..35).map(|i| (i * 37 % 251) as u8).collect();
+        let turned: Vec<u8> = (0..35).map(|i| source[i % 7 * 5 + i / 7]).collect();
+        let wide = values(&enlarge(&gray(&source), (5, 7), (13, 19)));
+        let high = values(&enlarge(&gray(&turned), (7, 5), (19, 13)));
+        for (at, value) in wide.iter().enumerate() {
+            assert!(value.abs_diff(high[at % 13 * 19 + at / 13]) <= 1);
+        }
+        // A picture of one color keeps it everywhere.
+        for (from, to) in [((1, 1), (9, 9)), ((640, 1), (641, 1)), ((3, 200), (4, 267))] {
+            let same = enlarge(&gray(&vec![90; from.0 * from.1]), from, to);
+            assert_eq!(same.len(), to.0 * to.1 * 4);
+            assert!(values(&same).iter().all(|v| *v == 90));
+        }
     }
 }

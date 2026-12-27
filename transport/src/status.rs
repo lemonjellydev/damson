@@ -36,7 +36,9 @@ impl Status {
 
 impl Session {
     pub(super) fn uses_v2(&self) -> bool {
-        self.link.as_ref().is_some_and(|link| link.protocol_v2)
+        self.link
+            .as_ref()
+            .is_some_and(|link| link.protocol != crate::tls::Protocol::Basic)
     }
 
     /// The peer's status is empty until this session receives an update.

@@ -164,7 +164,7 @@ impl Frame {
             }
             Self::Receipt { id } => (RECEIPT, id, Cow::Borrowed(&[][..])),
             Self::Call { id, packet } => {
-                let (kind, body) = crate::voice::encode(packet);
+                let (kind, body) = crate::voice::encode(packet)?;
                 (kind, id, Cow::Owned(body))
             }
             Self::File { id, packet } => {

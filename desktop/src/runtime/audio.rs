@@ -49,6 +49,8 @@ struct Line {
     render_id: u64,
     sent: Queue,
     received: Playback,
+    screen: Playback,
+    sharing: bool,
 }
 impl Line {
     fn new(call: CallId, chat: ChatId) -> Self {
@@ -71,11 +73,14 @@ impl Line {
             render_id: 0,
             sent: Queue::with_capacity(BUFFER),
             received: Playback::new(Instant::now()),
+            screen: Playback::new(Instant::now()),
+            sharing: false,
         }
     }
     fn stop_if_needed(&mut self, ask: &Ask) {
         match ask {
             Ask::EndCall(id) if *id == self.call => self.ended = true,
+            Ask::StopSharing(id) if *id == self.call => self.sharing = false,
             Ask::GoOffline | Ask::Shutdown => self.ended = true,
             Ask::Manage {
                 chat,
@@ -121,6 +126,7 @@ impl Line {
                 self.ended = true;
             }
             self.received.clear();
+            self.screen.clear();
         }
     }
     fn current(&self) -> bool {
@@ -286,6 +292,11 @@ impl Port {
             return Err(());
         }
         m.stop_if_needed(&ask);
+        if matches!(ask, Ask::StartSharing{call, ..} if call == m.call && m.current()) {
+            tx.try_send(ask).map_err(|_| ())?;
+            m.sharing = true;
+            return Ok(());
+        }
         tx.try_send(ask).map_err(|_| ())
     }
     pub(super) fn apply(&self, id: CallId, voice: Voice) -> Option<Voice> {
@@ -326,6 +337,23 @@ impl Port {
             return None;
         }
         take(&mut m.sent)
+    }
+    pub(super) fn sharing(&self, id: CallId) -> bool {
+        self.0.lock().is_ok_and(|slot| {
+            slot.line
+                .as_ref()
+                .is_some_and(|m| m.call == id && m.current() && m.sharing)
+        })
+    }
+    pub(super) fn screen_sound(&self, id: CallId, data: Option<Samples>) {
+        let mut slot = self.0.lock().unwrap();
+        if let Some(m) = slot.line.as_mut().filter(|m| m.call == id) {
+            match data {
+                Some(samples) if m.enabled() => m.screen.push(Instant::now(), samples),
+                Some(_) => {}
+                None => m.screen.clear(),
+            }
+        }
     }
     pub(super) fn incoming(&self, id: CallId, data: Samples) {
         let mut slot = self.0.lock().unwrap();
@@ -473,11 +501,20 @@ impl Speaker {
                 self.block.fill(0);
             }
             if self.used == 0 {
-                let Some(next) = m.received.pull_timed(now) else {
-                    out.fill(0);
-                    return Callback::Empty;
-                };
-                (self.since, self.block) = next;
+                (self.since, self.block) =
+                    match (m.received.pull_timed(now), m.screen.pull_timed(now)) {
+                        (Some((t, mut voice)), Some((at, audio))) => {
+                            for (v, s) in voice.iter_mut().zip(audio.iter()) {
+                                *v = v.saturating_add(*s / 2);
+                            }
+                            (t.min(at), voice)
+                        }
+                        (Some(one), None) | (None, Some(one)) => one,
+                        _ => {
+                            out.fill(0);
+                            return Callback::Empty;
+                        }
+                    };
             }
             let n = out.len().min(SAMPLES - self.used);
             let (now, later) = out.split_at_mut(n);

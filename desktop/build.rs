@@ -17,6 +17,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             ),
             ("src/runtime/devices/queue.m", "queue.o", "-fobjc-arc"),
             ("src/hotkeys/mac.c", "hotkeys.o", "-std=c11"),
+            ("src/runtime/screen/capture.m", "capture.o", "-fobjc-arc"),
         ] {
             println!("cargo:rerun-if-changed={source}");
             let object = Path::new(&out).join(object);
@@ -38,6 +39,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             "AVFoundation",
             "AudioToolbox",
             "Carbon",
+            "CoreGraphics",
+            "CoreMedia",
+            "CoreVideo",
+            "ImageIO",
+            "ScreenCaptureKit",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

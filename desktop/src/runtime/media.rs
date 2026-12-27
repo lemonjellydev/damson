@@ -2,8 +2,11 @@
 //! Match local actions by call ID and network events by session token. Close
 //! the audio gate before waiting on a peer or driver during local hangup.
 use super::devices::Devices;
+use super::screen::{Channel, Screens};
 use super::{Bond, CallEnd, CallId, CallPhase, CallState, ChatId, Tell, Ticket, Voice, Worker};
+use crate::link::Ask;
 use crate::link::Device;
+use damson_transport::Bulk;
 use damson_transport::voice::{CallEvent, CallId as Token};
 use std::time::{Duration, Instant};
 
@@ -32,6 +35,7 @@ fn closing_status(previous: (Device, Device), current: (Device, Device)) -> (Dev
 pub(super) struct Media {
     pub(super) state: CallState,
     token: Token,
+    screens: Screens,
     crossed: bool,
     devices: Option<Devices>,
     reported: Option<(Device, Device)>,
@@ -59,6 +63,23 @@ impl Worker<'_> {
             .as_ref()
             .is_some_and(|m| m.state.chat != chat && m.state.phase != CallPhase::Ringing)
     }
+    /// Files and pictures of all chats use the same uplink. Tell this session
+    /// what the others send, so that together they leave room for voice.
+    pub(super) fn share_uplink(&mut self, index: usize) {
+        if self.media.is_none() {
+            return;
+        }
+        let others = self
+            .talks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .filter_map(|(_, talk)| talk.session.as_ref())
+            .fold(Bulk::default(), |all, session| all.join(session.bulk()));
+        if let Some(session) = self.talks[index].session.as_mut() {
+            session.share_uplink(others);
+        }
+    }
     fn show_call(&mut self, chat: ChatId, id: CallId, token: Token, phase: CallPhase) {
         let state = CallState {
             id,
@@ -71,6 +92,7 @@ impl Worker<'_> {
             state,
             token,
             crossed: false,
+            screens: Screens::default(),
             devices: None,
             reported: None,
         });
@@ -186,7 +208,7 @@ impl Worker<'_> {
         self.end_call_with(id, CallEnd::Mine)
     }
     fn end_call_with(&mut self, id: CallId, why: CallEnd) {
-        let Some(m) = self.media.take_if(|m| m.state.id == id) else {
+        let Some(mut m) = self.media.take_if(|m| m.state.id == id) else {
             return;
         };
         let chat = m.state.chat.0 as usize;
@@ -195,6 +217,7 @@ impl Worker<'_> {
         // shutdown so a stalled local driver cannot delay remote microphone shutdown.
         let until = deadline();
         self.out.audio.close();
+        m.screens = Screens::default();
         let failed = self.talks[chat]
             .session
             .as_mut()
@@ -217,6 +240,7 @@ impl Worker<'_> {
     }
     fn finish_devices(&mut self, m: Media, why: CallEnd, until: Instant) {
         let call = m.state.id;
+        drop(m.screens);
         let Some(mut devices) = m.devices else {
             self.out.emit(Tell::CallEnded { call, why });
             return;
@@ -337,6 +361,26 @@ impl Worker<'_> {
                 m.state.phase = CallPhase::Talking;
                 m.devices = Some(Devices::start(&self.out.audio, m.state.id));
                 self.out.emit(Tell::Call(m.state));
+                let available = self.talks[i]
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.supports_screen());
+                m.screens.connected(m.state.id, available, self.out);
+            }
+            CallEvent::Screen(token, packet) => {
+                if let Some(m) = self.media.as_mut().filter(|m| m.matches(chat, token)) {
+                    m.screens.receive(m.state.id, self.out, packet);
+                }
+            }
+            CallEvent::Picture(token, view, data) => {
+                if let Some(m) = self.media.as_mut().filter(|m| m.matches(chat, token)) {
+                    m.screens.picture(view, data);
+                }
+            }
+            CallEvent::PictureSent(token, took) => {
+                if let Some(m) = self.media.as_mut().filter(|m| m.matches(chat, token)) {
+                    m.screens.picture_sent(took);
+                }
             }
             CallEvent::Playback(token, data) => {
                 if let Some(m) = self.media.as_ref().filter(|m| m.matches(chat, token)) {
@@ -366,6 +410,28 @@ impl Worker<'_> {
             CallEvent::Ignored => {}
         }
     }
+    pub(super) fn control_screen(&mut self, call: CallId, ask: Ask) {
+        let Some(m) = self
+            .media
+            .as_mut()
+            .filter(|m| m.state.id == call && m.state.phase == CallPhase::Talking)
+        else {
+            return;
+        };
+        let index = m.state.chat.0 as usize;
+        if let Some(session) = self.talks[index].session.as_mut() {
+            let mut channel = Channel {
+                call,
+                token: m.token,
+                session,
+                out: self.out,
+            };
+            if m.screens.command(&mut channel, ask).is_err() {
+                self.disconnect(index);
+            }
+        }
+    }
+
     pub(super) fn pump_audio(&mut self) -> bool {
         if let Some(closing) = &self.draining {
             if !closing.devices.done() {
@@ -413,6 +479,22 @@ impl Worker<'_> {
                 && s.voice(m.token, data, deadline()).is_err()
             {
                 self.disconnect(i);
+                return false;
+            }
+        }
+        let index = m.state.chat.0 as usize;
+        self.share_uplink(index);
+        if let Some(m) = self.media.as_mut()
+            && let Some(session) = self.talks[index].session.as_mut()
+        {
+            let mut channel = Channel {
+                call,
+                token: m.token,
+                session,
+                out: self.out,
+            };
+            if m.screens.pump(&mut channel).is_err() {
+                self.disconnect(index);
                 return false;
             }
         }

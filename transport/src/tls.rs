@@ -339,9 +339,16 @@ impl Write for TimedSocket {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Protocol {
+    Basic,
+    Routing,
+    Screen,
+}
+
 pub(super) struct Link {
     tls: Connection,
-    pub(super) protocol_v2: bool,
+    pub(super) protocol: Protocol,
     socket: TimedSocket,
 }
 
@@ -413,7 +420,7 @@ impl Link {
         Ok(Self {
             tls,
             socket,
-            protocol_v2: false,
+            protocol: Protocol::Basic,
         })
     }
 

@@ -5,7 +5,7 @@ import "../fonts/Scada-Bold.ttf";
 import { About, Art, Bell, Call, CallItem, ChatItem, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, ShortcutItem, Shortcuts, Skin, Start, Talk, Tip, UnfinishedItem } from "shared.slint";
 import { Band, Field, GlyphButton, Label, MenuLayer, Portrait, ThinBar } from "parts.slint";
 import { BellButton, BellLayer } from "bell.slint";
-import { EndButtons, IncomingCall, SoundButtons } from "call.slint";
+import { EndButtons, IncomingCall, ScreenView, SoundButtons } from "call.slint";
 import { Pane } from "chat.slint";
 import { PersonLayer } from "person.slint";
 import { Parts, StartPage } from "pages.slint";
@@ -168,13 +168,13 @@ component CallStrip inherits Rectangle {
             else if Tip.text == self.accessible-label { Tip.text = ""; }
         }
         accessible-role: button;
-        accessible-label: call.name + ": " + call.doing;
+        accessible-label: call.name + ": " + call.brief;
         accessible-action-default => { self.clicked(); }
         Rectangle { border-radius: 4px; background: visit.has-hover ? Skin.touch : transparent; }
     }
     Portrait { x: root.narrow ? round((parent.width - 36px) / 2px) * 1px : 11px; y: 6px; width: 36px; height: 36px; initial: call.initial; state: call.state; }
     if !root.narrow: Label { x: 57px; y: 7px; height: 19px; width: start.x - 61px; text: call.name; color: Skin.text; font-size: 15px; font-weight: 700; overflow: elide; }
-    if !root.narrow: Label { x: 57px; y: 25px; height: 14px; width: start.x - 61px; text: call.doing; font-size: 11px; color: call.silent ? Skin.text : Skin.dim; overflow: elide; }
+    if !root.narrow: Label { x: 57px; y: 25px; height: 14px; width: start.x - 61px; text: call.brief; font-size: 11px; color: call.silent ? Skin.text : Skin.dim; overflow: elide; }
     start := SoundButtons {
         call: call;
         x: !root.narrow ? stop.x - self.width : root.two-rows ? round((parent.width - self.width) / 2px) * 1px : stop.x - self.width;
@@ -434,5 +434,48 @@ export component ChatWindow inherits Window {
     }
     PersonLayer { }
     IncomingCall { top: 84px; }
+    MenuLayer { }
+}
+
+// A watched screen beside the other windows or on the whole display.
+export component ScreenWindow inherits Window {
+    callback grab();
+    callback minimize();
+    callback maximize();
+    callback shut();
+    private property <bool> full: Call.view == "full";
+    private property <length> rim: root.full ? 0px : 1px;
+
+    title: Call.now.length > 0 ? "Screen of " + Call.now[0].name : "Damson";
+    no-frame: true;
+    resize-border-width: root.full ? 0px : 5px;
+    background: Skin.edge;
+    preferred-width: 642px;
+    preferred-height: 389px;
+    min-width: 280px;
+    min-height: 190px;
+    default-font-family: "Scada";
+    default-font-size: 12px;
+
+    Rectangle {
+        background: black;
+        x: root.rim; y: root.rim;
+        width: root.width - 2 * root.rim;
+        height: root.height - 2 * root.rim;
+        if !root.full: Band {
+            x: 0px; y: 0px;
+            title: root.title;
+            logo: true;
+            grab => { root.grab(); }
+            minimize => { root.minimize(); }
+            maximize => { root.maximize(); }
+            shut => { root.shut(); }
+        }
+        for call in Call.now: Rectangle {
+            y: root.full ? 0px : 28px;
+            height: parent.height - self.y;
+            if call.offer == "watching": ScreenView { call: call; }
+        }
+    }
     MenuLayer { }
 }

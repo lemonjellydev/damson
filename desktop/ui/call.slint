@@ -1,6 +1,6 @@
 // Presents a call in the window that shows it.
-import { Call, CallItem, Mine, Person, Skin, Talk } from "shared.slint";
-import { GlyphButton, Label, Portrait, TextButton } from "parts.slint";
+import { Art, Call, CallItem, Menu, Mine, Person, Skin, Talk, Tip } from "shared.slint";
+import { Glyph, GlyphButton, Label, Portrait, SplitButton, TextButton } from "parts.slint";
 
 // Pop-up for an unanswered call. It never takes the keyboard focus, so typing
 // cannot answer or decline, and the rest of the window stays usable.
@@ -55,6 +55,39 @@ component DeafenButton inherits GlyphButton {
     clicked => { Call.do(call.id, "Deafen"); }
 }
 
+// Sharing starts only from the menu, and the system then asks what to share.
+component ShareButton inherits GlyphButton {
+    in property <CallItem> call;
+    private property <string> begin: "Choose Screen or Window…";
+    private property <string> audio: "System audio (may include other apps)";
+    // A new decision every time the menu opens.
+    private property <bool> with-audio;
+    private property <int> times: Menu.times;
+    changed times => {
+        if Menu.from == "screen" && Menu.about == call.id {
+            if Menu.picked == root.begin { Call.share(call.id, root.with-audio); }
+            if Menu.picked == root.audio {
+                root.with-audio = !root.with-audio;
+                Menu.on = root.with-audio ? root.audio : "";
+                Menu.open = true;
+            }
+        }
+    }
+    glyph: "screen";
+    label: call.share != "on" ? "Share Screen" : call.share-audio ? "Stop Sharing Screen and Audio" : "Stop Sharing";
+    on: call.share == "on";
+    faded: !call.can-share;
+    clicked => {
+        // This also dismisses the notice of a failed start.
+        if call.share != "" { Call.do(call.id, "Stop Sharing"); }
+        if call.share != "on" {
+            root.with-audio = false;
+            Menu.about = call.id;
+            Menu.show("screen", root.absolute-position.x, root.absolute-position.y + root.height + 4px, Call.system-audio ? [root.begin, "-", root.audio] : [root.begin], "");
+        }
+    }
+}
+
 component HangUpButton inherits GlyphButton {
     in property <CallItem> call;
     glyph: "hangup";
@@ -87,22 +120,125 @@ export component EndButtons inherits HorizontalLayout {
     if call.stage == "over": CloseButton { call: call; above: true; }
 }
 
+// The screen of the friend among the participants. A click starts to watch it
+// or brings it back from another view.
+component ScreenTile inherits Rectangle {
+    in property <CallItem> call;
+    // There is room for words, and for the picture in the panel.
+    in property <bool> large;
+    private property <bool> live: call.offer == "watching" && Call.view == "inline" && Call.shape > 0;
+    private property <bool> able: Talk.unviewable == "";
+    private property <string> word: !root.able ? "Unavailable" : call.offer == "failed" ? "Try Again" : call.offer == "watching" ? "Show Here" : "Watch";
+    private property <string> label: !root.able ? Talk.unviewable : (call.offer == "failed" ? "The screen can't be shown. Try again" : call.offer == "watching" ? "Show the screen" : "Watch the screen") + (call.offer-audio ? ", with sound" : "");
+    function act() {
+        if root.able { Tip.text = ""; Call.watch(call.id, root.large ? "inline" : "apart"); }
+    }
+    border-radius: 4px;
+    background: Skin.sign(call.state);
+    accessible-role: button;
+    accessible-enabled: root.able;
+    accessible-label: root.label;
+    accessible-action-default => { root.act(); }
+    area := TouchArea {
+        mouse-cursor: root.able ? pointer : default;
+        clicked => { root.act(); }
+        changed has-hover => {
+            if self.has-hover { Tip.show(root.label, root.absolute-position.x + root.width / 2, root.absolute-position.y + root.height + 5px); }
+            else if Tip.text == root.label { Tip.text = ""; }
+        }
+    }
+    scope := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.act(); return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px;
+        border-radius: 2px;
+        background: Skin.dark ? #454148 : #d3d0cc;
+        if root.live: Image {
+            width: parent.width; height: parent.height;
+            source: Call.picture(Call.picture-number, round(self.width / 1px * Art.scale));
+            image-fit: contain;
+        }
+        if !root.live: Glyph { x: round((parent.width - 16px) / 2px) * 1px; y: root.large ? 13px : round((parent.height - 16px) / 2px) * 1px; kind: "screen"; ink: area.has-hover && root.able ? Skin.text : Skin.dim; }
+        if !root.live && root.large: Label { y: 35px; width: parent.width; height: 15px; horizontal-alignment: center; text: root.word; color: root.able ? Skin.text : Skin.dim; overflow: elide; }
+    }
+    if scope.has-focus: Rectangle { border-width: 1px; border-color: Skin.accent; border-radius: 4px; }
+}
+
+// A watched screen with the controls for its view. They disappear while the
+// pointer rests, so that they don't cover the picture.
+export component ScreenView inherits Rectangle {
+    in property <CallItem> call;
+    private property <length> high: min(root.height, root.width / max(0.01, Call.shape));
+    private property <length> wide: Call.shape == 0 ? root.width : round(root.high * Call.shape / 1px) * 1px;
+    private property <bool> awake;
+    function wake() { if root.awake { rest.restart(); } root.awake = true; }
+    rest := Timer { interval: 2.5s; running: root.awake; triggered => { root.awake = false; } }
+    accessible-role: groupbox;
+    accessible-label: "Screen of " + call.name;
+    area := TouchArea {
+        mouse-cursor: Call.view != "full" || root.awake || over.has-hover ? default : none;
+        double-clicked => { Call.watch(call.id, "full"); }
+        pointer-event(event) => { if event.kind == PointerEventKind.move { root.wake(); } }
+        changed has-hover => { if !self.has-hover { root.awake = false; } }
+        if Call.shape > 0: Image {
+            width: root.wide; height: round(root.high / 1px) * 1px;
+            x: round((root.width - self.width) / 2px) * 1px; y: round((root.height - self.height) / 2px) * 1px;
+            source: Call.picture(Call.picture-number, round(self.width / 1px * Art.scale));
+            image-fit: fill;
+        }
+        if Call.shape == 0: Label { width: parent.width; height: parent.height; horizontal-alignment: center; text: "Waiting for the picture"; color: Call.view == "inline" ? Skin.dim : #b0aab2; }
+        over := TouchArea {
+            x: max(0px, round((root.width + root.wide) / 2px) * 1px - self.width - 8px); y: parent.height - self.height - 8px;
+            width: bar.preferred-width + 6px; height: 34px;
+            opacity: root.awake || self.has-hover ? 1 : 0;
+            Rectangle { background: Skin.page; border-width: 1px; border-color: Skin.dim; border-radius: 6px; }
+            bar := HorizontalLayout {
+                x: 3px; y: 3px; width: self.preferred-width; height: 28px;
+                // The other windows are covered, so the call needs its controls here.
+                if Call.view == "full" && call.stage == "on": MuteButton { call: call; above: true; changed focused => { root.wake(); } }
+                if Call.view == "full" && call.stage == "on": DeafenButton { call: call; above: true; changed focused => { root.wake(); } }
+                if Call.view == "full" && call.stage == "on": HangUpButton { call: call; above: true; changed focused => { root.wake(); } }
+                if Call.view == "full": Rectangle { width: 9px; Rectangle { x: 4px; y: 6px; width: 1px; height: 16px; background: Skin.line; } }
+                if Call.view != "full": VerticalLayout { alignment: center; SplitButton {
+                    joined: Call.view == "inline"; above: true;
+                    label: self.joined ? "Pop Out" : "Show in Chat";
+                    clicked => { Call.watch(call.id, self.joined ? "apart" : "inline"); }
+                } }
+                GlyphButton { glyph: "full"; above: true; on: Call.view == "full"; label: self.on ? "Exit Full Screen" : "Full Screen"; clicked => { Call.watch(call.id, "full"); } changed focused => { root.wake(); } }
+                // The other window has a button for this in its title bar.
+                if Call.view != "apart": GlyphButton { glyph: "close"; above: true; label: "Stop Watching"; clicked => { Call.do(call.id, "Stop Watching"); } changed focused => { root.wake(); } }
+            }
+        }
+    }
+}
+
 // The participants and the call controls above the messages of the open chat.
-// The height decides between one row and large pictures. The heading already has
-// the friend and the button for another call, so a finished call shows neither.
+// The height decides between one row and large pictures. A watched screen takes
+// the room above one row. The heading already has the friend and the button for
+// another call, so a finished call shows neither.
 export component CallPanel inherits Rectangle {
     in property <CallItem> call;
     private property <bool> over: call.stage == "over";
-    private property <bool> tall: root.height > 100px;
+    private property <bool> screen: Call.view == "inline" && root.height > 100px;
+    private property <bool> tall: root.height > 100px && !root.screen;
+    private property <length> strip: root.screen ? 48px : root.height;
+    private property <length> top: root.height - root.strip;
+    private property <bool> tile: call.offer != "" && !root.screen;
+    private property <length> tile-width: !root.tall ? 56px : root.width < 340px ? 64px : 114px;
     private property <length> face: root.tall ? 64px : 36px;
     private property <length> step: root.tall ? 96px : 41px;
-    private property <length> from: root.tall ? round((root.width - root.step - root.face) / 2px) * 1px : 21px;
+    private property <length> from: root.tall ? round((root.width - root.step - root.face - (root.tile ? root.tile-width + 32px : 0px)) / 2px) * 1px : 21px;
     background: Skin.page;
     accessible-role: groupbox;
     accessible-label: call.name + ": " + call.doing;
     Rectangle { y: parent.height - 1px; height: 1px; background: Skin.line; }
     if !root.over: friend := TouchArea {
-        x: root.from; y: root.tall ? 14px : 6px; width: root.face; height: root.face;
+        x: root.from; y: root.top + (root.tall ? 14px : 6px); width: root.face; height: root.face;
         mouse-cursor: pointer;
         clicked => { Person.show(Talk.id, self.absolute-position.x, self.absolute-position.y + self.height + 6px); }
         accessible-role: button;
@@ -110,24 +246,36 @@ export component CallPanel inherits Rectangle {
         accessible-action-default => { self.clicked(); }
         Portrait { width: root.face; height: root.face; initial: call.initial; state: call.state; }
     }
-    if !root.over: Portrait { x: root.from + root.step; y: root.tall ? 14px : 6px; width: root.face; height: root.face; initial: Mine.initial; state: Mine.standing == "Online" ? "online" : "offline"; }
+    if !root.over: Portrait { x: root.from + root.step; y: root.top + (root.tall ? 14px : 6px); width: root.face; height: root.face; initial: Mine.initial; state: Mine.standing == "Online" ? "online" : "offline"; }
     if root.tall: Label { x: root.from - 14px; y: 82px; width: root.face + 28px; height: 16px; text: call.name; font-weight: 700; horizontal-alignment: center; overflow: elide; }
     if root.tall: Label { x: root.from + root.step - 14px; y: 82px; width: root.face + 28px; height: 16px; text: Mine.name; font-weight: 700; horizontal-alignment: center; overflow: elide; }
+    if root.tile: ScreenTile { x: root.from + 2 * root.step; y: root.tall ? 14px : 6px; width: root.tile-width; height: root.face; call: call; large: root.tall; }
+    if root.tile && root.tall: Label { x: root.from + 2 * root.step - 14px; y: 82px; width: root.tile-width + 28px; height: 16px; text: call.offer == "failed" ? "Can't be shown" : "Shared screen"; font-weight: 700; horizontal-alignment: center; overflow: elide; }
+    if root.screen: ScreenView { x: 12px; y: 10px; width: parent.width - 24px; height: root.top - 14px; call: call; }
     Label {
-        x: root.tall ? 12px : root.over ? 21px : root.from + root.step + root.face + 10px;
-        y: root.tall ? 101px : round((parent.height - self.height) / 2px) * 1px - 1px;
+        x: root.tall ? 12px : root.over ? 21px : root.from + root.step + root.face + 10px + (root.tile ? root.tile-width + 5px : 0px);
+        y: root.tall ? 101px : root.top + round((root.strip - self.height) / 2px) * 1px - 1px;
         width: max(0px, root.tall ? root.width - 24px : controls.x - self.x - 6px); height: 15px;
         text: call.doing; color: call.silent ? Skin.text : Skin.dim;
         horizontal-alignment: root.tall ? center : left; overflow: elide;
     }
     controls := HorizontalLayout {
         x: root.tall ? round((root.width - self.width) / 2px) * 1px : root.width - self.width - 8px;
-        y: root.tall ? 122px : round((parent.height - self.height) / 2px) * 1px;
+        y: root.tall ? 122px : root.top + round((root.strip - self.height) / 2px) * 1px;
         width: self.preferred-width; height: root.tall ? 30px : 28px;
         spacing: root.tall ? 6px : 0px;
         if call.stage == "on": MuteButton { call: call; framed: root.tall; width: root.tall ? 44px : 28px; height: parent.height; }
         if call.stage == "on": DeafenButton { call: call; framed: root.tall; width: root.tall ? 44px : 28px; height: parent.height; }
+        if call.stage == "on": ShareButton { call: call; framed: root.tall; width: root.tall ? 44px : 28px; height: parent.height; }
         if call.stage == "calling" || call.stage == "starting" || call.stage == "on": HangUpButton { call: call; framed: root.tall; width: root.tall ? 44px : 28px; height: parent.height; }
         if root.over: CloseButton { call: call; }
+    }
+    // Pulling the lower edge resizes a watched screen.
+    if root.screen: edge := TouchArea {
+        y: parent.height - 8px; height: 8px;
+        mouse-cursor: ns-resize;
+        moved => { if self.pressed { Call.tall = max(162px, root.height + self.mouse-y - self.pressed-y); } }
+        double-clicked => { Call.tall = 0px; }
+        Rectangle { y: 3px; width: 34px; height: 3px; border-radius: 1.5px; background: edge.has-hover || edge.pressed ? Skin.accent : Skin.dim.transparentize(0.6); }
     }
 }

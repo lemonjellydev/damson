@@ -6,6 +6,7 @@ use crate::app::{App, ask_app, later, soon, with_app};
 use crate::dock::{self, Rect, Side};
 use crate::keys;
 use crate::link::Layout;
+use crate::screens::View;
 use crate::{Art, Question};
 use slint::winit_030::{CustomApplicationHandler, EventResult, WinitWindowAccessor, winit};
 use slint::{ComponentHandle, Global, PhysicalPosition, PhysicalSize};
@@ -24,6 +25,8 @@ const ALONE_WIDE: f32 = 640.0;
 /// Leave more than the snap tolerance after a layout change to avoid
 /// immediately docking a deliberately detached chat.
 const GAP: f32 = 24.0;
+/// Initial size of the window for a watched screen, in logical pixels.
+const SCREEN: (f32, f32) = (642.0, 389.0);
 /// Allow the main window to repaint before hiding the detached chat.
 const HANDOVER: Duration = Duration::from_millis(60);
 /// Delay repositioning until the window exits maximized mode.
@@ -33,6 +36,8 @@ const RESTORE: Duration = Duration::from_millis(250);
 pub enum Which {
     Main,
     Chat,
+    /// A watched screen, in its own window or covering the display.
+    Screen,
 }
 
 /// Current host of the conversation pane.
@@ -79,6 +84,7 @@ impl App {
         match which {
             Which::Main => self.main.window(),
             Which::Chat => self.chat.window(),
+            Which::Screen => self.screen_window.window(),
         }
     }
 
@@ -242,6 +248,73 @@ impl App {
         }
     }
 
+    // Watched screen
+
+    /// Present a watched screen outside the panel, or hide its window again.
+    pub fn place_screen(&mut self, view: View) {
+        let before = std::mem::replace(&mut self.viewer, view);
+        if before == view {
+            return;
+        }
+        let covers = |view| matches!(view, View::Full { .. });
+        let window = self.screen_window.window();
+        if before == View::Inline {
+            // Full screen from the panel covers the display of the main window.
+            let last = self
+                .screen_at
+                .filter(|at| view == View::Apart && self.reachable(*at));
+            let at = last.unwrap_or_else(|| self.beside_main());
+            // The system reports a covered window again if it still is.
+            self.away[Which::Screen as usize] = false;
+            place(window, at);
+            let _ = self.screen_window.show();
+            show_scale(self);
+            // Scaling keeps the logical size, but `at` is already final.
+            let window = self.screen_window.window();
+            place(window, at);
+            window.set_minimized(false);
+            window.with_winit_window(finish);
+            self.show_picture();
+        } else if before == View::Apart && !window.is_maximized() && !window.is_minimized() {
+            self.screen_at = Some(rect(window));
+        }
+        let window = self.screen_window.window();
+        if covers(before) != covers(view) {
+            cover(window, covers(view));
+        }
+        if view == View::Inline {
+            self.drag.take_if(
+                |drag| matches!(drag, Drag::Move { which, .. } if *which == Which::Screen),
+            );
+            let _ = self.screen_window.hide();
+        }
+    }
+
+    /// Whether the title bar is on a display. One can have been disconnected.
+    fn reachable(&self, at: Rect) -> bool {
+        let inside = |from: i32, size: u32, at: i32| (from..from + size as i32).contains(&at);
+        let found = self.main.window().with_winit_window(|w| {
+            w.available_monitors().any(|screen| {
+                let (from, size) = (screen.position(), screen.size());
+                inside(from.x, size.width, at.x + at.w / 2) && inside(from.y, size.height, at.y)
+            })
+        });
+        found != Some(false)
+    }
+
+    /// First position of the additional window, next to the main one if there is room.
+    fn beside_main(&self) -> Rect {
+        let window = self.main.window();
+        let scale = window.scale_factor();
+        let own = Rect {
+            w: (SCREEN.0 * scale).round() as i32,
+            h: (SCREEN.1 * scale).round() as i32,
+            ..Rect::default()
+        };
+        let at = dock::beside(rect(window), own, Side::Right, (GAP * scale) as i32);
+        self.screen().map_or(at, |s| dock::on_screen(at, s))
+    }
+
     // Window dragging
 
     pub fn grab(&mut self, which: Which) {
@@ -347,6 +420,25 @@ impl App {
     }
 }
 
+/// Cover the whole display. Native full screen on macOS moves the window to a
+/// space of its own, and the transition continues after the call returns.
+/// Hiding the window during it could leave that space behind.
+#[cfg(target_os = "macos")]
+fn cover(window: &slint::Window, on: bool) {
+    use winit::platform::macos::WindowExtMacOS;
+    window.with_winit_window(|w| {
+        // Winit panics if the window isn't on a display.
+        if !on || w.current_monitor().is_some() {
+            w.set_simple_fullscreen(on);
+        }
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn cover(window: &slint::Window, on: bool) {
+    window.set_fullscreen(on);
+}
+
 /// Configure rounded corners for the undecorated Windows frame and load
 /// the embedded application icon for the taskbar.
 #[cfg(windows)]
@@ -447,11 +539,11 @@ pub fn listen(window: &slint::Window, which: Which) {
     });
 }
 
-/// Resize both windows proportionally to preserve their logical dimensions.
+/// Resize the windows proportionally to preserve their logical dimensions.
 pub fn show_scale(app: &mut App) {
     // Combine profile zoom with the display scale exactly once.
     let zoom = f32::from(app.talks.look.now.zoom) / 100.0;
-    for which in [Which::Main, Which::Chat] {
+    for which in [Which::Main, Which::Chat, Which::Screen] {
         let window = app.window(which);
         // An explicit Slint scale override replaces the native display scale.
         let forced = std::env::var("SLINT_SCALE_FACTOR").ok();
@@ -468,11 +560,18 @@ pub fn show_scale(app: &mut App) {
             window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
                 scale_factor: wanted,
             });
-            window.set_size(PhysicalSize::new(grown(size.width), grown(size.height)));
+            if which == Which::Screen && matches!(app.viewer, View::Full { .. }) {
+                // The window keeps covering the display and only its contents scale.
+                let size = size.to_logical(wanted);
+                window.dispatch_event(slint::platform::WindowEvent::Resized { size });
+            } else {
+                window.set_size(PhysicalSize::new(grown(size.width), grown(size.height)));
+            }
         }
     }
     Art::get(&app.main).set_scale(app.main.window().scale_factor());
     Art::get(&app.chat).set_scale(app.chat.window().scale_factor());
+    Art::get(&app.screen_window).set_scale(app.screen_window.window().scale_factor());
 }
 
 pub fn center(app: &App) {

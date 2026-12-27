@@ -18,6 +18,24 @@ pub fn ask(
     system::ask(window, folder, Box::new(answer))
 }
 
+/// Native handle of a window that hosts a system dialog. Only Windows uses one,
+/// and zero stands for no window.
+#[cfg(windows)]
+pub fn owner(window: &slint::Window) -> isize {
+    use slint::winit_030::WinitWindowAccessor;
+    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = window.with_winit_window(|w| match w.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    });
+    handle.flatten().unwrap_or(0)
+}
+
+#[cfg(not(windows))]
+pub fn owner(_: &slint::Window) -> isize {
+    0
+}
+
 #[cfg(target_os = "macos")]
 mod system {
     use super::Answer;
@@ -65,8 +83,6 @@ mod system {
         reason = "Call native Windows dialogs with their SDK bindings"
     )]
     use super::Answer;
-    use slint::winit_030::WinitWindowAccessor;
-    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, ptr::null};
     use windows_sys::Win32::{
         Foundation::HWND,
@@ -91,13 +107,10 @@ mod system {
     // Run the modal dialog on its own thread so the worker and both windows
     // can continue to process events. Only the owning window becomes modal.
     pub fn ask(window: &slint::Window, folder: bool, answer: Answer) -> bool {
-        let owner = window.with_winit_window(|w| match w.window_handle().ok()?.as_raw() {
-            RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
-            _ => None,
-        });
-        let Some(owner) = owner.flatten() else {
+        let owner = super::owner(window);
+        if owner == 0 {
             return false;
-        };
+        }
         std::thread::Builder::new()
             .spawn(move || answer(open(owner as HWND, folder)))
             .is_ok()

@@ -2,7 +2,9 @@
 //! asynchronous worker events. Only the worker starts audio capture, after
 //! both participants have agreed to the call.
 
-use crate::link::{Ask, CallEnd, CallId, CallPhase, CallState, ChatId, Device, Voice};
+use crate::link::{
+    Ask, CallEnd, CallId, CallPhase, CallState, Casting, ChatId, Device, Sharing, Voice,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stage {
@@ -36,6 +38,13 @@ pub struct Call {
     now: Voice,
     asked: Option<Voice>,
     wanted: Voice,
+    /// Screen sharing as the worker last reported it.
+    sharing: Sharing,
+    /// The user stopped watching, and the worker hasn't confirmed it. An older
+    /// report must not open the view again.
+    left: bool,
+    /// The last picture didn't have the size it claimed.
+    refused: bool,
 }
 
 impl Call {
@@ -52,6 +61,9 @@ impl Call {
             now: Voice::default(),
             asked: None,
             wanted: Voice::default(),
+            sharing: Sharing::default(),
+            left: false,
+            refused: false,
         }
     }
 
@@ -86,6 +98,25 @@ impl Call {
 
     pub fn sounding(&self) -> bool {
         self.stage == Stage::Live(CallPhase::Talking)
+    }
+
+    /// Only a confirmed call can share a screen. Without one, nothing is shared,
+    /// whatever the worker reported last.
+    pub fn sharing(&self) -> Sharing {
+        if !self.sounding() {
+            return Sharing::default();
+        }
+        Sharing {
+            watching: self.sharing.watching && !self.left,
+            view_failed: self.sharing.view_failed || self.refused,
+            ..self.sharing
+        }
+    }
+
+    /// The offer whose pictures are shown.
+    pub fn watched(&self) -> Option<u32> {
+        let now = self.sharing();
+        now.remote.filter(|_| now.watching).map(|offer| offer.id)
     }
 
     /// Serialize changes so each worker acknowledgment resolves one request.
@@ -158,6 +189,58 @@ impl Calls {
         let call = self.named(id).filter(|c| c.sounding())?;
         call.wanted.deaf = !call.voice().deaf;
         call.next()
+    }
+
+    /// Ask the system what to share. Nothing is captured until the user has
+    /// chosen a display or window there.
+    pub fn share(&mut self, id: CallId, owner: isize, audio: bool) -> Option<Ask> {
+        let now = self.named(id)?.sharing();
+        let idle = matches!(now.local, Casting::Off | Casting::Failed);
+        (now.available && idle).then_some(Ask::StartSharing {
+            call: id,
+            owner,
+            audio,
+        })
+    }
+
+    /// Stop sharing, close an open picker or dismiss a failure. The indicator
+    /// stays until the worker confirms it, since capture may still be active.
+    pub fn unshare(&mut self, id: CallId) -> Option<Ask> {
+        let now = self.named(id)?.sharing();
+        (now.local != Casting::Off).then_some(Ask::StopSharing(id))
+    }
+
+    pub fn watch(&mut self, id: CallId, watch: bool) -> Option<Ask> {
+        let call = self.named(id)?;
+        let share = call.sharing().remote?.id;
+        if call.watched().is_some() == watch {
+            return None;
+        }
+        call.refused &= !watch;
+        call.left |= !watch;
+        Some(Ask::WatchScreen {
+            call: id,
+            share,
+            watch,
+        })
+    }
+
+    pub fn refuse(&mut self, id: CallId) -> Option<Ask> {
+        let ask = self.watch(id, false)?;
+        self.named(id)?.refused = true;
+        Some(ask)
+    }
+
+    pub fn hear_sharing(&mut self, id: CallId, state: Sharing) -> bool {
+        let Some(call) = self.named(id) else {
+            return false;
+        };
+        let before = call.sharing();
+        // A new offer has nothing to do with the last picture of the old one.
+        call.refused &= call.sharing.remote == state.remote;
+        call.left &= state.watching;
+        call.sharing = state;
+        call.sharing() != before
     }
 
     /// Dismiss a completed call while retaining any unresolved device warning.
@@ -257,7 +340,7 @@ impl Calls {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::link::Ticket;
+    use crate::link::{ScreenOffer, Ticket};
     use CallPhase::{Calling, Connecting, Ringing, Talking};
 
     const FRIEND: ChatId = ChatId(1);
@@ -650,5 +733,168 @@ mod tests {
             );
             assert_eq!(calls.now.is_some(), stays, "{mic:?} {speaker:?}");
         }
+    }
+
+    const OWNER: isize = 7;
+
+    fn offered(id: u32) -> Sharing {
+        Sharing {
+            available: true,
+            remote: Some(ScreenOffer { id, audio: false }),
+            ..Sharing::default()
+        }
+    }
+
+    fn talking(state: Sharing) -> Calls {
+        let mut calls = heard(FIRST, Talking);
+        calls.hear_sharing(FIRST, state);
+        calls
+    }
+
+    fn now(calls: &Calls) -> Sharing {
+        calls.now.unwrap().sharing()
+    }
+
+    #[test]
+    fn a_screen_is_shared_only_in_a_confirmed_call_that_supports_it() {
+        let able = Sharing {
+            available: true,
+            ..Sharing::default()
+        };
+        let start = Ask::StartSharing {
+            call: FIRST,
+            owner: OWNER,
+            audio: true,
+        };
+        assert!(talking(able).share(FIRST, OWNER, true) == Some(start));
+        assert!(talking(able).share(SECOND, OWNER, true).is_none());
+        assert!(heard(FIRST, Talking).share(FIRST, OWNER, true).is_none());
+        for phase in [Ringing, Connecting] {
+            let mut calls = heard(FIRST, phase);
+            calls.hear_sharing(FIRST, able);
+            assert!(calls.share(FIRST, OWNER, true).is_none(), "{phase:?}");
+        }
+        let mut ending = talking(able);
+        assert!(ending.end(FIRST).is_some());
+        assert!(ending.share(FIRST, OWNER, true).is_none());
+    }
+
+    #[test]
+    fn sharing_starts_once_and_can_always_be_stopped() {
+        let with = |local| {
+            talking(Sharing {
+                available: true,
+                local,
+                ..Sharing::default()
+            })
+        };
+        let live = Casting::Live {
+            audio: false,
+            viewer: true,
+        };
+        let stop = Some(Ask::StopSharing(FIRST));
+        for local in [Casting::Choosing, live] {
+            assert!(
+                with(local).share(FIRST, OWNER, false).is_none(),
+                "{local:?}"
+            );
+            let mut calls = with(local);
+            assert!(calls.unshare(FIRST) == stop, "{local:?}");
+            // The worker may still capture until it confirms the end.
+            assert_eq!(now(&calls).local, local);
+        }
+        assert!(with(Casting::Failed).share(FIRST, OWNER, false).is_some());
+        assert!(with(Casting::Failed).unshare(FIRST) == stop);
+        assert!(with(Casting::Off).unshare(FIRST).is_none());
+        assert!(with(live).unshare(SECOND).is_none());
+    }
+
+    #[test]
+    fn watching_names_the_current_offer() {
+        let ask = |share, watch| {
+            Some(Ask::WatchScreen {
+                call: FIRST,
+                share,
+                watch,
+            })
+        };
+        assert!(talking(Sharing::default()).watch(FIRST, true).is_none());
+        let mut calls = talking(offered(4));
+        assert_eq!(calls.now.unwrap().watched(), None);
+        assert!(calls.watch(FIRST, false).is_none());
+        assert!(calls.watch(SECOND, true).is_none());
+        assert!(calls.watch(FIRST, true) == ask(4, true));
+        // Only the worker's report starts the view.
+        assert_eq!(calls.now.unwrap().watched(), None);
+        let watching = |id| Sharing {
+            watching: true,
+            ..offered(id)
+        };
+        assert!(calls.hear_sharing(FIRST, watching(4)));
+        assert_eq!(calls.now.unwrap().watched(), Some(4));
+        assert!(calls.watch(FIRST, true).is_none());
+        assert!(calls.hear_sharing(FIRST, offered(5)));
+        assert_eq!(calls.now.unwrap().watched(), None);
+        assert!(calls.watch(FIRST, true) == ask(5, true));
+        calls.hear_sharing(FIRST, watching(5));
+        assert!(calls.end(FIRST).is_some());
+        assert_eq!(calls.now.unwrap().watched(), None);
+        assert!(calls.watch(FIRST, false).is_none());
+    }
+
+    #[test]
+    fn a_closed_view_stays_closed_until_the_worker_confirms() {
+        let watching = Sharing {
+            watching: true,
+            ..offered(4)
+        };
+        let mut calls = talking(watching);
+        assert!(calls.watch(FIRST, false).is_some());
+        assert_eq!(calls.now.unwrap().watched(), None);
+        assert!(calls.watch(FIRST, false).is_none());
+        // A report that was already on its way, with news about something else.
+        let local = Casting::Choosing;
+        calls.hear_sharing(FIRST, Sharing { local, ..watching });
+        assert_eq!(calls.now.unwrap().watched(), None);
+        // Watching again doesn't revive the old view either.
+        assert!(calls.watch(FIRST, true).is_some());
+        assert_eq!(calls.now.unwrap().watched(), None);
+        calls.hear_sharing(FIRST, offered(4));
+        calls.hear_sharing(FIRST, watching);
+        assert_eq!(calls.now.unwrap().watched(), Some(4));
+    }
+
+    #[test]
+    fn a_refused_picture_is_a_failure_until_the_next_attempt() {
+        let watching = Sharing {
+            watching: true,
+            ..offered(4)
+        };
+        let refused = || {
+            let mut calls = talking(watching);
+            assert!(calls.refuse(FIRST).is_some());
+            assert!(calls.refuse(FIRST).is_none());
+            assert!(now(&calls).view_failed && !now(&calls).watching);
+            // The worker only knows that watching ended.
+            calls.hear_sharing(FIRST, offered(4));
+            assert!(now(&calls).view_failed);
+            calls
+        };
+        let mut again = refused();
+        assert!(again.watch(FIRST, true).is_some());
+        assert!(!now(&again).view_failed);
+        let mut other = refused();
+        other.hear_sharing(FIRST, offered(5));
+        assert!(!now(&other).view_failed);
+    }
+
+    #[test]
+    fn a_report_about_another_call_changes_nothing() {
+        let mut calls = talking(offered(4));
+        assert!(!calls.hear_sharing(SECOND, Sharing::default()));
+        assert!(!calls.hear_sharing(FIRST, offered(4)), "no news");
+        assert_eq!(now(&calls).remote.map(|o| o.id), Some(4));
+        calls.hear(state(SECOND, Talking, Voice::default()));
+        assert_eq!(now(&calls), Sharing::default());
     }
 }

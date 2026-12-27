@@ -1,5 +1,5 @@
 //! Run one decoder in a capability-free AppContainer. Only the two pipe
-//! ends are inheritable. Each picture owns a temporary profile.
+//! ends are inheritable. Each picture or watched view owns a temporary profile.
 #![expect(
     unsafe_code,
     reason = "Configure and verify the child before sending any bytes"
@@ -98,7 +98,7 @@ pub(crate) fn previews_supported() -> bool {
     executable().is_some()
 }
 
-// A decoder may still be releasing its child after the worker stops.
+// The last view may still be releasing its child after the worker stops.
 // Close admission before draining so no late decoder can create storage.
 struct Profiles {
     closing: bool,
@@ -435,6 +435,14 @@ fn start(
         return Err(ErrorKind::PermissionDenied.into());
     }
     Ok(process)
+}
+
+pub(super) fn open_view() -> Option<impl FnMut(&[u8]) -> Option<Picture>> {
+    let container = Container::create().ok()?;
+    Some(move |bytes: &[u8]| {
+        let until = Instant::now() + Duration::from_secs(5);
+        exchange(&container, Kind::Screen, bytes, until).ok()
+    })
 }
 
 pub(super) fn decode(kind: Kind, data: &[u8]) -> io::Result<Picture> {

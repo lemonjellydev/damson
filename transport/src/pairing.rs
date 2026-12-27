@@ -1008,6 +1008,7 @@ impl Session {
             files: Some(crate::files::Files::default()),
             calls: Some(crate::voice::Calls::new(role)),
             status: Default::default(),
+            others: Default::default(),
         })
     }
 }

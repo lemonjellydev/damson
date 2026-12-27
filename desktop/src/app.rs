@@ -6,6 +6,7 @@
 
 use crate::calls::Stage;
 use crate::choose;
+use crate::dock::Rect;
 use crate::hotkeys::{self, Hold, Hotkeys};
 use crate::keys::{Action, Chord, Editor, GLOBAL, Keys, LOCAL, Press, Refusal};
 use crate::link::ManageProblem::DurabilityUnknown;
@@ -15,13 +16,14 @@ use crate::link::{
 };
 use crate::media::Need;
 use crate::runtime::{self, Handle};
+use crate::screens::View;
 use crate::talks::{Change, Compared, Finding, Inviting, Joining, Talks, too_long};
 use crate::view::TalkKey;
 use crate::windows::{Drag, Place, Which, center, show_scale};
 use crate::{
     Bell, Call, CallItem, ChatItem, ChatWindow, Invite, Line, Lookup, MainWindow, Menu, Mine,
-    Options, Person, ProfileItem, Question, ShortcutItem, Shortcuts, Skin, Start, Talk, Tip, clock,
-    view,
+    Options, Person, ProfileItem, Question, ScreenWindow, ShortcutItem, Shortcuts, Skin, Start,
+    Talk, Tip, clock, view,
 };
 use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::keyboard::ModifiersState;
@@ -137,6 +139,8 @@ fn update_rows(rows: &VecModel<ChatItem>, new: Vec<ChatItem>) {
 pub struct App {
     pub main: MainWindow,
     pub chat: ChatWindow,
+    /// Hosts a watched screen outside the panel of the call.
+    pub screen_window: ScreenWindow,
     pub list: Rc<VecModel<ChatItem>>,
     /// Friend requests behind the notification bell.
     pub requests: Rc<VecModel<ChatItem>>,
@@ -200,12 +204,23 @@ pub struct App {
     grown: i32,
     /// Generation of the decoded pictures, for rows that already exist.
     pictures: i32,
+    /// Selected view of the watched screen.
+    pub view: View,
+    /// View that `screen_window` currently presents. It is hidden for `Inline`.
+    pub viewer: View,
+    /// Last bounds of the additional window.
+    pub screen_at: Option<Rect>,
+    /// Generation of the pictures of the watched screen.
+    pub pictured: i32,
+    /// Windows that are covered or minimized, in the order of `Which`.
+    pub away: [bool; 3],
 }
 
 impl App {
     pub fn new(
         main: MainWindow,
         chat: ChatWindow,
+        screen_window: ScreenWindow,
         list: Rc<VecModel<ChatItem>>,
         lines: Rc<VecModel<Line>>,
         core: Handle,
@@ -213,6 +228,7 @@ impl App {
         Self {
             main,
             chat,
+            screen_window,
             list,
             requests: Rc::default(),
             lines,
@@ -251,6 +267,11 @@ impl App {
             newest: 0,
             grown: 0,
             pictures: 0,
+            view: View::default(),
+            viewer: View::default(),
+            screen_at: None,
+            pictured: 0,
+            away: [false; 3],
         }
     }
 }
@@ -387,7 +408,8 @@ impl App {
 
     fn question_in(&self, window: Which) -> Question<'_> {
         match window {
-            Which::Main => Question::get(&self.main),
+            // The window of a watched screen has no dialogs.
+            Which::Main | Which::Screen => Question::get(&self.main),
             Which::Chat => Question::get(&self.chat),
         }
     }
@@ -450,6 +472,7 @@ impl App {
         }
         self.ask(Ask::Shutdown);
         self.main.set_closing(true);
+        self.place_screen(View::Inline);
         let _ = self.chat.hide();
         later(ENDING, |_| drop(slint::quit_event_loop()));
     }
@@ -485,6 +508,11 @@ impl App {
         if change.stopped {
             // Exit if shutdown was requested. Otherwise report an unexpected worker exit.
             return self.lose_core();
+        }
+        match change.screen {
+            Some(true) => return self.show_picture(),
+            Some(false) => return self.refuse_picture(),
+            None => {}
         }
         if change.look {
             let ask = self.talks.next_look();
@@ -684,7 +712,11 @@ impl App {
 
     pub fn right_click(&mut self, which: Which) {
         let [main, chat] = self.talks();
-        let talk = if which == Which::Main { main } else { chat };
+        let talk = match which {
+            Which::Main => main,
+            Which::Chat => chat,
+            Which::Screen => return,
+        };
         talk.set_right_clicks(talk.get_right_clicks() + 1);
     }
 
@@ -1078,6 +1110,8 @@ impl App {
         let ask = match what {
             "Answer" => calls.answer(call.id),
             "End" => calls.end(call.id),
+            "Stop Sharing" => calls.unshare(call.id),
+            "Stop Watching" => calls.watch(call.id, false),
             "Mute" => calls.mute(call.id),
             "Deafen" => calls.deafen(call.id),
             "Close" => {
@@ -1140,8 +1174,9 @@ impl App {
         Call::get(&self.chat).set_here(apart);
     }
 
-    fn show_call(&mut self) {
+    pub fn show_call(&mut self) {
         self.hold_keys();
+        self.show_screen();
         let before = self.main.get_call();
         let call = self.talks.calls.now.as_ref();
         let item = call.and_then(|call| {
@@ -1347,13 +1382,6 @@ impl App {
         self.ask(ask);
     }
 
-    /// Pause animations in a window nobody can see.
-    pub fn set_away(&self, which: Which, away: bool) {
-        let [main, chat] = self.talks();
-        let talk = if which == Which::Main { main } else { chat };
-        talk.set_away(away);
-    }
-
     /// Let the visible rows read their pixels again.
     fn show_pictures(&mut self) {
         self.pictures = self.pictures.wrapping_add(1);
@@ -1432,7 +1460,7 @@ impl App {
 
     fn person(&self, window: Which) -> Person<'_> {
         match window {
-            Which::Main => Person::get(&self.main),
+            Which::Main | Which::Screen => Person::get(&self.main),
             Which::Chat => Person::get(&self.chat),
         }
     }
@@ -1707,6 +1735,10 @@ impl App {
             return !pass;
         }
         if press == Press::Escape {
+            if self.focused == Some(Which::Screen) && matches!(self.view, View::Full { .. }) {
+                soon(App::leave_full_screen);
+                return true;
+            }
             // An open menu has no focus of its own.
             let menus = [Menu::get(&self.main), Menu::get(&self.chat)];
             let open = menus.iter().any(Menu::get_open);
@@ -2022,7 +2054,11 @@ impl App {
     /// Avoid relayout on unrelated updates because scaling can reposition both windows.
     fn show_look(&mut self) {
         let look = self.talks.look.now;
-        for skin in [Skin::get(&self.main), Skin::get(&self.chat)] {
+        for skin in [
+            Skin::get(&self.main),
+            Skin::get(&self.chat),
+            Skin::get(&self.screen_window),
+        ] {
             skin.set_dark(look.dark);
         }
         let problem = self.talks.look.problem.map(view::not_saved);

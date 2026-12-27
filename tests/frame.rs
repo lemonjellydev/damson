@@ -360,3 +360,92 @@ fn invalid_file_content_cannot_be_sent_or_accepted() {
         );
     }
 }
+
+#[test]
+fn screen_packets_bind_a_view_to_one_share_and_reject_invalid_lengths() {
+    use damson_core::voice::{
+        Packet, SAMPLES,
+        screen::{PIECE_BYTES, Screen::*, View},
+    };
+    let view = View { share: 1, watch: 3 };
+    let frame = |value| Frame::Call {
+        id: ID,
+        packet: Packet::Screen(value),
+    };
+    let piece = |last, size| Piece {
+        view,
+        last,
+        bytes: vec![7; size],
+    };
+    for packet in [
+        Offer {
+            share: 1,
+            audio: true,
+        },
+        Stop { share: 1 },
+        Watch(view),
+        Leave(view),
+        Next(view),
+        piece(false, PIECE_BYTES),
+        piece(true, PIECE_BYTES),
+        piece(true, 1),
+        Sound(view, Box::new([-177; SAMPLES])),
+        Got(view),
+    ] {
+        let expected = frame(packet);
+        let mut bytes = vec![];
+        expected.write_to(&mut bytes).unwrap();
+        assert_eq!(bytes[0], 14);
+        assert!(Frame::read_from(&mut bytes.as_slice()).unwrap() == expected);
+        bytes.pop();
+        assert!(Frame::read_from(&mut bytes.as_slice()).is_err());
+    }
+    for packet in [
+        Watch(View { share: 1, watch: 0 }),
+        Stop { share: 0 },
+        piece(true, 0),
+        piece(true, PIECE_BYTES + 1),
+        piece(false, PIECE_BYTES - 1),
+        piece(false, PIECE_BYTES + 1),
+    ] {
+        let mut bytes = vec![];
+        assert!(frame(packet).write_to(&mut bytes).is_err());
+        assert!(bytes.is_empty());
+    }
+    for payload in [
+        &[0, 0, 0, 0, 1, 2][..],
+        &[0, 0, 0, 0, 0, 1],
+        &[1, 0, 0, 0, 1, 0],
+        &[2, 0, 0, 0, 1, 0, 0, 0, 0],
+        &[2, 0, 0, 0, 1, 0, 0, 0, 1, 1],
+        &[5, 0, 0, 0, 1, 0, 0, 0, 1],
+        &[5, 0, 0, 0, 1, 0, 0, 0, 1, 1],
+        &[5, 0, 0, 0, 1, 0, 0, 0, 1, 0, 9],
+        &[5, 0, 0, 0, 1, 0, 0, 0, 1, 2, 9],
+        &[6, 0, 0, 0, 1, 0, 0, 0, 1, 1],
+        &[7, 0, 0, 0, 1, 0, 0, 0, 1, 1],
+        &[8, 0, 0, 0, 1, 0, 0, 0, 1],
+    ] {
+        let mut bytes = vec![14];
+        bytes.extend_from_slice(&ID.to_be_bytes());
+        bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(payload);
+        assert_eq!(
+            Frame::read_from(&mut bytes.as_slice())
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+    }
+    let mut oversized = vec![14];
+    oversized.extend_from_slice(&ID.to_be_bytes());
+    oversized.extend_from_slice(&(10 + PIECE_BYTES as u32 + 1).to_be_bytes());
+    assert_eq!(
+        Frame::read_from(&mut oversized.as_slice())
+            .err()
+            .unwrap()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+}
