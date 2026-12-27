@@ -230,10 +230,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         invite.set_requests(ModelRc::from(Rc::clone(&app.requests)));
     }
     for shortcuts in [Shortcuts::get(&app.main), Shortcuts::get(&app.chat)] {
-        let [here, everywhere, talk] = app.shortcuts.each_ref().map(Rc::clone);
-        shortcuts.set_here(ModelRc::from(here));
-        shortcuts.set_everywhere(ModelRc::from(everywhere));
-        shortcuts.set_talk(ModelRc::from(talk));
+        let [general, calls] = app.shortcuts.each_ref().map(Rc::clone);
+        shortcuts.set_general(ModelRc::from(general));
+        shortcuts.set_calls(ModelRc::from(calls));
     }
     APP.set(Some(app));
     with_app(App::listen_to_core);

@@ -38,8 +38,8 @@ pub fn state(chat: &Chat) -> &'static str {
     }
 }
 
-/// A custom status is current only during a connection.
-pub fn status(chat: &Chat) -> &str {
+/// The worker reports the bio of a friend only during a connection.
+pub fn bio(chat: &Chat) -> &str {
     match state(chat) {
         "offline" => "",
         _ => &chat.status,
@@ -47,14 +47,14 @@ pub fn status(chat: &Chat) -> &str {
 }
 
 /// Text below the name. The indicator already shows the connection, so this
-/// stays empty for a friend without an activity or a custom status.
+/// stays empty for a friend without an activity.
 pub fn doing(chat: &Chat) -> String {
     match &chat.playing {
         _ if chat.bond != Bond::Friend => bond(chat).into(),
         Some(playing) if state(chat) == "play" => {
             format!("{}, {}", playing.game, duration(playing.minutes))
         }
-        _ => status(chat).into(),
+        _ => String::new(),
     }
 }
 
@@ -814,7 +814,7 @@ pub fn status_problem(problem: StatusProblem) -> String {
         }
         StatusProblem::Storage(why) => {
             format!(
-                "Damson couldn't confirm the status change. {}",
+                "Damson couldn't confirm that your bio was saved. {}",
                 profile_problem(why)
             )
         }
@@ -847,9 +847,11 @@ fn action_name(action: Action) -> &'static str {
         Action::Settings => "Settings",
         Action::PreviousChat => "Previous chat",
         Action::NextChat => "Next chat",
-        Action::Mute | Action::GlobalMute => "Mute",
-        Action::Deafen | Action::GlobalDeafen => "Deafen",
-        Action::PushToTalk => "Hold to talk",
+        Action::Mute => "Mute",
+        Action::Deafen => "Deafen",
+        Action::GlobalMute => "Mute anywhere",
+        Action::GlobalDeafen => "Deafen anywhere",
+        Action::PushToTalk => "Push to Talk",
     }
 }
 
@@ -1546,8 +1548,8 @@ mod tests {
     }
 
     #[test]
-    fn a_game_and_a_status_show_only_during_a_connection() {
-        let away = "Back at nine";
+    fn a_game_and_a_bio_show_only_during_a_connection() {
+        let about = "Climbs and reads";
         let mut talks = Talks::default();
         let mut shown = |presence, game, status: &str| {
             let status = status.into();
@@ -1555,23 +1557,24 @@ mod tests {
                 status,
                 ..chat(1, "Alpha", presence, game)
             };
-            let status = super::status(&friend).to_owned();
+            let bio = bio(&friend).to_owned();
             talks.chats = vec![friend];
             let row = list(&talks, "", "").remove(0);
             let [state, doing, brief] = [row.state, row.doing, row.brief].map(String::from);
-            (state, doing, brief, status)
+            (state, doing, brief, bio)
         };
-        let says = |state: &str, doing: &str, brief: &str, status: &str| {
-            let [state, doing, brief, status] = [state, doing, brief, status].map(String::from);
-            (state, doing, brief, status)
+        let says = |state: &str, doing: &str, brief: &str, bio: &str| {
+            let [state, doing, brief, bio] = [state, doing, brief, bio].map(String::from);
+            (state, doing, brief, bio)
         };
         for (game, status, during) in [
             (None, "", says("online", "", "", "")),
-            (None, away, says("online", away, away, away)),
+            // The bio belongs to the profile card, not to the list.
+            (None, about, says("online", "", "", about)),
             (
                 Some("Game One"),
-                away,
-                says("play", "Game One, 1 h 12 min", "Game One", away),
+                about,
+                says("play", "Game One, 1 h 12 min", "Game One", about),
             ),
         ] {
             assert_eq!(shown(Presence::Online, game, status), during);

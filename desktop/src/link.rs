@@ -288,7 +288,7 @@ pub struct Chat {
     pub bond: Bond,
     pub presence: Presence,
     pub playing: Option<Playing>,
-    /// Optional status text supplied by the peer.
+    /// Profile bio supplied by the connected friend.
     pub status: String,
     pub verified: bool,
     pub typing: bool,

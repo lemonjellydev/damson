@@ -423,7 +423,7 @@ impl<T: Clone + PartialEq> Setting<T> {
     }
 }
 
-/// The profile's status message and its editor.
+/// The profile bio and its editor.
 #[derive(Default)]
 pub struct Status {
     /// Last value the worker loaded or saved.
@@ -552,7 +552,7 @@ pub struct Change {
     pub look: bool,
     /// Shortcuts or their save result changed.
     pub keys: bool,
-    /// The profile's status message or its save result changed.
+    /// The profile bio or its save result changed.
     pub status: bool,
     pub chats: bool,
     pub talk: Option<ChatId>,

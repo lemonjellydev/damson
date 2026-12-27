@@ -72,7 +72,7 @@ component Card inherits Rectangle {
             }
         }
         if !Person.naming && Person.name != Person.given: Label { height: 15px; text: "Calls themselves " + Person.given; color: Skin.dim; overflow: elide; }
-        if Person.message != "": Text { text: Person.message; color: Skin.text; font-size: 13px; wrap: word-wrap; }
+        if Person.bio != "": Text { text: Person.bio; color: Skin.text; font-size: 13px; wrap: word-wrap; }
         if Person.doing != "": Label { height: 17px; text: Person.doing; color: Skin.play; overflow: elide; }
         if Person.comparing: Compare { }
         if Person.naming: Nickname { }

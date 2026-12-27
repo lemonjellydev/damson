@@ -39,8 +39,8 @@ A display name alone cannot identify someone. Compare verification values
 over a trusted channel. If Damson closes unexpectedly, you may need
 to compare again.
 
-Set a status under **Settings** > **My Profile**. Friends see it only
-while you are connected to them. An empty status clears it.
+Write a short bio under **Settings** > **My Profile**. Friends see it on
+your profile card while you are connected to them.
 
 **Settings** > **Keybindings** lists the shortcuts for search, navigation
 and calls. Mute and Deafen can also have shortcuts that work while another
@@ -66,7 +66,7 @@ send the request, Damson can only recognize a saved contact after the other
 person approves, which uses up their code.
 
 Older builds cannot open a profile while it stores a nickname, a removed
-or blocked contact, or non-default appearance settings. Clear your status,
+or blocked contact, or non-default appearance settings. Clear your bio,
 restore the default shortcuts and remove push to talk before opening the
 profile in a version without them.
 

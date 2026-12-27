@@ -344,11 +344,9 @@ export struct ShortcutItem {
 }
 
 export global Shortcuts {
-    in property <[ShortcutItem]> here;
-    // Registered with the system. Empty where that isn't available.
-    in property <[ShortcutItem]> everywhere;
-    // Push to talk, registered with the system as well. On while it has keys.
-    in property <[ShortcutItem]> talk;
+    in property <[ShortcutItem]> general;
+    // Local call controls followed by any supported system shortcuts.
+    in property <[ShortcutItem]> calls;
     // At least one shortcut differs from its default. Ignores push to talk.
     in property <bool> changed;
     // Failure to save the current shortcuts
@@ -369,10 +367,10 @@ export global Mine {
     // "Online" or "Offline"
     in property <string> standing: "Offline";
     callback do(string);
-    // Editor text of the status message
+    // Editor text of the bio
     in-out property <string> status;
     in property <bool> can-save;
-    // Reason the status message was not saved
+    // Reason the bio was not saved
     in property <string> problem;
     callback write(string);
     callback save();
@@ -423,7 +421,7 @@ export global Person {
     in property <string> initial;
     in property <string> state;
     in property <string> standing;
-    in property <string> message;
+    in property <string> bio;
     in property <string> doing;
     in property <bool> verified;
     // Grouped local verification value and result of comparing the peer's value.

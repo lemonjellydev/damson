@@ -191,8 +191,8 @@ pub struct App {
     /// The key for push to talk, checked by `talk_timer` until it is released.
     talk: Hold,
     talk_timer: slint::Timer,
-    /// Rows of the Keybindings page: this program, all programs, push to talk.
-    pub shortcuts: [Rc<VecModel<ShortcutItem>>; 3],
+    /// Keybinding rows grouped into General and Calls.
+    pub shortcuts: [Rc<VecModel<ShortcutItem>>; 2],
     /// Releasing the pointer here docks the detached chat.
     pub snapped: bool,
     newest: i32,
@@ -1435,7 +1435,7 @@ impl App {
         person.set_initial(view::initial(&chat.name).into());
         person.set_state(view::state(&chat).into());
         person.set_standing(view::standing(&chat).into());
-        person.set_message(view::status(&chat).into());
+        person.set_bio(view::bio(&chat).into());
         person.set_doing(
             if playing {
                 view::doing(&chat)
@@ -1855,12 +1855,14 @@ impl App {
             let waiting = self.editor.waiting() == Some(*action);
             view::shortcut(*action, chord.as_ref(), waiting, note)
         };
-        let (global, talk) = match hotkeys::SUPPORTED {
-            true => GLOBAL.split_at(2),
-            false => Default::default(),
+        // Mute and Deafen are the last two.
+        let (general, calls) = LOCAL.split_at(LOCAL.len() - 2);
+        let global: &[Action] = match hotkeys::SUPPORTED {
+            true => &GLOBAL,
+            false => &[],
         };
-        for (rows, actions) in self.shortcuts.iter().zip([&LOCAL[..], global, talk]) {
-            for (at, new) in actions.iter().map(row).enumerate() {
+        for (rows, actions) in self.shortcuts.iter().zip([[general, &[]], [calls, global]]) {
+            for (at, new) in actions.into_iter().flatten().map(row).enumerate() {
                 match rows.row_data(at) {
                     Some(old) if old == new => {}
                     Some(_) => rows.set_row_data(at, new),

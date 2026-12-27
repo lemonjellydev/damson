@@ -321,19 +321,19 @@ component MyProfile inherits VerticalLayout {
         Portrait { x: 0px; y: 0px; width: 64px; height: 64px; initial: Mine.initial; state: Mine.standing == "Online" ? "online" : "offline"; }
         Label { x: 78px; y: 0px; height: 63px; width: parent.width - self.x; text: Mine.name; font-size: 18px; font-weight: 700; overflow: elide; }
     }
-    Title { text: "Status"; }
+    Title { text: "Bio"; }
     Rectangle {
         height: 28px;
         Line1 {
             x: 0px; width: save.x - 6px;
-            text <=> Mine.status; hint: "What's up?"; label: "Status";
+            text <=> Mine.status; hint: "Something about you"; label: "Bio";
             edited(text) => { Mine.write(text); }
             accepted => { Mine.save(); }
         }
         save := TextButton { x: parent.width - self.width; width: 80px; height: 28px; label: "Save"; on: Mine.can-save; enabled: Mine.can-save; clicked => { Mine.save(); } }
     }
     Paragraph {
-        text: Mine.problem != "" ? Mine.problem : "Friends see it while you're connected.";
+        text: Mine.problem != "" ? Mine.problem : "Friends see it on your profile while connected.";
         color: Mine.problem != "" ? Skin.problem : Skin.dim;
     }
 }
@@ -441,18 +441,13 @@ component Keybindings inherits VerticalLayout {
         Paragraph { text: Shortcuts.problem; color: Skin.problem; }
         HorizontalLayout { alignment: start; TextButton { label: "Try Again"; clicked => { Shortcuts.retry(); } } }
     }
-    Title { text: "In Damson"; }
-    for item in Shortcuts.here: Shortcut { item: item; stacked: root.stacked; }
-    if Shortcuts.everywhere.length > 0: Rectangle { height: 5px; }
-    if Shortcuts.everywhere.length > 0: Title { text: "Everywhere"; }
-    if Shortcuts.everywhere.length > 0: Paragraph { text: "During a call, these also work while another program is in front. That program doesn't receive these keys."; }
-    for item in Shortcuts.everywhere: Shortcut { item: item; stacked: root.stacked; }
+    Title { text: "General"; }
+    for item in Shortcuts.general: Shortcut { item: item; stacked: root.stacked; }
+    Rectangle { height: 5px; }
+    Title { text: "Calls"; }
+    for item in Shortcuts.calls: Shortcut { item: item; stacked: root.stacked; }
     if Shortcuts.changed: Rectangle { height: 5px; }
     if Shortcuts.changed: HorizontalLayout { alignment: start; TextButton { label: "Restore Defaults"; clicked => { Shortcuts.reset(); } } }
-    if Shortcuts.talk.length > 0: Rectangle { height: 5px; }
-    if Shortcuts.talk.length > 0: Title { text: "Push to Talk"; }
-    if Shortcuts.talk.length > 0: Paragraph { text: "Hold these keys to send your voice, even in another program. The microphone stays active between presses. Mute turns it off."; }
-    for item in Shortcuts.talk: Shortcut { item: item; stacked: root.stacked; }
 }
 
 component Privacy inherits VerticalLayout {
