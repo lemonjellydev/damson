@@ -122,9 +122,11 @@ older history so earlier versions of Damson cannot open it.
 
 ### Voice calls
 
-Choose **Call** in a connected chat. Audio starts after the other person
-answers. **Mute** turns off your microphone. **Deafen** silences both
-directions and remembers your mute setting. A disconnect ends the call.
+Choose **Call** in a connected chat. An incoming call opens a pop-up with
+**Answer** and **Decline** in the current Damson window. Audio starts after
+the other person answers. **Mute** turns off your microphone. **Deafen**
+silences both directions and remembers your mute setting. A disconnect
+ends the call.
 Damson does not save call audio or automatically restart a call.
 
 When you make or answer a call, Damson slows file transfers to leave

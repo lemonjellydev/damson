@@ -136,6 +136,10 @@ export struct CallItem {
 export global Call {
     // A single-entry model allows each new call to replace the previous controls.
     in property <[CallItem]> now;
+    // Whether this window presents an incoming call.
+    in property <bool> here;
+    // An incoming call has its own pop-up instead of the strip.
+    out property <bool> asks: now.length > 0 && now[0].stage == "asks";
     // Dispatch the action with the ID of the call that rendered it.
     callback do(string, string);
 }

@@ -5,6 +5,7 @@ import "../fonts/Scada-Bold.ttf";
 import { About, Art, Bell, Call, CallItem, ChatItem, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, Skin, Start, Talk, Tip, UnfinishedItem } from "shared.slint";
 import { Band, Field, GlyphButton, Label, MenuLayer, Portrait, ThinBar } from "parts.slint";
 import { BellButton, BellLayer } from "bell.slint";
+import { IncomingCall } from "call.slint";
 import { Pane } from "chat.slint";
 import { PersonLayer } from "person.slint";
 import { Parts, StartPage } from "pages.slint";
@@ -170,7 +171,6 @@ component CallStrip inherits Rectangle {
         x: !root.narrow ? stop.x - self.width : root.two-rows ? round((parent.width - self.width) / 2px) * 1px : stop.x - self.width;
         y: root.narrow ? 46px : 10px;
         width: self.preferred-width; height: 28px;
-        if call.stage == "asks": GlyphButton { above: true; glyph: "phone"; label: "Answer"; ink: Skin.play; faded: !call.ready; clicked => { root.do("Answer"); } }
         if call.stage == "on": GlyphButton { above: true; glyph: "mic"; label: call.muted ? "Unmute" : "Mute"; struck: call.muted || call.deaf; faded: call.deaf; clicked => { root.do("Mute"); } }
         if call.stage == "on": GlyphButton { above: true; glyph: "headset"; label: call.deaf ? "Undeafen" : "Deafen"; struck: call.deaf; clicked => { root.do("Deafen"); } }
         if call.stage == "over": GlyphButton { above: true; glyph: "phone"; label: "Call Again"; faded: !call.ready || !call.again; clicked => { root.do("Call Again"); } }
@@ -179,7 +179,6 @@ component CallStrip inherits Rectangle {
         x: !root.narrow ? parent.width - self.width - 6px : root.two-rows ? round((parent.width - self.width) / 2px) * 1px : round((parent.width - self.width + start.width) / 2px) * 1px;
         y: root.two-rows ? 74px : start.y;
         width: self.preferred-width; height: 28px;
-        if call.stage == "asks": GlyphButton { above: true; glyph: "hangup"; label: "Decline"; ink: Skin.stop; faded: !call.ready; clicked => { root.do("End"); } }
         if call.stage == "calling" || call.stage == "starting" || call.stage == "on": GlyphButton { above: true; glyph: "hangup"; label: call.stage == "calling" ? "Cancel" : "Hang Up"; ink: Skin.stop; clicked => { root.do("End"); } }
         if call.stage == "over": GlyphButton { above: true; glyph: "close"; label: "Close"; clicked => { root.do("Close"); } }
     }
@@ -265,7 +264,7 @@ export component MainWindow inherits Window {
     callback settings();
     // Extent retained by the contact list after detaching the conversation, including the frame.
     out property <length> keep: root.layout == 2 ? 133px + root.call : root.wide;
-    out property <length> call: Call.now.length == 0 ? 0px : !root.narrow || root.layout == 2 ? 48px : Call.now[0].stage == "on" ? 108px : 80px;
+    out property <length> call: Call.now.length == 0 || Call.asks ? 0px : !root.narrow || root.layout == 2 ? 48px : Call.now[0].stage == "on" ? 108px : 80px;
     private property <length> block: root.width < 600px ? 190px : 250px;
     callback sort(string);
     callback friend(string, string);
@@ -344,10 +343,10 @@ export component MainWindow inherits Window {
                 chats: root.chats; selected: root.selected; narrow: root.narrow; searching: root.searching;
                 pick(id) => { keys.focus(); root.pick(id); }
             }
-            for call in Call.now: CallStrip {
+            for call in Call.now: Rectangle {
                 x: 0px; y: root.layout == 2 ? 104px : parent.height - me.height - root.call;
                 width: parent.width; height: root.call;
-                call: call; narrow: root.narrow && root.layout == 1;
+                if call.stage != "asks": CallStrip { call: call; narrow: root.narrow && root.layout == 1; }
             }
             me := Me {
                 x: root.layout == 2 ? parent.width - self.width : 0px; y: root.layout == 2 ? 2px : parent.height - self.height;
@@ -374,6 +373,7 @@ export component MainWindow inherits Window {
     }
     PersonLayer { }
     BellLayer { }
+    IncomingCall { alone: !root.joined; top: !root.joined ? 34px : root.layout == 2 ? 188px : 84px; }
     MenuLayer { }
     // Prevent new commands during shutdown.
     if root.closing: TouchArea {
@@ -425,5 +425,6 @@ export component ChatWindow inherits Window {
         }
     }
     PersonLayer { }
+    IncomingCall { top: 84px; }
     MenuLayer { }
 }

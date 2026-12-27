@@ -698,6 +698,7 @@ pub fn call(call: &Call, chat: &Chat, again: bool) -> CallItem {
         Stage::Live(Ringing) => ("asks", "is calling"),
         Stage::Live(Connecting) => ("starting", "Connecting"),
         Stage::Live(Talking) => ("on", "In a call"),
+        Stage::Ending | Stage::Closing if call.incoming() => ("asks", "Ending"),
         Stage::Ending | Stage::Closing => ("ending", "Ending"),
         // Reuse the buttonless ending state until restart so a device warning cannot be dismissed.
         Stage::Over(why) => (
@@ -738,7 +739,7 @@ pub fn call(call: &Call, chat: &Chat, again: bool) -> CallItem {
         stage: stage.into(),
         doing: doing.into(),
         silent,
-        ready: call.ready,
+        ready: call.ready && !matches!(call.stage, Stage::Ending | Stage::Closing),
         again,
         muted: voice.muted,
         deaf: voice.deaf,
@@ -1117,6 +1118,27 @@ mod tests {
             assert_eq!((item.muted, item.deaf), (voice.muted, voice.deaf), "{case}");
             assert_eq!(item.stage, "on", "it stays a call that I can end, {case}");
         }
+    }
+
+    #[test]
+    fn a_declined_call_keeps_its_place_without_its_controls() {
+        let (id, chat) = (CallId::Theirs(1), ChatId(1));
+        let (phase, voice) = (CallPhase::Ringing, OPEN);
+        let mut calls = Calls::default();
+        calls.hear(CallState {
+            id,
+            chat,
+            phase,
+            voice,
+        });
+        calls.arm(id, Stage::Live(phase));
+        let shown = |calls: &Calls| {
+            let item = strip(calls);
+            (item.stage.to_string(), item.doing.to_string(), item.ready)
+        };
+        assert_eq!(shown(&calls), ("asks".into(), "is calling".into(), true));
+        assert!(calls.end(id).is_some());
+        assert_eq!(shown(&calls), ("asks".into(), "Ending".into(), false));
     }
 
     #[test]

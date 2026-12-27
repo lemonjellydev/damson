@@ -163,7 +163,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     fill_about(About::get(&chat));
     connect_band!(main, Which::Main);
     connect_band!(chat, Which::Chat);
-    Call::get(&main).on_do(|id, what| soon(move |app| app.call_button(&id, &what)));
+    for call in [Call::get(&main), Call::get(&chat)] {
+        call.on_do(|id, what| soon(move |app| app.call_button(&id, &what)));
+    }
     main.on_add(|| soon(|app| app.show_page(Page::Add)));
     main.on_shut(|| soon(App::quit));
     chat.on_shut(|| soon(App::close_chat));
@@ -210,7 +212,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     main.show()?;
     let core = runtime::start(wake, links.clone());
     let app = App::new(main, chat, list, lines, core);
-    Call::get(&app.main).set_now(ModelRc::from(Rc::clone(&app.calls)));
+    for call in [Call::get(&app.main), Call::get(&app.chat)] {
+        call.set_now(ModelRc::from(Rc::clone(&app.calls)));
+    }
     for invite in app.invites() {
         invite.set_requests(ModelRc::from(Rc::clone(&app.requests)));
     }

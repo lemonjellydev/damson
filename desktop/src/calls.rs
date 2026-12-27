@@ -24,6 +24,8 @@ pub struct Call {
     /// Delay activation when a new control appears under the pointer. A click
     /// intended for the previous view must not answer or redial a call.
     pub ready: bool,
+    /// Whether an incoming call has moved past ringing.
+    picked_up: bool,
     /// Last reported device state, independent of the requested mute and deafen settings.
     pub mic: Device,
     pub speaker: Device,
@@ -43,6 +45,7 @@ impl Call {
             chat,
             stage,
             ready: false,
+            picked_up: false,
             mic: Device::Off,
             speaker: Device::Off,
             slow: false,
@@ -57,6 +60,12 @@ impl Call {
     }
     pub fn live(&self) -> bool {
         !matches!(self.stage, Stage::Over(_))
+    }
+
+    /// An unanswered incoming call. A decline or the caller's hangup keeps it
+    /// so until the worker reports the end.
+    pub fn incoming(&self) -> bool {
+        matches!(self.id, CallId::Theirs(_)) && self.live() && !self.picked_up
     }
 
     /// A failed device shutdown blocks further calls until the process restarts.
@@ -119,6 +128,7 @@ impl Calls {
             return None;
         }
         call.stage = Stage::Live(CallPhase::Connecting);
+        call.picked_up = true;
         Some(Ask::AnswerCall(id))
     }
 
@@ -187,6 +197,7 @@ impl Calls {
             now => now.insert(Call::new(state.id, state.chat, stage)),
         };
         call.now = state.voice;
+        call.picked_up |= state.phase != CallPhase::Ringing;
         call.asked.take_if(|asked| *asked == state.voice);
         // A queued ringing event can arrive after the user answers. Neither that
         // event nor a delayed phase update may undo a local hangup.
@@ -293,6 +304,30 @@ mod tests {
         assert_eq!(stage(&calls), Stage::Live(Connecting));
         assert!(calls.answer(FIRST).is_none());
         assert!(calls.mute(FIRST).is_none(), "there is no sound yet");
+    }
+
+    #[test]
+    fn a_call_is_incoming_until_it_is_answered_or_over() {
+        let incoming = |calls: &Calls| calls.now.is_some_and(|c| c.incoming());
+        let ringing = || {
+            let mut calls = heard(FIRST, Ringing);
+            calls.arm(FIRST, Stage::Live(Ringing));
+            calls
+        };
+        assert!(incoming(&ringing()));
+        let mut answered = ringing();
+        assert!(answered.answer(FIRST).is_some() && !incoming(&answered));
+        assert!(answered.end(FIRST).is_some() && !incoming(&answered));
+        let mut declined = ringing();
+        assert!(declined.end(FIRST).is_some() && incoming(&declined));
+        assert!(declined.hear_end(FIRST, CallEnd::Mine) && !incoming(&declined));
+        let mut missed = ringing();
+        assert!(missed.closing(FIRST) && incoming(&missed));
+        assert!(missed.hear_end(FIRST, CallEnd::Missed) && !incoming(&missed));
+        for phase in [Connecting, Talking] {
+            assert!(!incoming(&heard(FIRST, phase)), "{phase:?}");
+        }
+        assert!(!incoming(&heard(CallId::Mine(Ticket(1)), Calling)));
     }
 
     #[test]

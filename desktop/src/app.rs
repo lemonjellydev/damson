@@ -15,7 +15,7 @@ use crate::runtime::{self, Handle};
 use crate::talks::{Change, Compared, Finding, Inviting, Joining, Talks, too_long};
 use crate::windows::{Drag, Place, Which, center, show_scale};
 use crate::{
-    CallItem, ChatItem, ChatWindow, Invite, Line, Lookup, MainWindow, Mine, Options, Person,
+    Call, CallItem, ChatItem, ChatWindow, Invite, Line, Lookup, MainWindow, Mine, Options, Person,
     ProfileItem, Question, Skin, Start, Talk, Tip, clock, view,
 };
 use slint::winit_030::WinitWindowAccessor;
@@ -125,6 +125,8 @@ pub struct App {
     pub lines: Rc<VecModel<Line>>,
     /// Shared model with at most one visible call.
     pub calls: Rc<VecModel<CallItem>>,
+    /// Window that had the focus when the current call appeared.
+    call_window: Which,
     pub(crate) core: Handle,
     /// Commands awaiting worker capacity, in submission order.
     asks: VecDeque<Ask>,
@@ -186,6 +188,7 @@ impl App {
             requests: Rc::default(),
             lines,
             calls: Rc::default(),
+            call_window: Which::Main,
             core,
             asks: VecDeque::new(),
             broken: false,
@@ -592,6 +595,7 @@ impl App {
             self.focused = None;
             self.keep_drafts();
         }
+        self.show_call_window();
         self.look();
     }
 
@@ -828,6 +832,7 @@ impl App {
 
     pub fn show_talk(&mut self) {
         self.show_selected();
+        self.show_call_window();
         let chat = self.current.and_then(|id| self.talks.chat(id)).cloned();
         let connection = self.talks.me.connection;
         let (mut page, mut name, mut state) = ("add", String::new(), "offline");
@@ -1059,7 +1064,16 @@ impl App {
         }
     }
 
-    fn show_call(&self) {
+    /// Show an incoming call in one window. It stays there so its controls
+    /// don't move, unless the detached chat docks, closes or is minimized.
+    fn show_call_window(&self) {
+        let there = self.place == Place::Outside && !self.chat.window().is_minimized();
+        let apart = there && self.call_window == Which::Chat;
+        Call::get(&self.main).set_here(!apart);
+        Call::get(&self.chat).set_here(apart);
+    }
+
+    fn show_call(&mut self) {
         let before = self.main.get_call();
         let call = self.talks.calls.now.as_ref();
         let item = call.and_then(|call| {
@@ -1069,6 +1083,12 @@ impl App {
         let old = self.calls.row_data(0);
         if item == old {
             return;
+        }
+        if item.as_ref().map(|c| &c.id) != old.as_ref().map(|c| &c.id) {
+            let hidden = self.main.window().is_minimized();
+            let visible = if hidden { Which::Chat } else { Which::Main };
+            self.call_window = self.focused.unwrap_or(visible);
+            self.show_call_window();
         }
         let what = |c: &CallItem| (c.id.clone(), c.stage.clone());
         if item.as_ref().map(what) != old.as_ref().map(what) {

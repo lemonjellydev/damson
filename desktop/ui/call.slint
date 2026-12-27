@@ -1,0 +1,39 @@
+// Presents a call in the window that shows it.
+import { Call, Skin } from "shared.slint";
+import { Label, Portrait, TextButton } from "parts.slint";
+
+// Pop-up for an unanswered call. It never takes the keyboard focus, so typing
+// cannot answer or decline, and the rest of the window stays usable.
+export component IncomingCall inherits Rectangle {
+    // Center in a window that only holds the list.
+    in property <bool> alone;
+    // First row below the headings.
+    in property <length> top;
+    // A new call replaces the controls so a pending click cannot reach it.
+    if Call.here: Rectangle {
+        for call in Call.now: Rectangle {
+            if call.stage == "asks": Rectangle {
+                width: min(260px, root.width - 12px); height: 96px;
+                x: root.alone ? round((root.width - self.width) / 2px) * 1px : root.width - self.width - 6px;
+                y: min(root.top, root.height - self.height - 4px);
+                background: Skin.field;
+                border-width: 1px;
+                border-color: Skin.dim;
+                border-radius: 8px;
+                accessible-role: groupbox;
+                accessible-label: call.name + ": " + call.doing;
+                // Consume clicks beside the controls.
+                TouchArea { }
+                Portrait { x: 11px; y: 11px; width: 40px; height: 40px; initial: call.initial; state: call.state; }
+                Label { x: 62px; y: 13px; width: parent.width - 73px; height: 19px; text: call.name; font-size: 15px; font-weight: 700; overflow: elide; }
+                Label { x: 62px; y: 32px; width: parent.width - 73px; height: 16px; text: call.doing; color: Skin.dim; overflow: elide; }
+                HorizontalLayout {
+                    x: 11px; y: 60px; width: self.preferred-width; height: 26px;
+                    spacing: 6px;
+                    TextButton { label: "Answer"; on: true; enabled: call.ready; clicked => { Call.do(call.id, "Answer"); } }
+                    TextButton { label: "Decline"; enabled: call.ready; clicked => { Call.do(call.id, "End"); } }
+                }
+            }
+        }
+    }
+}
