@@ -147,9 +147,17 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output, links: Option<routi
         }
     };
     let Ok(catalog) = catalog else { return };
+    // Apply the stored microphone policy before the window can start a call.
+    out.audio.set_push_to_talk(
+        opened
+            .keys()
+            .iter()
+            .any(|entry| entry.action == crate::link::PUSH_TO_TALK && !entry.key.is_empty()),
+    );
     out.emit(Tell::Appearance(opened.appearance()));
     out.emit(Tell::Opened(opened.profile(id)));
     out.emit(Tell::Status(opened.status().to_owned()));
+    out.emit(Tell::Keys(opened.keys().to_vec()));
     let mut worker = Worker::new(opened, &catalog.root, out);
     worker.routes = links.map(routing::Routes::new);
     out.emit(Tell::Connection(Connection::Online));
@@ -532,6 +540,10 @@ impl<'a> Worker<'a> {
             Ask::SetStatus { ticket, value } => {
                 let result = self.profile.set_status(value);
                 self.out.emit(Tell::StatusSaved { ticket, result });
+            }
+            Ask::SetKeys { ticket, value } => {
+                let result = self.profile.set_keys(value);
+                self.out.emit(Tell::KeysSaved { ticket, result });
             }
             Ask::SetAppearance { ticket, value } => {
                 let result = self.profile.set_appearance(value);

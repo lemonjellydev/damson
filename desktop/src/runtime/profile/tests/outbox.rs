@@ -114,6 +114,106 @@ impl Profiles {
 }
 
 #[test]
+fn shortcuts_survive_restart_with_and_without_a_status() {
+    let (pair, book, events) = Profiles::new();
+    let mut w = pair.open(Some(book));
+    assert!(w.profile.keys().is_empty());
+    let keys = vec![
+        KeyEntry {
+            action: 2,
+            modifiers: 0,
+            key: String::new(),
+        },
+        KeyEntry {
+            action: 9,
+            modifiers: 3,
+            key: "m".into(),
+        },
+        KeyEntry {
+            action: 400,
+            modifiers: 0,
+            key: "F20".into(),
+        },
+    ];
+    w.command(Ask::SetKeys {
+        ticket: Ticket(1),
+        value: keys.clone(),
+    });
+    assert!(events.try_iter().any(|e| matches!(
+        e,
+        Tell::KeysSaved {
+            ticket: Ticket(1),
+            result: Ok(())
+        }
+    )));
+    assert_eq!(w.profile.book.encode(false).unwrap()[0], 5);
+    drop(w);
+    let mut w = pair.open(None);
+    assert_eq!(w.profile.keys(), keys);
+    assert!(w.profile.status().is_empty());
+    w.profile.set_status("Here".into()).unwrap();
+    w.profile.manage(ChatId(0), Management::Block).unwrap();
+    drop(w);
+    let mut w = pair.open(None);
+    assert_eq!(w.profile.keys(), keys);
+    assert_eq!(w.profile.status(), "Here");
+    assert!(!w.profile.friend(ChatId(0)).can_connect());
+    w.profile.set_keys(Vec::new()).unwrap();
+    assert_eq!(w.profile.book.encode(false).unwrap()[0], 4);
+    drop(w);
+    let w = pair.open(None);
+    assert!(w.profile.keys().is_empty());
+    assert_eq!(w.profile.status(), "Here");
+    assert!(!w.profile.friend(ChatId(0)).can_connect());
+    drop(w);
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
+fn failed_shortcut_updates_do_not_replace_the_saved_preference() {
+    let (pair, book, events) = Profiles::new();
+    let mut w = pair.open(Some(book));
+    let keys = vec![KeyEntry {
+        action: 11,
+        modifiers: 0,
+        key: "F8".into(),
+    }];
+    w.profile.set_keys(keys.clone()).unwrap();
+    let mut invalid = keys.clone();
+    invalid[0].action = 0;
+    w.command(Ask::SetKeys {
+        ticket: Ticket(2),
+        value: invalid,
+    });
+    assert!(events.try_iter().any(|e| matches!(
+        e,
+        Tell::KeysSaved {
+            ticket: Ticket(2),
+            result: Err(InvalidKeybindings)
+        }
+    )));
+    w.profile.dir = pair.dir.join("missing");
+    w.command(Ask::SetKeys {
+        ticket: Ticket(3),
+        value: Vec::new(),
+    });
+    assert!(events.try_iter().any(|e| matches!(
+        e,
+        Tell::KeysSaved {
+            ticket: Ticket(3),
+            result: Err(_)
+        }
+    )));
+    assert_eq!(w.profile.keys(), keys);
+    w.profile.dir = pair.dir.clone();
+    drop(w);
+    let w = pair.open(None);
+    assert_eq!(w.profile.keys(), keys);
+    drop(w);
+    fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
 fn setting_a_status_preserves_blocks_and_local_nicknames() {
     let (pair, book, _events) = Profiles::new();
     let mut worker = pair.open(Some(book));

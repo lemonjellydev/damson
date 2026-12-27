@@ -7,6 +7,8 @@ mod calls;
 mod choose;
 mod clock;
 mod dock;
+mod hotkeys;
+mod keys;
 mod link;
 mod runtime;
 use runtime::routing;
@@ -197,6 +199,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             });
         });
     }
+    for shortcuts in [Shortcuts::get(&main), Shortcuts::get(&chat)] {
+        shortcuts.on_change(|id| with_app(|app| app.change_key(id)));
+        shortcuts.on_remove(|id| with_app(|app| app.remove_key(id)));
+        shortcuts.on_move_here(|| with_app(App::move_key));
+        shortcuts.on_reset(|| with_app(App::reset_keys));
+        shortcuts.on_retry(|| with_app(App::retry_keys));
+    }
     main.on_search(|find| {
         with_app(|app| app.search(&find));
     });
@@ -219,6 +228,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     for invite in app.invites() {
         invite.set_requests(ModelRc::from(Rc::clone(&app.requests)));
+    }
+    for shortcuts in [Shortcuts::get(&app.main), Shortcuts::get(&app.chat)] {
+        let [here, everywhere, talk] = app.shortcuts.each_ref().map(Rc::clone);
+        shortcuts.set_here(ModelRc::from(here));
+        shortcuts.set_everywhere(ModelRc::from(everywhere));
+        shortcuts.set_talk(ModelRc::from(talk));
     }
     APP.set(Some(app));
     with_app(App::listen_to_core);

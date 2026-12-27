@@ -2,8 +2,9 @@
 //! detaches or docks. The `dock` module computes geometry in physical pixels.
 //! back beside the list and joins again.
 
-use crate::app::{App, later, soon, with_app};
+use crate::app::{App, ask_app, later, soon, with_app};
 use crate::dock::{self, Rect, Side};
+use crate::keys;
 use crate::link::Layout;
 use crate::{Art, Question};
 use slint::winit_030::{CustomApplicationHandler, EventResult, WinitWindowAccessor, winit};
@@ -11,6 +12,8 @@ use slint::{ComponentHandle, Global, PhysicalPosition, PhysicalSize};
 use std::time::Duration;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
+use winit::keyboard::KeyLocation;
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::Window as RealWindow;
 
 /// Minimum chat width in logical pixels. Keep in sync with `windows.slint`.
@@ -397,6 +400,27 @@ pub fn listen(window: &slint::Window, which: Which) {
             WindowEvent::Focused(focused) => {
                 let focused = *focused;
                 soon(move |app| app.focus(which, focused));
+            }
+            WindowEvent::ModifiersChanged(held) => {
+                let held = held.state();
+                with_app(|app| app.modifiers = held);
+            }
+            // Shortcuts work even if no control has the focus. Slint would
+            // discard the key in that case.
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state == ElementState::Pressed => {
+                let plain = event.key_without_modifiers();
+                let keypad = event.location == KeyLocation::Numpad;
+                let used = ask_app(|app| {
+                    let press = keys::press(&plain, &event.logical_key, app.modifiers, keypad);
+                    app.press(press, event.repeat)
+                });
+                if used == Some(true) {
+                    return EventResult::PreventDefault;
+                }
             }
             WindowEvent::HoveredFile(_) => with_app(|app| app.hold(which, true)),
             WindowEvent::HoveredFileCancelled => with_app(|app| app.hold(which, false)),

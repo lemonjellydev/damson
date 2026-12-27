@@ -3,6 +3,7 @@
 //! original draft, search or request after the user switches conversations.
 
 use crate::calls::Calls;
+use crate::keys::Keys;
 use crate::link::{
     Answered, Appearance, Ask, Bond, CallId, Chat, ChatId, CodeProblem, Connection, FileAnswer,
     FileName, FileProblem, Invitation, ManageProblem, Management, OfferId, Presence, Problem,
@@ -372,15 +373,54 @@ impl Me {
     }
 }
 
-/// Apply appearance changes immediately and serialize writes to the profile.
+/// A setting that applies immediately. Writes to the profile are serialized.
 #[derive(Default)]
-pub struct Look {
-    pub now: Appearance,
-    /// The persisted appearance or the latest one submitted for persistence.
-    asked: Appearance,
+pub struct Setting<T> {
+    pub now: T,
+    /// The persisted value or the latest one submitted for persistence.
+    asked: T,
     saving: Option<Ticket>,
-    /// Error saving the selected appearance.
+    /// Error saving the selected value.
     pub problem: Option<ProfileProblem>,
+}
+
+impl<T: Clone + PartialEq> Setting<T> {
+    fn loaded(value: T) -> Self {
+        Self {
+            now: value.clone(),
+            asked: value,
+            saving: None,
+            problem: None,
+        }
+    }
+
+    /// Coalesce changes while a save is in flight. Choosing a value again
+    /// retries a failed save.
+    fn next(&mut self, again: bool, ticket: Ticket) -> Option<T> {
+        let changed = self.saving.is_none() && self.now != self.asked;
+        (again || changed).then(|| self.submit(ticket))
+    }
+
+    /// The final value before shutdown, without waiting for an earlier acknowledgment.
+    fn last(&mut self, ticket: Ticket) -> Option<T> {
+        (self.now != self.asked).then(|| self.submit(ticket))
+    }
+
+    fn submit(&mut self, ticket: Ticket) -> T {
+        (self.asked, self.saving) = (self.now.clone(), Some(ticket));
+        self.now.clone()
+    }
+
+    /// Returns whether the result belongs to the save in progress.
+    fn saved(&mut self, ticket: Ticket, result: Result<(), ProfileProblem>) -> bool {
+        if self.saving.take_if(|t| *t == ticket).is_none() {
+            return false;
+        }
+        // A superseded save cannot settle the latest selection.
+        let newest = self.now == self.asked;
+        self.problem = result.err().filter(|_| newest);
+        true
+    }
 }
 
 /// The profile's status message and its editor.
@@ -476,7 +516,8 @@ pub enum Inviting {
 #[derive(Default)]
 pub struct Talks {
     pub me: Me,
-    pub look: Look,
+    pub look: Setting<Appearance>,
+    pub keys: Setting<Keys>,
     pub status: Status,
     pub search: Search,
     pub chats: Vec<Chat>,
@@ -509,6 +550,8 @@ pub struct Change {
     pub me: bool,
     /// Appearance or persistence status changed.
     pub look: bool,
+    /// Shortcuts or their save result changed.
+    pub keys: bool,
     /// The profile's status message or its save result changed.
     pub status: bool,
     pub chats: bool,
@@ -544,35 +587,56 @@ impl Talks {
     pub fn choose_look(&mut self, value: Appearance) -> Option<Ask> {
         let again = self.look.problem.take().is_some();
         self.look.now = value;
-        if again {
-            self.save_look()
-        } else {
-            self.next_look()
-        }
+        self.save_look(again)
     }
 
-    /// Coalesce appearance changes while a save is in flight.
     pub fn next_look(&mut self) -> Option<Ask> {
-        if self.look.saving.is_some() {
-            return None;
-        }
-        self.last_look()
+        self.save_look(false)
     }
 
-    /// Queue the final appearance before shutdown without waiting for an earlier acknowledgment.
-    pub fn last_look(&mut self) -> Option<Ask> {
-        if self.look.now == self.look.asked {
-            return None;
-        }
-        self.save_look()
+    fn save_look(&mut self, again: bool) -> Option<Ask> {
+        let ticket = self.ticket()?;
+        let value = self.look.next(again, ticket)?;
+        Some(Ask::SetAppearance { ticket, value })
     }
 
-    fn save_look(&mut self) -> Option<Ask> {
+    /// Saving the same shortcuts again retries a failed save.
+    pub fn choose_keys(&mut self, value: Keys) -> Option<Ask> {
+        let again = self.keys.problem.take().is_some();
+        self.keys.now = value;
+        self.save_keys(again)
+    }
+
+    pub fn next_keys(&mut self) -> Option<Ask> {
+        self.save_keys(false)
+    }
+
+    fn save_keys(&mut self, again: bool) -> Option<Ask> {
+        let ticket = self.ticket()?;
+        let value = self.keys.next(again, ticket)?.entries().to_vec();
+        Some(Ask::SetKeys { ticket, value })
+    }
+
+    /// Settings to hand over before shutdown.
+    pub fn last_settings(&mut self) -> Vec<Ask> {
+        let Some(ticket) = self.ticket() else {
+            return Vec::new();
+        };
+        let look = self.look.last(ticket);
+        let keys = self.keys.last(ticket);
+        let look = look.map(|value| Ask::SetAppearance { ticket, value });
+        let keys = keys.map(|keys| Ask::SetKeys {
+            ticket,
+            value: keys.entries().to_vec(),
+        });
+        look.into_iter().chain(keys).collect()
+    }
+
+    /// A ticket for a profile command. None before a profile is open.
+    fn ticket(&mut self) -> Option<Ticket> {
         self.me.opened.as_ref()?;
         self.tickets += 1;
-        let (ticket, value) = (Ticket(self.tickets), self.look.now);
-        (self.look.asked, self.look.saving) = (value, Some(ticket));
-        Some(Ask::SetAppearance { ticket, value })
+        Some(Ticket(self.tickets))
     }
 
     /// Submit the edited status. An empty value clears it.
@@ -1049,20 +1113,18 @@ impl Talks {
                 change.invite = true;
             }
             Tell::Appearance(value) => {
-                self.look = Look {
-                    now: value,
-                    asked: value,
-                    ..Look::default()
-                };
+                self.look = Setting::loaded(value);
                 change.look = true;
             }
             Tell::AppearanceSaved { ticket, result } => {
-                if self.look.saving.take_if(|t| *t == ticket).is_some() {
-                    // A superseded save cannot settle the latest selection.
-                    let newest = self.look.now == self.look.asked;
-                    self.look.problem = result.err().filter(|_| newest);
-                    change.look = true;
-                }
+                change.look = self.look.saved(ticket, result);
+            }
+            Tell::Keys(entries) => {
+                self.keys = Setting::loaded(Keys::from_saved(entries));
+                change.keys = true;
+            }
+            Tell::KeysSaved { ticket, result } => {
+                change.keys = self.keys.saved(ticket, result);
             }
             Tell::Status(value) => {
                 self.status = Status {
@@ -1396,6 +1458,8 @@ impl Talks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::{Action, Chord};
+    use crate::link::KeyEntry;
     use crate::link::Management::{Block, Remove, Rename, Unblock};
     use crate::link::{Body, CallEnd, Delivery, Device, FileState, Layout, Route};
 
@@ -2242,7 +2306,7 @@ mod tests {
     fn the_look_of_a_profile_is_shown_and_not_saved_again() {
         let mut talks = looking(LARGE);
         assert!(talks.look.now == LARGE);
-        assert!(talks.next_look().is_none() && talks.last_look().is_none());
+        assert!(talks.next_look().is_none() && talks.last_settings().is_empty());
         assert!(talks.choose_look(LARGE).is_none(), "nothing changed");
     }
 
@@ -2309,19 +2373,94 @@ mod tests {
     fn the_newest_look_is_handed_over_before_the_end() {
         let mut talks = looking(PLAIN);
         let first = saves(talks.choose_look(DARK), DARK);
-        assert!(talks.last_look().is_none(), "it is on its way already");
+        assert!(talks.last_settings().is_empty(), "it is on its way already");
         assert!(talks.choose_look(LARGE).is_none());
-        let last = saves(talks.last_look(), LARGE);
+        let last = saves(talks.last_settings().pop(), LARGE);
         assert!(!answer(&mut talks, first, Ok(())));
-        assert!(talks.next_look().is_none() && talks.last_look().is_none());
+        assert!(talks.next_look().is_none() && talks.last_settings().is_empty());
         assert!(answer(&mut talks, last, Ok(())));
     }
 
     #[test]
     fn without_a_profile_no_look_is_saved() {
         let mut talks = Talks::default();
-        assert!(talks.choose_look(DARK).is_none() && talks.last_look().is_none());
+        assert!(talks.choose_look(DARK).is_none() && talks.last_settings().is_empty());
         assert!(talks.look.now == DARK);
+    }
+
+    fn saved_keys(ask: Option<Ask>) -> (Ticket, Vec<KeyEntry>) {
+        match ask {
+            Some(Ask::SetKeys { ticket, value }) => (ticket, value),
+            _ => panic!("no shortcuts are being saved"),
+        }
+    }
+
+    #[test]
+    fn shortcuts_apply_at_once_and_are_saved_one_after_the_other() {
+        let mut talks = looking(PLAIN);
+        let newer = KeyEntry {
+            action: 500,
+            modifiers: 0,
+            key: "F13".into(),
+        };
+        assert!(talks.hear(Tell::Keys(vec![newer.clone()])).keys);
+        assert!(talks.next_keys().is_none() && talks.last_settings().is_empty());
+        let mut keys = talks.keys.now.clone();
+        keys.set(Action::Settings, None);
+        let (first, value) = saved_keys(talks.choose_keys(keys.clone()));
+        assert_eq!(value.len(), 2);
+        assert_eq!(value[0], newer, "kept for a newer version");
+        keys.set(Action::GlobalMute, Some(Chord::new(0, "F8")));
+        assert!(talks.choose_keys(keys.clone()).is_none(), "one at a time");
+        assert!(talks.keys.now == keys);
+        let full = Err(ProfileProblem::DiskFull);
+        let ticket = first;
+        assert!(
+            talks
+                .hear(Tell::KeysSaved {
+                    ticket,
+                    result: full
+                })
+                .keys
+        );
+        assert_eq!(talks.keys.problem, None, "a newer choice follows");
+        let (ticket, value) = saved_keys(talks.next_keys());
+        assert_eq!(value.len(), 3);
+        talks.hear(Tell::KeysSaved {
+            ticket,
+            result: full,
+        });
+        assert_eq!(talks.keys.problem, Some(ProfileProblem::DiskFull));
+        assert!(talks.next_keys().is_none(), "never again on its own");
+        let (ticket, _) = saved_keys(talks.choose_keys(keys.clone()));
+        keys.reset();
+        assert!(talks.choose_keys(keys).is_none());
+        let (_, last) = saved_keys(talks.last_settings().pop());
+        assert_eq!(last, [newer]);
+        assert!(
+            !talks
+                .hear(Tell::KeysSaved {
+                    ticket,
+                    result: Ok(())
+                })
+                .keys
+        );
+    }
+
+    #[test]
+    fn both_settings_are_handed_over_before_the_end() {
+        let mut talks = looking(PLAIN);
+        saves(talks.choose_look(DARK), DARK);
+        assert!(talks.choose_look(LARGE).is_none());
+        let mut keys = Keys::default();
+        keys.set(Action::Mute, None);
+        saved_keys(talks.choose_keys(keys.clone()));
+        keys.set(Action::Deafen, None);
+        assert!(talks.choose_keys(keys).is_none());
+        let mut asks = talks.last_settings();
+        assert_eq!(saved_keys(asks.pop()).1.len(), 2);
+        saves(asks.pop(), LARGE);
+        assert!(asks.is_empty());
     }
 
     fn with_status(value: &str) -> Talks {

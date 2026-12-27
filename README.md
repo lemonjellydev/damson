@@ -42,6 +42,17 @@ to compare again.
 Set a status under **Settings** > **My Profile**. Friends see it only
 while you are connected to them. An empty status clears it.
 
+**Settings** > **Keybindings** lists the shortcuts for search, navigation
+and calls. Mute and Deafen can also have shortcuts that work while another
+program is in front. Assigning a **Push to Talk** shortcut limits voice
+transmission to the time you hold that combination. The microphone can
+remain active between presses. Use **Mute** to turn it off.
+
+Damson checks global shortcuts when you assign them and registers them
+during calls. It checks the keys in the push-to-talk combination every
+50 milliseconds while held. If registration or a key check fails, Damson
+stops sending voice. Removing the shortcut restores hands-free talking.
+
 Nicknames stay on this computer. Removing or blocking a friend ends
 the connection and keeps the conversation and draft. Blocking also
 declines new requests from that profile. Unblocking leaves the chat
@@ -55,8 +66,9 @@ send the request, Damson can only recognize a saved contact after the other
 person approves, which uses up their code.
 
 Older builds cannot open a profile while it stores a nickname, a removed
-or blocked contact, or non-default appearance settings. Clear your status
-before opening the profile in a version without status support.
+or blocked contact, or non-default appearance settings. Clear your status,
+restore the default shortcuts and remove push to talk before opening the
+profile in a version without them.
 
 Each profile remembers its theme, chat layout, message spacing and zoom.
 If a change can't be saved, it stays visible for the session. Use **Try Again**

@@ -1,10 +1,13 @@
 //! A profile is a locked directory, an encrypted contact book and a separate history.
+mod shortcuts;
+
 use super::{
     keychain,
     vault::{self, Result, Secret, disk, hex, private_directory, random},
 };
 use crate::link::{
-    Appearance, Bond, ChatId, Layout, ManageProblem, Management, Problem, Profile, ProfileId,
+    Appearance, Bond, ChatId, KeyEntry, Layout, ManageProblem, Management, Problem, Profile,
+    ProfileId,
     ProfileProblem::{self, *},
 };
 use aws_lc_rs::signature::{ML_DSA_65_SIGNING, PqdsaKeyPair};
@@ -75,6 +78,7 @@ impl Friend {
 struct Book {
     appearance: Appearance,
     status: String,
+    keys: Vec<KeyEntry>,
     name: String,
     signing: Zeroizing<Vec<u8>>,
     history: Secret,
@@ -126,7 +130,8 @@ impl Book {
         ));
         // Older clients must not interpret a retired contact as a pending
         // pairing. Upgrade only when the new fields are actually needed.
-        let extended = !self.status.is_empty()
+        let extended = !self.keys.is_empty()
+            || !self.status.is_empty()
             || self
                 .friends
                 .iter()
@@ -138,7 +143,9 @@ impl Book {
             let flags = u8::from(a.dark)
                 | (u8::from(a.compact) << 1)
                 | (u8::from(a.layout == Layout::Shelf) << 2);
-            let version = if !self.status.is_empty() {
+            let version = if !self.keys.is_empty() {
+                5
+            } else if !self.status.is_empty() {
                 4
             } else if extended {
                 3
@@ -147,11 +154,16 @@ impl Book {
             };
             buf.extend_from_slice(&[version, flags]);
             buf.extend_from_slice(&a.zoom.to_be_bytes());
-            if version == 4 {
+            if version >= 4 {
                 if !damson_core::frame::valid_status(&self.status) {
                     return Err(IncompleteHistory);
                 }
-                field(&mut buf, self.status.as_bytes())?;
+                // Version 5 also supports a keybinding without a status.
+                buf.extend_from_slice(&(self.status.len() as u16).to_be_bytes());
+                buf.extend_from_slice(self.status.as_bytes());
+            }
+            if version == 5 {
+                shortcuts::write(&mut buf, &self.keys)?;
             }
         }
         field(&mut buf, self.name.as_bytes())?;
@@ -188,7 +200,7 @@ impl Book {
         let [version] = r.array()?;
         let appearance = match version {
             1 => Appearance::default(),
-            2..=4 => {
+            2..=5 => {
                 let [flags] = r.array()?;
                 if flags & !7 != 0 {
                     return Err(IncompleteHistory);
@@ -207,14 +219,23 @@ impl Book {
             }
             _ => return Err(NewerHistory),
         };
-        let status = if version == 4 {
-            let value = std::str::from_utf8(r.field()?).map_err(|_| IncompleteHistory)?;
+        let status = if version >= 4 {
+            let len = r.number()?;
+            if version == 4 && len == 0 {
+                return Err(IncompleteHistory);
+            }
+            let value = std::str::from_utf8(r.take(len)?).map_err(|_| IncompleteHistory)?;
             if !damson_core::frame::valid_status(value) {
                 return Err(IncompleteHistory);
             }
             value.to_owned()
         } else {
             String::new()
+        };
+        let keys = if version == 5 {
+            shortcuts::read(&mut r)?
+        } else {
+            Vec::new()
         };
         let name = r.name()?;
         let signing = Zeroizing::new(r.field()?.to_vec());
@@ -281,6 +302,7 @@ impl Book {
         Ok(Self {
             appearance,
             status,
+            keys,
             name,
             signing,
             history,
@@ -468,6 +490,7 @@ impl Catalog {
         let book = Book {
             appearance: Appearance::default(),
             status: String::new(),
+            keys: Vec::new(),
             name: name.to_owned(),
             signing: Zeroizing::new(signing.as_ref().to_vec()),
             history: Zeroizing::new(random()?),
@@ -645,6 +668,22 @@ impl Opened {
             return Err(StatusProblem::Storage(why));
         }
         Ok(self.book.status.clone())
+    }
+
+    pub fn keys(&self) -> &[KeyEntry] {
+        &self.book.keys
+    }
+
+    pub fn set_keys(&mut self, value: Vec<KeyEntry>) -> Result<()> {
+        if !shortcuts::valid(&value) {
+            return Err(InvalidKeybindings);
+        }
+        let previous = std::mem::replace(&mut self.book.keys, value);
+        if let Err(why) = self.save() {
+            self.book.keys = previous;
+            return Err(why);
+        }
+        Ok(())
     }
 
     pub fn set_appearance(&mut self, value: Appearance) -> Result<()> {
@@ -959,6 +998,7 @@ mod tests {
         let book = Book {
             appearance: Appearance::default(),
             status: String::new(),
+            keys: Vec::new(),
             name: "Local".into(),
             signing: Zeroizing::new(signing.as_ref().to_vec()),
             history: Zeroizing::new(random().unwrap()),
@@ -1096,6 +1136,7 @@ mod tests {
         let mut book = Book {
             appearance: Appearance::default(),
             status: String::new(),
+            keys: Vec::new(),
             name: "Local".into(),
             signing: Zeroizing::new(random::<32>().unwrap().to_vec()),
             history: Zeroizing::new(random().unwrap()),
@@ -1161,6 +1202,7 @@ mod tests {
         let book = Book {
             appearance: Appearance::default(),
             status: String::new(),
+            keys: Vec::new(),
             name: "Local".into(),
             signing: Zeroizing::new(signing.as_ref().to_vec()),
             history: Zeroizing::new(random().unwrap()),
@@ -2120,6 +2162,7 @@ mod tests {
         let mut book = Book {
             appearance: Appearance::default(),
             status: String::new(),
+            keys: Vec::new(),
             name: String::from("Local"),
             signing: Zeroizing::new(random::<32>().unwrap().to_vec()),
             history: Zeroizing::new(random().unwrap()),

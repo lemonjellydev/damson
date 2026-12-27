@@ -11,6 +11,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         for (source, object, flag) in [
             ("src/runtime/keychain.c", "keychain.o", "-std=c11"),
             ("src/runtime/devices/queue.m", "queue.o", "-fobjc-arc"),
+            ("src/hotkeys/mac.c", "hotkeys.o", "-std=c11"),
         ] {
             println!("cargo:rerun-if-changed={source}");
             let object = Path::new(&out).join(object);
@@ -31,6 +32,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "Foundation",
             "AVFoundation",
             "AudioToolbox",
+            "Carbon",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }

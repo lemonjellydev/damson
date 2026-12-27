@@ -166,12 +166,25 @@ pub enum StatusProblem {
     Storage(ProfileProblem),
 }
 
-/// Failures during local profile creation or loading.
+/// Stable action number in the encrypted profile.
+pub const PUSH_TO_TALK: u16 = 11;
+
+/// A stored override. Missing actions use their defaults and empty keys
+/// explicitly clear them. Modifier bits are Primary, Shift, Alt and Secondary.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeyEntry {
+    pub action: u16,
+    pub modifiers: u8,
+    pub key: String,
+}
+
+/// Failures during profile creation, loading or updates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProfileProblem {
     /// Another process holds the profile lock.
     InUse,
     NameNotValid,
+    InvalidKeybindings,
     DiskFull,
     StorageUnavailable,
     KeysUnavailable,
@@ -542,6 +555,10 @@ pub enum Ask {
         ticket: Ticket,
         value: String,
     },
+    SetKeys {
+        ticket: Ticket,
+        value: Vec<KeyEntry>,
+    },
     SetAppearance {
         ticket: Ticket,
         value: Appearance,
@@ -649,6 +666,11 @@ pub enum Tell {
     Opened(Profile),
     /// The local profile's saved status, sent immediately after opening.
     Status(String),
+    Keys(Vec<KeyEntry>),
+    KeysSaved {
+        ticket: Ticket,
+        result: Result<(), ProfileProblem>,
+    },
     StatusSaved {
         ticket: Ticket,
         result: Result<String, StatusProblem>,

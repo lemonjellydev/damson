@@ -8,6 +8,9 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, mpsc::SyncSender},
     time::{Duration, Instant, SystemTime},
 };
+// The window refreshes a physically held shortcut every 50 ms. Missing
+// releases and stalled event handling must not leave the microphone live.
+const KEY_TIMEOUT: Duration = Duration::from_millis(200);
 const BUFFER: usize = 3;
 const MAX_WAIT: Duration = Duration::from_millis(60);
 type Queue = VecDeque<(Instant, Samples)>;
@@ -41,6 +44,8 @@ struct Line {
     pending: usize,
     blocked: bool,
     capture_id: u64,
+    press: Option<(Instant, SystemTime)>,
+    speech_id: u64,
     render_id: u64,
     sent: Queue,
     received: Playback,
@@ -61,6 +66,8 @@ impl Line {
             pending: 0,
             blocked: false,
             capture_id: 0,
+            press: None,
+            speech_id: 0,
             render_id: 0,
             sent: Queue::with_capacity(BUFFER),
             received: Playback::new(Instant::now()),
@@ -79,8 +86,27 @@ impl Line {
         }
         self.silence();
     }
+    fn pressed(&self) -> bool {
+        self.press.is_some_and(|(tick, wall)| {
+            tick.elapsed() < KEY_TIMEOUT && wall.elapsed().is_ok_and(|age| age < KEY_TIMEOUT)
+        })
+    }
+
+    // Discard both queued samples and any partial block held by the device.
+    // Key changes leave the device running, unlike mute and deafen.
+    fn release(&mut self) {
+        self.press = None;
+        self.sent.clear();
+        if let Some(next) = self.speech_id.checked_add(1) {
+            self.speech_id = next;
+        } else {
+            self.ended = true;
+        }
+    }
+
     fn silence(&mut self) {
         if self.voice.muted || self.hold.muted || self.voice.deaf || self.hold.deaf || self.ended {
+            self.press = None;
             if let Some(next) = self.capture_id.checked_add(1) {
                 self.capture_id = next;
             } else {
@@ -113,40 +139,77 @@ impl Line {
         self.current() && !self.voice.deaf && !self.hold.deaf
     }
 }
+#[derive(Default)]
+struct Slot {
+    line: Option<Line>,
+    push_to_talk: bool,
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct Port(Arc<Mutex<Option<Line>>>);
+pub(crate) struct Port(Arc<Mutex<Slot>>);
 impl Port {
+    /// Apply the profile preference even when shortcut registration fails.
+    pub(crate) fn set_push_to_talk(&self, enabled: bool) {
+        let Ok(mut slot) = self.0.lock() else { return };
+        slot.push_to_talk = enabled;
+        if let Some(line) = &mut slot.line {
+            line.release();
+        }
+    }
+
+    /// Only a live call can receive a grant. Bypass the worker queue so
+    /// congestion cannot postpone a key release.
+    pub(crate) fn push_to_talk(&self, call: CallId, held: bool) {
+        let Ok(mut slot) = self.0.lock() else { return };
+        if !slot.push_to_talk {
+            return;
+        }
+        let Some(line) = slot.line.as_mut().filter(|line| line.call == call) else {
+            return;
+        };
+        if held && line.enabled() && !line.voice.muted && !line.hold.muted {
+            if !line.pressed() {
+                line.release();
+            }
+            line.press = Some((Instant::now(), SystemTime::now()));
+        } else if line.press.is_some() {
+            line.release();
+        }
+    }
+
     pub(super) fn open(&self, call: CallId, chat: ChatId) {
         let mut slot = self.0.lock().unwrap();
         if !slot
+            .line
             .as_ref()
             .is_some_and(|m| m.call == call && m.chat == chat)
         {
-            *slot = Some(Line::new(call, chat));
+            slot.line = Some(Line::new(call, chat));
         }
     }
     pub(super) fn discard(&self, id: CallId) {
-        self.0.lock().unwrap().take_if(|m| m.call == id);
+        self.0.lock().unwrap().line.take_if(|m| m.call == id);
     }
     // Reserve the identity before either queue can delay the request.
     // Retry of an existing request must preserve its cancellation.
-    fn reserve(slot: &mut Option<Line>, ask: &Ask) {
-        if slot.is_none()
+    fn reserve(slot: &mut Slot, ask: &Ask) {
+        if slot.line.is_none()
             && let Ask::Call { chat, ticket } = ask
         {
-            *slot = Some(Line::new(CallId::Mine(*ticket), *chat));
+            slot.line = Some(Line::new(CallId::Mine(*ticket), *chat));
         }
     }
     pub(super) fn permitted(&self, id: CallId, chat: ChatId) -> bool {
         self.0
             .lock()
             .unwrap()
+            .line
             .as_ref()
             .is_some_and(|m| m.call == id && m.chat == chat && !m.ended && !m.ready)
     }
     pub(crate) fn hold(&self, id: CallId, target: Voice) {
         let Ok(mut slot) = self.0.lock() else { return };
-        if let Some(m) = slot.as_mut().filter(|m| m.call == id && !m.ended) {
+        if let Some(m) = slot.line.as_mut().filter(|m| m.call == id && !m.ended) {
             m.target = target;
             m.hold.muted |= target.muted;
             m.hold.deaf |= target.deaf;
@@ -156,13 +219,13 @@ impl Port {
     pub(crate) fn stop_if_needed(&self, ask: &Ask) {
         let Ok(mut slot) = self.0.lock() else { return };
         Self::reserve(&mut slot, ask);
-        if let Some(m) = slot.as_mut() {
+        if let Some(m) = slot.line.as_mut() {
             m.stop_if_needed(ask);
         }
     }
     pub(super) fn ready(&self, id: CallId) -> bool {
         let mut line = self.0.lock().unwrap();
-        let Some(m) = line.as_mut().filter(|x| x.call == id && !x.ended) else {
+        let Some(m) = line.line.as_mut().filter(|x| x.call == id && !x.ended) else {
             return false;
         };
         m.ready = true;
@@ -172,7 +235,7 @@ impl Port {
     }
     pub(super) fn refresh(&self, id: CallId, until: Instant) {
         let mut slot = self.0.lock().unwrap();
-        if let Some(m) = slot.as_mut().filter(|m| m.call == id && m.current()) {
+        if let Some(m) = slot.line.as_mut().filter(|m| m.call == id && m.current()) {
             m.until = until;
             m.last_pulse = SystemTime::now();
         }
@@ -181,7 +244,10 @@ impl Port {
     /// until the user unmutes or undeafens.
     pub(super) fn permission(&self, call: CallId, capture: bool) -> Option<Option<u64>> {
         let line = self.0.lock().ok()?;
-        let m = line.as_ref().filter(|m| m.call == call && m.current())?;
+        let m = line
+            .line
+            .as_ref()
+            .filter(|m| m.call == call && m.current())?;
         let open = m.enabled() && !(capture && (m.voice.muted || m.hold.muted));
         Some(open.then_some(if capture { m.capture_id } else { m.render_id }))
     }
@@ -189,18 +255,19 @@ impl Port {
         self.0
             .lock()
             .unwrap()
+            .line
             .as_ref()
             .is_some_and(|m| m.call == id && m.ended)
     }
     pub(super) fn close(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).line.take();
     }
     // Suppress immediately even if the worker has stalled. A queued
     // unmute cannot undo a later mute or a pending local hangup.
     pub(super) fn submit(&self, tx: &SyncSender<Ask>, ask: Ask) -> Result<(), ()> {
         let mut slot = self.0.lock().map_err(|_| ())?;
         Self::reserve(&mut slot, &ask);
-        let Some(m) = slot.as_mut() else {
+        let Some(m) = slot.line.as_mut() else {
             return tx.try_send(ask).map_err(|_| ());
         };
         if let Ask::SetVoice { call, voice } = &ask
@@ -223,7 +290,7 @@ impl Port {
     }
     pub(super) fn apply(&self, id: CallId, voice: Voice) -> Option<Voice> {
         let mut line = self.0.lock().ok()?;
-        let m = line.as_mut().filter(|m| m.call == id && !m.ended)?;
+        let m = line.line.as_mut().filter(|m| m.call == id && !m.ended)?;
         m.pending = m.pending.saturating_sub(1);
         if m.pending == 0 && !m.blocked {
             m.voice = voice;
@@ -236,7 +303,7 @@ impl Port {
     }
     // Never block a callback on a descheduled worker. A bounded retry
     // covers short overlaps between capture and playback on different cores.
-    fn try_line(&self) -> Option<MutexGuard<'_, Option<Line>>> {
+    fn try_line(&self) -> Option<MutexGuard<'_, Slot>> {
         for _ in 0..500 {
             if let Ok(line) = self.0.try_lock() {
                 return Some(line);
@@ -247,14 +314,22 @@ impl Port {
     }
     pub(super) fn outgoing(&self, id: CallId) -> Option<Samples> {
         let mut slot = self.0.lock().ok()?;
+        let required = slot.push_to_talk;
         let m = slot
+            .line
             .as_mut()
             .filter(|m| m.call == id && m.enabled() && !m.voice.muted && !m.hold.muted)?;
+        if required && !m.pressed() {
+            if m.press.is_some() {
+                m.release();
+            }
+            return None;
+        }
         take(&mut m.sent)
     }
     pub(super) fn incoming(&self, id: CallId, data: Samples) {
         let mut slot = self.0.lock().unwrap();
-        if let Some(m) = slot.as_mut().filter(|m| m.call == id && m.enabled()) {
+        if let Some(m) = slot.line.as_mut().filter(|m| m.call == id && m.enabled()) {
             m.received.push(Instant::now(), data);
         }
     }
@@ -268,6 +343,7 @@ pub(crate) enum Callback {
     Retired,
 }
 pub(crate) struct Microphone {
+    speech_id: u64,
     port: Port,
     call: CallId,
     turn: u64,
@@ -285,14 +361,16 @@ pub(crate) struct Speaker {
 }
 impl Microphone {
     pub(crate) fn new(port: Port, call: CallId) -> Option<Self> {
-        let turn = port
+        let (turn, speech_id) = port
             .0
             .lock()
             .ok()?
+            .line
             .as_ref()
-            .filter(|m| m.call == call && m.enabled() && !m.voice.muted && !m.hold.muted)?
-            .capture_id;
+            .filter(|m| m.call == call && m.enabled() && !m.voice.muted && !m.hold.muted)
+            .map(|m| (m.capture_id, m.speech_id))?;
         Some(Self {
+            speech_id,
             port,
             call,
             turn,
@@ -318,7 +396,8 @@ impl Microphone {
                 self.block.fill(0);
                 return Callback::Busy;
             };
-            let Some(m) = slot.as_mut().filter(|m| {
+            let required = slot.push_to_talk;
+            let Some(m) = slot.line.as_mut().filter(|m| {
                 m.call == self.call
                     && m.enabled()
                     && !m.voice.muted
@@ -329,6 +408,13 @@ impl Microphone {
                 self.block.fill(0);
                 return Callback::Retired;
             };
+            if self.speech_id != m.speech_id || (required && !m.pressed()) {
+                // A callback straddling a press can contain pre-press audio.
+                self.speech_id = m.speech_id;
+                self.used = 0;
+                self.block.fill(0);
+                return Callback::Empty;
+            }
             self.block[self.used..][..n].copy_from_slice(&data[..n]);
             self.used += n;
             data = &data[n..];
@@ -350,6 +436,7 @@ impl Speaker {
             .0
             .lock()
             .ok()?
+            .line
             .as_ref()
             .filter(|m| m.call == call && m.enabled())?
             .render_id;
@@ -369,6 +456,7 @@ impl Speaker {
                 return Callback::Busy;
             };
             let Some(m) = slot
+                .line
                 .as_mut()
                 .filter(|m| m.call == self.call && m.enabled() && self.turn == m.render_id)
             else {
@@ -411,6 +499,7 @@ mod tests {
                 return false;
             };
             let Some(m) = line
+                .line
                 .as_mut()
                 .filter(|m| m.call == id && m.enabled() && !m.voice.muted && !m.hold.muted)
             else {
@@ -421,7 +510,7 @@ mod tests {
         }
         fn playback(&self, id: CallId) -> Option<Samples> {
             let mut slot = self.try_line()?;
-            let m = slot.as_mut().filter(|m| m.call == id && m.enabled())?;
+            let m = slot.line.as_mut().filter(|m| m.call == id && m.enabled())?;
             m.received.pull(Instant::now())
         }
     }
@@ -441,7 +530,7 @@ mod tests {
         let now = Instant::now();
         let start = now - super::super::playback::MAX_AGE + Duration::from_millis(40);
         let mut slot = p.0.lock().unwrap();
-        let m = slot.as_mut().unwrap();
+        let m = slot.line.as_mut().unwrap();
         m.received.push(start, data());
         drop(slot);
         assert_eq!(speaker.play(&mut [0; 17]), Callback::Complete);
@@ -488,6 +577,87 @@ mod tests {
         let speaker = Speaker::new(p.clone(), ID).unwrap();
         (p, mic, speaker)
     }
+    #[test]
+    fn push_to_talk_drops_partial_and_queued_samples_without_restarting_input() {
+        let (p, mut mic, _) = pair();
+        let device = p.permission(ID, true);
+        p.set_push_to_talk(true);
+        assert_eq!(mic.heard(&[1; SAMPLES]), Callback::Empty);
+        assert!(p.outgoing(ID).is_none());
+        p.push_to_talk(ID, true);
+        assert_eq!(mic.heard(&[2; SAMPLES]), Callback::Empty);
+        mic.heard(&[3; SAMPLES]);
+        mic.heard(&[4; 11]);
+        p.push_to_talk(ID, false);
+        assert!(p.outgoing(ID).is_none());
+        p.push_to_talk(ID, true);
+        assert_eq!(mic.heard(&[5; SAMPLES - 11]), Callback::Empty);
+        assert!(p.outgoing(ID).is_none());
+        mic.heard(&[6; SAMPLES]);
+        p.push_to_talk(ID, true);
+        assert!(p.outgoing(ID).is_some_and(|s| s.iter().all(|v| *v == 6)));
+        assert_eq!(p.permission(ID, true), device);
+        p.set_push_to_talk(false);
+        mic.heard(&[7; SAMPLES]);
+        mic.heard(&[8; SAMPLES]);
+        assert!(p.outgoing(ID).is_some_and(|s| s.iter().all(|v| *v == 8)));
+    }
+
+    #[test]
+    fn a_stalled_shortcut_cannot_leave_capture_enabled() {
+        for sleep in [false, true] {
+            let (p, mut mic, _) = pair();
+            p.set_push_to_talk(true);
+            p.push_to_talk(ID, true);
+            mic.heard(&[1; SAMPLES]);
+            mic.heard(&[2; SAMPLES]);
+            {
+                let mut slot = p.0.lock().unwrap();
+                let line = slot.line.as_mut().unwrap();
+                assert!(!line.sent.is_empty());
+                let (tick, wall) = line.press.as_mut().unwrap();
+                if sleep {
+                    *wall -= KEY_TIMEOUT;
+                } else {
+                    *tick -= KEY_TIMEOUT;
+                }
+            }
+            assert!(p.outgoing(ID).is_none());
+            assert_eq!(mic.heard(&[3; SAMPLES]), Callback::Empty);
+            assert!(p.outgoing(ID).is_none());
+            p.push_to_talk(ID, true);
+            mic.heard(&[4; SAMPLES]);
+            assert!(p.outgoing(ID).is_none());
+            mic.heard(&[5; SAMPLES]);
+            assert!(p.outgoing(ID).is_some_and(|s| s.iter().all(|v| *v == 5)));
+        }
+    }
+
+    #[test]
+    fn a_hold_cannot_override_mute_deafen_or_another_call() {
+        for state in [MUTE, DEAF] {
+            let (p, mut mic, _) = pair();
+            p.set_push_to_talk(true);
+            p.push_to_talk(ID, true);
+            mic.heard(&[1; SAMPLES]);
+            mic.heard(&[2; SAMPLES]);
+            set(&p, state);
+            p.push_to_talk(ID, true);
+            assert_eq!(p.permission(ID, true), Some(None));
+            set(&p, Voice::default());
+            let mut fresh = Microphone::new(p.clone(), ID).unwrap();
+            assert_eq!(fresh.heard(&[3; SAMPLES]), Callback::Empty);
+            assert!(p.outgoing(ID).is_none());
+            let other = CallId::Theirs(19);
+            p.open(other, CHAT);
+            assert!(p.ready(other));
+            p.push_to_talk(ID, true);
+            let mut new_mic = Microphone::new(p.clone(), other).unwrap();
+            assert_eq!(new_mic.heard(&[4; SAMPLES]), Callback::Empty);
+            assert!(p.outgoing(other).is_none());
+        }
+    }
+
     #[test]
     fn microphone_cannot_complete_a_block_across_a_rapid_mute() {
         for n in 1..SAMPLES {
@@ -557,7 +727,7 @@ mod tests {
                     p.hold(ID, DEAF);
                 }
                 2 => {
-                    p.0.lock().unwrap().as_mut().unwrap().until = Instant::now();
+                    p.0.lock().unwrap().line.as_mut().unwrap().until = Instant::now();
                 }
                 3 => {
                     p.close();
@@ -587,7 +757,7 @@ mod tests {
         for mic in [true, false] {
             let (p, _, _) = pair();
             let mut slot = p.0.lock().unwrap();
-            let m = slot.as_mut().unwrap();
+            let m = slot.line.as_mut().unwrap();
             if mic {
                 m.capture_id = u64::MAX;
             } else {
@@ -799,13 +969,13 @@ mod tests {
     #[test]
     fn small_clock_corrections_are_tolerated_but_expiration_is_final() {
         let (p, mic, _) = pair();
-        p.0.lock().unwrap().as_mut().unwrap().last_pulse =
+        p.0.lock().unwrap().line.as_mut().unwrap().last_pulse =
             SystemTime::now() + Duration::from_secs(1);
         assert!(p.permission(mic.call, true).flatten().is_some());
-        p.0.lock().unwrap().as_mut().unwrap().last_pulse =
+        p.0.lock().unwrap().line.as_mut().unwrap().last_pulse =
             SystemTime::now() - Duration::from_secs(18);
         assert_eq!(p.permission(mic.call, true), None);
-        p.0.lock().unwrap().as_mut().unwrap().last_pulse = SystemTime::now();
+        p.0.lock().unwrap().line.as_mut().unwrap().last_pulse = SystemTime::now();
         assert_eq!(p.permission(mic.call, true), None);
     }
     #[test]
@@ -813,7 +983,7 @@ mod tests {
         let (p, mut mic, mut speaker) = pair();
         let id = mic.call;
         assert!(p.permission(id, true).flatten().is_some());
-        p.0.lock().unwrap().as_mut().unwrap().last_pulse =
+        p.0.lock().unwrap().line.as_mut().unwrap().last_pulse =
             SystemTime::now() - Duration::from_secs(90);
         p.refresh(id, Instant::now() + Duration::from_secs(5));
         assert_eq!(p.permission(id, true), None);
@@ -827,7 +997,7 @@ mod tests {
         let p = Port::default();
         p.open(ID, CHAT);
         p.ready(ID);
-        p.0.lock().unwrap().as_mut().unwrap().until = Instant::now();
+        p.0.lock().unwrap().line.as_mut().unwrap().until = Instant::now();
         p.refresh(ID, Instant::now() + Duration::from_secs(3));
         assert!(!p.capture(ID, data()));
         p.incoming(ID, data());
@@ -846,7 +1016,7 @@ mod tests {
         assert_eq!(p.outgoing(ID).unwrap()[0], 7);
         let mut slot = p.0.lock().unwrap();
         assert!(!p.capture(ID, data()));
-        let m = slot.as_mut().unwrap();
+        let m = slot.line.as_mut().unwrap();
         for entry in &mut m.sent {
             entry.0 = Instant::now() - 2 * MAX_WAIT;
         }

@@ -1,7 +1,7 @@
 // Renders conversation history, transfer actions and the draft editor.
 // Scroll and focus state belong to the window hosting the conversation.
 import { ListView } from "std-widgets.slint";
-import { Bell, Call, Line, Lookup, Menu, Mine, Person, Question, Skin, Talk, Tip } from "shared.slint";
+import { Bell, Call, Line, Lookup, Menu, Mine, Person, Question, Shortcuts, Skin, Talk, Tip } from "shared.slint";
 import { Glyph, GlyphButton, Label, Portrait, TextButton, ThinBar } from "parts.slint";
 import { CallPanel } from "call.slint";
 import { Head, Well } from "head.slint";
@@ -136,7 +136,8 @@ component ChatPane inherits Rectangle {
             log.ensure-row-visible(Talk.lines.length - 1, ScrollBehavior.instant);
         }
     }
-    public function write() { input.focus(); root.to-end(); }
+    public function write() { root.resume(); root.to-end(); }
+    function resume() { if !Shortcuts.finding { input.focus(); } }
     // Restore the caret after the current draft.
     function to-end() { input.set-selection-offsets(2147483647, 2147483647); }
     private property <string> whose: Talk.id;
@@ -145,11 +146,11 @@ component ChatPane inherits Rectangle {
     changed joined => { root.to-end(); }
     // Restore editor focus once both the contact card and confirmation dialog are closed.
     private property <bool> looking: Person.open;
-    changed looking => { if !root.looking && !root.asking { input.focus(); } }
+    changed looking => { if !root.looking && !root.asking { root.resume(); } }
     private property <bool> asking: Question.open;
-    changed asking => { if !root.asking && !root.looking { input.focus(); } }
+    changed asking => { if !root.asking && !root.looking { root.resume(); } }
     private property <bool> notified: Bell.open;
-    changed notified => { if !root.notified && !Bell.focused { input.focus(); } }
+    changed notified => { if !root.notified && !Bell.focused { root.resume(); } }
     private property <length> writer: max(22px, min(110px, input.preferred-height + 4px));
     private property <length> tray: Talk.parcel ? 62px : 0px;
     private property <length> foot: root.writer + 20px + root.tray;
@@ -343,7 +344,8 @@ component ChatPane inherits Rectangle {
                     text <=> Talk.draft;
                     font-size: 13px;
                     color: root.closed ? Skin.dim : Skin.text;
-                    text-cursor-width: root.closed ? 0px : 1px;
+                    // Placing the cursor shows it even while another control has the focus.
+                    text-cursor-width: root.closed || !self.has-focus ? 0px : 1px;
                     selection-background-color: Skin.accent;
                     selection-foreground-color: white;
                     single-line: false;
@@ -375,8 +377,6 @@ component ChatPane inherits Rectangle {
                             if Talk.ready || Talk.parcel-ready { Talk.submit(); }
                             return accept;
                         }
-                        // The primary shortcut modifier maps to Command on macOS.
-                        if event.modifiers.control && event.text == "f" { Lookup.begin(); return accept; }
                         reject
                     }
                 }

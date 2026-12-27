@@ -1,7 +1,7 @@
 // Profile selection and secondary pages hosted in the conversation pane.
 import { ListView } from "std-widgets.slint";
-import { About, Art, ChatItem, Hit, Invite, Lookup, Menu, Mine, Options, Skin, Start, Talk, UnfinishedItem } from "shared.slint";
-import { Field, Glyph, Label, Line1, Portrait, TextButton, ThinBar } from "parts.slint";
+import { About, Art, ChatItem, Hit, Invite, Lookup, Menu, Mine, Options, ShortcutItem, Shortcuts, Skin, Start, Talk, UnfinishedItem } from "shared.slint";
+import { Field, Glyph, GlyphButton, Label, Line1, Portrait, TextButton, ThinBar } from "parts.slint";
 import { Head, Paragraph, Well } from "head.slint";
 
 component Title inherits Label {
@@ -388,6 +388,73 @@ component Appearance inherits VerticalLayout {
     }
 }
 
+// Name, current keys and actions of one shortcut. Put the name above the
+// other controls if they don't fit side by side.
+component Shortcut inherits VerticalLayout {
+    in property <ShortcutItem> item;
+    in property <bool> stacked;
+    spacing: 5px;
+    Rectangle {
+        height: root.stacked ? 46px : 26px;
+        private property <length> top: root.stacked ? 20px : 0px;
+        Label { x: 0px; y: 0px; height: root.stacked ? 16px : 25px; width: root.stacked ? parent.width : field.x - 8px; text: item.name; overflow: elide; }
+        field := Rectangle {
+            x: root.stacked ? 0px : 112px; y: parent.top; height: 26px;
+            width: max(0px, change.x - self.x - 6px);
+            border-radius: 4px; border-width: 1px; background: Skin.field;
+            border-color: item.waiting ? Skin.accent : Skin.dim.mix(Skin.line, 0.35);
+            Label {
+                x: 9px; height: 25px; width: parent.width - 14px; overflow: elide;
+                text: item.waiting ? "Press the keys" : item.keys == "" ? "None" : item.keys;
+                color: item.waiting || item.keys == "" ? Skin.dim : Skin.text;
+            }
+        }
+        change := TextButton {
+            x: root.stacked ? parent.width - self.width - 30px : min(parent.width - self.width - 30px, 112px + 170px + 6px);
+            y: parent.top; width: 70px;
+            label: item.waiting ? "Cancel" : "Change";
+            // Name the action for screen readers, which don't see the row.
+            accessible-label: self.label + ": " + item.name;
+            clicked => { Shortcuts.change(item.id); }
+        }
+        if item.keys != "" && !item.waiting: GlyphButton {
+            x: change.x + change.width + 2px; y: parent.top - 1px;
+            glyph: "close"; label: "Remove"; clicked => { Shortcuts.remove(item.id); }
+        }
+    }
+    if item.note != "": HorizontalLayout {
+        // Line up with the field and end below Change.
+        padding-left: root.stacked ? 0px : 112px;
+        padding-right: root.stacked ? 30px : max(30px, root.width - 358px);
+        spacing: 8px;
+        VerticalLayout { alignment: center; horizontal-stretch: 1; Paragraph { text: item.note; color: item.movable || item.waiting ? Skin.text : Skin.problem; } }
+        if item.movable: VerticalLayout { alignment: center; horizontal-stretch: 0; TextButton { label: "Use Here"; clicked => { Shortcuts.move-here(); } } }
+    }
+}
+
+component Keybindings inherits VerticalLayout {
+    private property <bool> stacked: self.width < 320px;
+    spacing: 7px;
+    if Shortcuts.problem != "": VerticalLayout {
+        spacing: 7px;
+        padding-bottom: 7px;
+        Paragraph { text: Shortcuts.problem; color: Skin.problem; }
+        HorizontalLayout { alignment: start; TextButton { label: "Try Again"; clicked => { Shortcuts.retry(); } } }
+    }
+    Title { text: "In Damson"; }
+    for item in Shortcuts.here: Shortcut { item: item; stacked: root.stacked; }
+    if Shortcuts.everywhere.length > 0: Rectangle { height: 5px; }
+    if Shortcuts.everywhere.length > 0: Title { text: "Everywhere"; }
+    if Shortcuts.everywhere.length > 0: Paragraph { text: "During a call, these also work while another program is in front. That program doesn't receive these keys."; }
+    for item in Shortcuts.everywhere: Shortcut { item: item; stacked: root.stacked; }
+    if Shortcuts.changed: Rectangle { height: 5px; }
+    if Shortcuts.changed: HorizontalLayout { alignment: start; TextButton { label: "Restore Defaults"; clicked => { Shortcuts.reset(); } } }
+    if Shortcuts.talk.length > 0: Rectangle { height: 5px; }
+    if Shortcuts.talk.length > 0: Title { text: "Push to Talk"; }
+    if Shortcuts.talk.length > 0: Paragraph { text: "Hold these keys to send your voice, even in another program. The microphone stays active between presses. Mute turns it off."; }
+    for item in Shortcuts.talk: Shortcut { item: item; stacked: root.stacked; }
+}
+
 component Privacy inherits VerticalLayout {
     spacing: 7px;
     Title { text: Options.blocked.length > 0 ? "Blocked (" + Options.blocked.length + ")" : "Blocked"; }
@@ -454,7 +521,7 @@ export component Parts inherits Rectangle {
     // Use a contrasting background to distinguish the selected section.
     in property <color> chosen: Skin.page;
     // Keep section indices aligned with the names model.
-    private property <[string]> symbols: ["me", "brush", "lock", "about"];
+    private property <[string]> symbols: ["me", "brush", "keys", "lock", "about"];
     clip: true;
     for name[part] in Options.names: Rectangle {
         y: 6px + part * 34px; height: 34px;
@@ -478,7 +545,7 @@ export component SettingsPage inherits Rectangle {
     Well { y: 48px; height: parent.height - 48px;
         if !root.beside: Parts { x: 1px; y: 1px; width: root.side; height: parent.height - 2px; bare: root.side < 100px; chosen: Skin.side; }
         if !root.beside: Rectangle { x: root.side; y: 1px; width: 1px; height: parent.height - 2px; background: Skin.line; }
-        if Options.part == 3: AboutPart { x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px; }
+        if Options.part == 4: AboutPart { x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px; }
         if Options.part == 0: Sheet {
             x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px;
             tall: mine.preferred-height + 36px;
@@ -490,6 +557,11 @@ export component SettingsPage inherits Rectangle {
             all := Appearance { y: 18px; height: self.preferred-height; }
         }
         if Options.part == 2: Sheet {
+            x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px;
+            tall: keys.preferred-height + 36px;
+            keys := Keybindings { y: 18px; height: self.preferred-height; }
+        }
+        if Options.part == 3: Sheet {
             x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px;
             tall: privacy.preferred-height + 36px;
             privacy := Privacy { y: 18px; height: self.preferred-height; }

@@ -2,7 +2,7 @@
 // Both windows consume the same chat and call models.
 import "../fonts/Scada-Regular.ttf";
 import "../fonts/Scada-Bold.ttf";
-import { About, Art, Bell, Call, CallItem, ChatItem, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, Skin, Start, Talk, Tip, UnfinishedItem } from "shared.slint";
+import { About, Art, Bell, Call, CallItem, ChatItem, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, ShortcutItem, Shortcuts, Skin, Start, Talk, Tip, UnfinishedItem } from "shared.slint";
 import { Band, Field, GlyphButton, Label, MenuLayer, Portrait, ThinBar } from "parts.slint";
 import { BellButton, BellLayer } from "bell.slint";
 import { EndButtons, IncomingCall, SoundButtons } from "call.slint";
@@ -10,7 +10,7 @@ import { Pane } from "chat.slint";
 import { PersonLayer } from "person.slint";
 import { Parts, StartPage } from "pages.slint";
 
-export { About, Art, Bell, Call, CallItem, ChatItem, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, Skin, Start, Talk, Tip, UnfinishedItem }
+export { About, Art, Bell, Call, CallItem, ChatItem, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, ShortcutItem, Shortcuts, Skin, Start, Talk, Tip, UnfinishedItem }
 
 component Pick inherits Rectangle {
     in property <ChatItem> item;
@@ -136,9 +136,16 @@ component Finder inherits HorizontalLayout {
     in property <[string]> orders;
     callback search(string);
     callback add();
+    private property <bool> finding: Shortcuts.finding;
+    changed finding => { root.find(); }
+    init => { root.find(); }
+    function find() { if Shortcuts.finding { field.write(); } }
     height: 28px;
     spacing: 2px;
-    Field { hint: "Find a chat"; search(text) => { root.search(text); } }
+    field := Field {
+        hint: "Find a chat"; search(text) => { root.search(text); }
+        changed active => { if !self.active { Shortcuts.finding = false; } }
+    }
     sort := GlyphButton { glyph: "sort"; label: "Sort"; clicked => { Menu.show("sort", sort.absolute-position.x, sort.absolute-position.y + 32px, root.orders, root.order); } }
     GlyphButton { glyph: "add"; label: "Add Friend"; on: Talk.page == "add"; clicked => { root.add(); } }
 }
@@ -254,6 +261,9 @@ export component MainWindow inherits Window {
     in property <string> order;
     in property <[string]> orders;
     in property <bool> searching;
+    // The search field is visible.
+    out property <bool> can-find: root.layout == 2 || (!root.narrow && !root.parts);
+    changed can-find => { if !root.can-find { Shortcuts.finding = false; } }
     // Keep input disabled while the worker saves state and disconnects.
     in property <bool> closing;
     callback add();

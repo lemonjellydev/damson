@@ -326,7 +326,41 @@ export global Options {
     callback choose(string, int);
     in property <[ChatItem]> blocked;
     callback unblock(string);
-    out property <[string]> names: ["My Profile", "Appearance", "Privacy", "About"];
+    out property <[string]> names: ["My Profile", "Appearance", "Keybindings", "Privacy", "About"];
+}
+
+export struct ShortcutItem {
+    // Permanent action number
+    id: int,
+    name: string,
+    // Label of the assigned combination, empty for none
+    keys: string,
+    // The next key press becomes the shortcut.
+    waiting: bool,
+    // Why a combination wasn't assigned or doesn't work
+    note: string,
+    // The combination belongs to another action and can be moved to this one.
+    movable: bool,
+}
+
+export global Shortcuts {
+    in property <[ShortcutItem]> here;
+    // Registered with the system. Empty where that isn't available.
+    in property <[ShortcutItem]> everywhere;
+    // Push to talk, registered with the system as well. On while it has keys.
+    in property <[ShortcutItem]> talk;
+    // At least one shortcut differs from its default. Ignores push to talk.
+    in property <bool> changed;
+    // Failure to save the current shortcuts
+    in property <string> problem;
+    // Moves the focus to the search field of the list. Stays set until the field
+    // loses it, because a conversation that opens meanwhile focuses its editor.
+    in-out property <bool> finding;
+    callback change(int);
+    callback remove(int);
+    callback move-here();
+    callback reset();
+    callback retry();
 }
 
 export global Mine {

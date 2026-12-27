@@ -4,6 +4,7 @@
 
 use crate::calls::{Call, Stage};
 use crate::clock::Moment;
+use crate::keys::{Action, Chord, Refusal};
 use crate::link::{
     Answered, Body, Bond, CallEnd, CallId, CallPhase, Chat, ChatId, CodeProblem, Connection,
     Delivery, Device, FileName, FileProblem, FileState, ManageProblem, Management, Presence,
@@ -11,7 +12,7 @@ use crate::link::{
     match_start, same_name,
 };
 use crate::talks::{Compared, Finding, Joining, Offer, Parcel, Search, Talk, Talks, Trouble};
-use crate::{CallItem, ChatItem, Hit, Line, UnfinishedItem};
+use crate::{CallItem, ChatItem, Hit, Line, ShortcutItem, UnfinishedItem};
 use chrono::TimeZone;
 use slint::StyledText;
 
@@ -695,8 +696,28 @@ fn trouble(call: &Call) -> Option<&'static str> {
     mic.or(quiet.then_some("No sound"))
 }
 
+/// What push to talk currently does in a call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TalkKey {
+    Ready,
+    /// The current call has a confirmed key press.
+    Held,
+    /// Voice transmission is blocked until the shortcut works.
+    Failed,
+}
+
+/// The call shows the shortcut state. Settings explains registration failures.
+fn talk_key((keys, state): (&Chord, TalkKey)) -> String {
+    match state {
+        TalkKey::Ready => format!("Hold {} to talk", keys.label()),
+        TalkKey::Held => "Talk key held".into(),
+        TalkKey::Failed => "Key unavailable".into(),
+    }
+}
+
 /// Derive call controls from the current phase and the contact's redial eligibility.
-pub fn call(call: &Call, chat: &Chat, again: bool) -> CallItem {
+/// `talk` is present while push to talk is on.
+pub fn call(call: &Call, chat: &Chat, again: bool, talk: Option<(&Chord, TalkKey)>) -> CallItem {
     use CallPhase::{Calling, Connecting, Ringing, Talking};
     let (stage, doing) = match call.stage {
         Stage::Live(Calling) => ("calling", "Waiting for an answer"),
@@ -732,10 +753,17 @@ pub fn call(call: &Call, chat: &Chat, again: bool) -> CallItem {
         Stage::Live(_) | Stage::Ending | Stage::Closing => unclosed(call),
         Stage::Over(_) => None,
     };
-    let doing = wrong.unwrap_or(doing);
-    let silent =
-        wrong.is_some() || matches!(call.stage, Stage::Ending | Stage::Closing | Stage::Over(_));
     let voice = call.voice();
+    let open = stage == "on" && wrong.is_none() && !voice.muted && !voice.deaf;
+    let talk = talk.filter(|_| open);
+    let failed = talk.is_some_and(|(_, state)| state == TalkKey::Failed);
+    let doing = match talk {
+        Some(talk) => talk_key(talk),
+        None => wrong.unwrap_or(doing).into(),
+    };
+    let silent = failed
+        || wrong.is_some()
+        || matches!(call.stage, Stage::Ending | Stage::Closing | Stage::Over(_));
     CallItem {
         id: call_id(call.id).into(),
         chat: chat_id(chat.id).into(),
@@ -762,6 +790,7 @@ pub fn connection(connection: Connection) -> &'static str {
 pub fn profile_problem(problem: ProfileProblem) -> &'static str {
     match problem {
         ProfileProblem::InUse => "This profile is open in another Damson window.",
+        ProfileProblem::InvalidKeybindings => "Check the selected key combinations.",
         ProfileProblem::NameNotValid => {
             "This name can't be used. It can have up to 32 characters, and no invisible ones."
         }
@@ -790,6 +819,55 @@ pub fn status_problem(problem: StatusProblem) -> String {
             )
         }
     }
+}
+
+/// Row of the Keybindings page.
+pub fn shortcut(
+    action: Action,
+    chord: Option<&Chord>,
+    waiting: bool,
+    note: Option<Refusal>,
+) -> ShortcutItem {
+    ShortcutItem {
+        id: action.number().into(),
+        name: action_name(action).into(),
+        keys: chord.map(Chord::label).unwrap_or_default().into(),
+        waiting,
+        note: note.map(refusal).unwrap_or_default().into(),
+        movable: !waiting && matches!(note, Some(Refusal::Used(_))),
+    }
+}
+
+/// Use the names of the matching buttons where they exist.
+fn action_name(action: Action) -> &'static str {
+    match action {
+        Action::SearchChat => "Search this chat",
+        Action::FindChat => "Find a chat",
+        Action::AddFriend => "Add Friend",
+        Action::Settings => "Settings",
+        Action::PreviousChat => "Previous chat",
+        Action::NextChat => "Next chat",
+        Action::Mute | Action::GlobalMute => "Mute",
+        Action::Deafen | Action::GlobalDeafen => "Deafen",
+        Action::PushToTalk => "Hold to talk",
+    }
+}
+
+fn refusal(why: Refusal) -> String {
+    match why {
+        Refusal::Edits if cfg!(target_os = "macos") => {
+            "Add Cmd or Ctrl, or use a function key.".into()
+        }
+        Refusal::Edits => "Add Ctrl or Alt, or use a function key.".into(),
+        Refusal::Reserved => "Text fields or the system already use these keys.".into(),
+        Refusal::Unsupported => "This key can't be used in a shortcut.".into(),
+        Refusal::Used(other) => format!("Already used for {}.", action_name(other)),
+        Refusal::Taken => "The system or another program uses these keys.".into(),
+    }
+}
+
+pub fn keys_not_saved(problem: ProfileProblem) -> String {
+    format!("Your shortcuts aren't saved. {}", profile_problem(problem))
 }
 
 pub fn not_saved(problem: ProfileProblem) -> String {
@@ -1095,7 +1173,7 @@ mod tests {
 
     fn strip(calls: &Calls) -> CallItem {
         let chat = chat(1, "Juno", Presence::Online, None);
-        super::call(&calls.now.unwrap(), &chat, calls.free())
+        super::call(&calls.now.unwrap(), &chat, calls.free(), None)
     }
 
     #[test]
@@ -1138,6 +1216,37 @@ mod tests {
             assert_eq!((item.muted, item.deaf), (voice.muted, voice.deaf), "{case}");
             assert_eq!(item.stage, "on", "it stays a call that I can end, {case}");
         }
+    }
+
+    #[test]
+    fn push_to_talk_status_yields_to_mute_and_device_errors() {
+        let keys = Chord::new(0, "F8");
+        let doing = |calls: &Calls, state| {
+            let chat = chat(1, "Juno", Presence::Online, None);
+            let item = super::call(&calls.now.unwrap(), &chat, true, Some((&keys, state)));
+            (item.doing.to_string(), item.silent)
+        };
+        let calls = talking(OPEN, Device::On, Device::On);
+        for (state, text) in [
+            (TalkKey::Ready, "Hold F8 to talk"),
+            (TalkKey::Held, "Talk key held"),
+            (TalkKey::Failed, "Key unavailable"),
+        ] {
+            let failed = state == TalkKey::Failed;
+            assert_eq!(doing(&calls, state), (text.to_owned(), failed));
+        }
+        for (voice, mic, text) in [
+            (MUTED, Device::On, "In a call"),
+            (DEAF, Device::Off, "In a call"),
+            (OPEN, Device::Denied, "No mic access"),
+            (OPEN, Device::Stuck, "Mic may be on"),
+        ] {
+            let calls = talking(voice, mic, Device::On);
+            assert_eq!(doing(&calls, TalkKey::Ready).0, text);
+        }
+        let mut calls = Calls::default();
+        calls.start(CallId::Mine(Ticket(9)), ChatId(1));
+        assert_eq!(doing(&calls, TalkKey::Ready).0, "Waiting for an answer");
     }
 
     /// The open conversation finds its call by comparing the two.
