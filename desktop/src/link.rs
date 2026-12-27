@@ -42,6 +42,11 @@ pub enum FileState {
     Finishing,
     /// The new local name if a collision required a numbered copy.
     Saved(Option<String>),
+    /// A durable copy in the profile, independent of any later export.
+    Retained {
+        width: u32,
+        height: u32,
+    },
     Stopped(Option<FileProblem>),
     Unconfirmed(Option<FileProblem>),
 }

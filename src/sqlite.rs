@@ -7,7 +7,8 @@
 //! transaction. A mismatch blocks reuse of the key. This detects one-sided
 //! damage, but cannot detect removal of both records or a database rollback.
 //! The first draft upgrades schema 3 to 4. The first file upgrades either to 5.
-//! The first queued text upgrades the store to schema 6.
+//! Schema 6 adds the outbox. The first retained picture requires schema 7,
+//! including the outbox tables even if no text has been queued.
 //! SQLite may still checkpoint the write-ahead log when the connection closes.
 
 #[cfg(feature = "encrypted-history")]
@@ -120,10 +121,11 @@ const MAX_STORED_TEXT: usize = 64 * 1024;
 const MAX_RECORD_BYTES: usize = MAX_STORED_TEXT + 4096;
 const DRAFT_SCHEMA: i64 = 4;
 const FILE_SCHEMA: i64 = 5;
+const RETAINED_SCHEMA: i64 = 7;
 #[cfg(feature = "encrypted-history")]
 const OUTBOX_SCHEMA: i64 = 6;
 #[cfg(feature = "encrypted-history")]
-const LATEST_SCHEMA: i64 = OUTBOX_SCHEMA;
+const LATEST_SCHEMA: i64 = RETAINED_SCHEMA;
 #[cfg(not(feature = "encrypted-history"))]
 const LATEST_SCHEMA: i64 = FILE_SCHEMA;
 // Keep older records readable even if the limit on new transfers is lowered.
@@ -137,7 +139,7 @@ fn schema(db: &Connection) -> Result<i64, Error> {
 fn drafts_ready(db: &Connection) -> Result<bool, Error> {
     match schema(db)? {
         #[cfg(feature = "encrypted-history")]
-        OUTBOX_SCHEMA => Ok(true),
+        OUTBOX_SCHEMA | RETAINED_SCHEMA => Ok(true),
         DRAFT_SCHEMA | FILE_SCHEMA => Ok(true),
         3 => {
             let exists: bool = db.query_one(
@@ -275,7 +277,7 @@ impl<P: RecordProtection> SqliteHistory<P> {
                     [],
                     |row| row.get(0),
                 )?;
-                let expected = if schema(&db)? == OUTBOX_SCHEMA { 2 } else { 0 };
+                let expected = if schema(&db)? >= OUTBOX_SCHEMA { 2 } else { 0 };
                 if tables != expected {
                     return Err(Error::InvalidStore);
                 }
@@ -465,9 +467,13 @@ fn decode(
     let valid = match &entry.content {
         Content::Text(text) => text.len() <= MAX_STORED_TEXT && !text.trim().is_empty(),
         Content::File(file) => {
+            let minimum = match file.status {
+                crate::history::FileStatus::Retained { .. } => RETAINED_SCHEMA,
+                _ => FILE_SCHEMA,
+            };
             file.size <= MAX_STORED_FILE
                 && entry.confirmation.is_none()
-                && (FILE_SCHEMA..=LATEST_SCHEMA).contains(&schema(db)?)
+                && (minimum..=LATEST_SCHEMA).contains(&schema(db)?)
         }
     };
     if !valid

@@ -73,8 +73,28 @@ impl Queue {
     }
 }
 
+pub(super) fn ensure_tables(tx: &Transaction<'_>) -> Result<(), Error> {
+    if !super::drafts_ready(tx)? {
+        super::add_drafts(tx)?;
+    }
+    if schema(tx)? < OUTBOX_SCHEMA {
+        tx.execute_batch(
+            "CREATE TABLE outboxes (
+                 peer BLOB PRIMARY KEY CHECK(length(peer)=32),
+                 sealed BLOB NOT NULL CHECK(length(sealed)>0)
+             ) STRICT, WITHOUT ROWID;
+             CREATE TABLE outbox_tags (
+                 peer BLOB PRIMARY KEY CHECK(length(peer)=32),
+                 mac BLOB NOT NULL CHECK(length(mac)>0)
+             ) STRICT, WITHOUT ROWID;",
+        )?;
+        tx.pragma_update(None, "user_version", OUTBOX_SCHEMA)?;
+    }
+    Ok(())
+}
+
 fn read(db: &Connection, tag: &Tag) -> Result<Option<Vec<u8>>, Error> {
-    if schema(db)? != OUTBOX_SCHEMA {
+    if schema(db)? < OUTBOX_SCHEMA {
         return Ok(None);
     }
     // Read both pieces in the same snapshot. A single missing row must
@@ -191,22 +211,7 @@ impl SqliteHistory<EncryptedRecords> {
             confirmation: None,
         };
         let previous = self.insert_with(entry, |tx, p, position| {
-            if !super::drafts_ready(tx)? {
-                super::add_drafts(tx)?;
-            }
-            if schema(tx)? != OUTBOX_SCHEMA {
-                tx.execute_batch(
-                    "CREATE TABLE outboxes (
-                    peer BLOB PRIMARY KEY CHECK(length(peer)=32),
-                    sealed BLOB NOT NULL CHECK(length(sealed)>0)
-                ) STRICT, WITHOUT ROWID;
-                 CREATE TABLE outbox_tags (
-                    peer BLOB PRIMARY KEY CHECK(length(peer)=32),
-                    mac BLOB NOT NULL CHECK(length(mac)>0)
-                ) STRICT, WITHOUT ROWID;",
-                )?;
-                tx.pragma_update(None, "user_version", OUTBOX_SCHEMA)?;
-            }
+            ensure_tables(tx)?;
             let tag = p.peer_tag(key.recipient)?;
             let mut queue = p.queue(tx, &tag, secret)?;
             if queue.entries.len() >= CAPACITY {
@@ -231,7 +236,7 @@ impl SqliteHistory<EncryptedRecords> {
     pub fn discard_outbox(&mut self, peer: PeerId) -> Result<(), Error> {
         let tag = self.protection.peer_tag(peer)?;
         let tx = self.db.transaction()?;
-        if schema(&tx)? == OUTBOX_SCHEMA {
+        if schema(&tx)? >= OUTBOX_SCHEMA {
             tx.execute("DELETE FROM outboxes WHERE peer=?1", [tag])?;
             tx.execute("DELETE FROM outbox_tags WHERE peer=?1", [tag])?;
         }

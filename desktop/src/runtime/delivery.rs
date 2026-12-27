@@ -140,6 +140,7 @@ pub(super) fn body(entry: Entry, talk: &Talk) -> Body {
         Content::Text(text) => text,
         Content::File(file) => {
             let state = match file.status {
+                FileStatus::Retained { width, height } => FileState::Retained { width, height },
                 FileStatus::Stopped => FileState::Stopped(None),
                 FileStatus::Complete => FileState::Saved(None),
                 FileStatus::Unconfirmed => FileState::Unconfirmed(None),

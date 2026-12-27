@@ -26,11 +26,18 @@ pub enum FileStatus {
     Unconfirmed,
     Stopped,
     Complete,
+    /// Incoming bytes were committed to encrypted profile storage.
+    Retained {
+        /// Preview dimensions in pixels.
+        width: u32,
+        height: u32,
+    },
 }
 
-/// File records contain the offered name and size only. Completion means
+/// File records contain the offered name, size and disposition. Completion means
 /// a committed export for an incoming file and a saved receipt for an
-/// outgoing file. Local paths and file content stay out of chat history.
+/// outgoing file. Retained files can be viewed without a separate export.
+/// Local paths and file content stay out of chat history.
 #[derive(Clone, PartialEq, Eq)]
 pub struct FileRecord {
     pub name: crate::file::FileName,

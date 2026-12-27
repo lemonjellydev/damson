@@ -23,6 +23,17 @@ const OFFER_SENT: u8 = 6;
 const FILE_CONFIRMED: u8 = 7;
 const INCOMING_STOPPED: u8 = 8;
 const OUTGOING_STOPPED: u8 = 9;
+const FILE_RETAINED: u8 = 10;
+
+// These are persisted preview dimensions. They never authorize decoding or
+// allocation in the renderer.
+fn dimensions(width: u32, height: u32) -> Result<(), ProtectionError> {
+    if (1..=640).contains(&width) && (1..=480).contains(&height) {
+        Ok(())
+    } else {
+        Err(InvalidRecord)
+    }
+}
 
 /// Protects message contents and identifies rows for one local profile.
 ///
@@ -200,6 +211,7 @@ impl RecordProtection for EncryptedRecords {
     fn seal(&self, position: i64, entry: &Entry) -> Result<Vec<u8>, ProtectionError> {
         let aad = self.binding(position)?;
         let mut header = identity(entry.key);
+        let mut preview = None;
         let (size_prefix, body) = match &entry.content {
             Content::Text(text) => {
                 if text.len() > MAX_STORED_TEXT || text.trim().is_empty() {
@@ -220,6 +232,12 @@ impl RecordProtection for EncryptedRecords {
                 header[0] = match (entry.key, file.status) {
                     (Key::Incoming(_), FileStatus::Unconfirmed) => OFFER_RECEIVED,
                     (Key::Incoming(_), FileStatus::Complete) => FILE_SAVED,
+                    (Key::Incoming(_), FileStatus::Retained { width, height }) => {
+                        dimensions(width, height)?;
+                        preview = Some((width, height));
+                        FILE_RETAINED
+                    }
+                    (Key::Outgoing(_), FileStatus::Retained { .. }) => return Err(InvalidRecord),
                     (Key::Incoming(_), FileStatus::Stopped) => INCOMING_STOPPED,
                     (Key::Outgoing(_), FileStatus::Unconfirmed) => OFFER_SENT,
                     (Key::Outgoing(_), FileStatus::Complete) => FILE_CONFIRMED,
@@ -230,6 +248,7 @@ impl RecordProtection for EncryptedRecords {
         };
         let size = PREFIX
             + HEADER
+            + if preview.is_some() { 8 } else { 0 }
             + size_prefix.as_ref().map_or(0, |s| s.len())
             + body.len()
             + AES_256_GCM_SIV.tag_len();
@@ -239,6 +258,10 @@ impl RecordProtection for EncryptedRecords {
         record.extend_from_slice(&header);
         if let Some(size) = size_prefix {
             record.extend_from_slice(&size);
+        }
+        if let Some((width, height)) = preview {
+            record.extend_from_slice(&width.to_be_bytes());
+            record.extend_from_slice(&height.to_be_bytes());
         }
         record.extend_from_slice(body);
         let (nonce, tag) = self
@@ -276,7 +299,7 @@ fn decode(bytes: &[u8]) -> Result<Entry, ProtectionError> {
     ));
     let message = u128::from_be_bytes(header[17..].try_into().map_err(|_| InvalidRecord)?);
     let (key, confirmation) = match header[0] {
-        INCOMING | OFFER_RECEIVED | FILE_SAVED | INCOMING_STOPPED => (
+        INCOMING | OFFER_RECEIVED | FILE_SAVED | FILE_RETAINED | INCOMING_STOPPED => (
             Key::Incoming(IncomingKey {
                 sender: peer,
                 message,
@@ -293,24 +316,30 @@ fn decode(bytes: &[u8]) -> Result<Entry, ProtectionError> {
         _ => return Err(InvalidRecord),
     };
     let content = match header[0] {
-        OFFER_RECEIVED | FILE_SAVED | OFFER_SENT | FILE_CONFIRMED | INCOMING_STOPPED
-        | OUTGOING_STOPPED => {
+        OFFER_RECEIVED | FILE_SAVED | FILE_RETAINED | OFFER_SENT | FILE_CONFIRMED
+        | INCOMING_STOPPED | OUTGOING_STOPPED => {
             let (length, name) = body.split_at_checked(8).ok_or(InvalidRecord)?;
             let size = u64::from_be_bytes(length.try_into().map_err(|_| InvalidRecord)?);
             if size > MAX_STORED_FILE {
                 return Err(InvalidRecord);
             }
+            let (status, name) = match header[0] {
+                FILE_SAVED | FILE_CONFIRMED => (FileStatus::Complete, name),
+                FILE_RETAINED => {
+                    let (size, name) = name.split_at_checked(8).ok_or(InvalidRecord)?;
+                    let width =
+                        u32::from_be_bytes(size[..4].try_into().map_err(|_| InvalidRecord)?);
+                    let height =
+                        u32::from_be_bytes(size[4..].try_into().map_err(|_| InvalidRecord)?);
+                    dimensions(width, height)?;
+                    (FileStatus::Retained { width, height }, name)
+                }
+                INCOMING_STOPPED | OUTGOING_STOPPED => (FileStatus::Stopped, name),
+                _ => (FileStatus::Unconfirmed, name),
+            };
             let plain = std::str::from_utf8(name).map_err(|_| InvalidRecord)?;
             let name = FileName::new(plain).map_err(|_| InvalidRecord)?;
-            Content::File(FileRecord {
-                name,
-                size,
-                status: match header[0] {
-                    FILE_SAVED | FILE_CONFIRMED => FileStatus::Complete,
-                    INCOMING_STOPPED | OUTGOING_STOPPED => FileStatus::Stopped,
-                    _ => FileStatus::Unconfirmed,
-                },
-            })
+            Content::File(FileRecord { name, size, status })
         }
         _ => {
             let text = std::str::from_utf8(body).map_err(|_| InvalidRecord)?;

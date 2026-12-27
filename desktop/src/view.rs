@@ -261,6 +261,7 @@ fn file(mine: bool, name: &FileName, size: u64, state: &FileState) -> Line {
             part = 1.0;
             detail = "Finishing".into();
         }
+        FileState::Retained { .. } => detail = format!("{whole}, stored in chat"),
         FileState::Saved(None) if mine => {}
         FileState::Saved(None) => detail = format!("{whole}, saved"),
         FileState::Saved(Some(name)) => detail = format!("{whole}, saved as {name}"),
@@ -2295,6 +2296,15 @@ mod tests {
                 assert_eq!((line.id.as_str(), line.mine), ("7", own));
             }
         }
+        let retained = shown(
+            false,
+            FileState::Retained {
+                width: 640,
+                height: 480,
+            },
+        );
+        assert_eq!(retained.detail, "2.0 MB, stored in chat");
+        assert!(!retained.moving && !retained.offer && retained.mark != "delivered");
         let line = shown(false, FileState::Saved(Some("notes (2).txt".into())));
         assert_eq!(line.detail, "2.0 MB, saved as notes (2).txt");
         let [mine, theirs] = [true, false].map(|own| shown(own, FileState::Unconfirmed(None)).note);

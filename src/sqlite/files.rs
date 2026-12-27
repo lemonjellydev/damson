@@ -1,9 +1,10 @@
 //! File transfers share the conversation order and reservations with texts.
 //! Neither packet sequence numbers nor paths are durable file identities.
 
-use super::{EncryptedRecords, Error, SqliteHistory, lookup, seal};
+use super::{EncryptedRecords, Error, SqliteHistory, decode, lookup, seal};
 use crate::file::{FileName, MAX_FILE_BYTES};
 use crate::history::{Content, Entry, FileRecord, FileStatus, Key};
+use crate::{IncomingKey, PeerId};
 use rusqlite::{TransactionBehavior, params};
 
 impl SqliteHistory<EncryptedRecords> {
@@ -32,6 +33,48 @@ impl SqliteHistory<EncryptedRecords> {
         self.finish_file(key, name, size, FileStatus::Complete)
     }
 
+    /// Call only after publishing the authenticated copy in profile storage.
+    pub fn retain_file(
+        &mut self,
+        key: IncomingKey,
+        name: &FileName,
+        size: u64,
+        width: u32,
+        height: u32,
+    ) -> Result<(), Error> {
+        self.finish_file(
+            Key::Incoming(key),
+            name,
+            size,
+            FileStatus::Retained { width, height },
+        )
+    }
+
+    /// Resolve a display position using both reservations and the authenticated
+    /// record. A position alone cannot grant access to another conversation.
+    pub fn retained_file(
+        &self,
+        peer: PeerId,
+        position: u64,
+    ) -> Result<(IncomingKey, FileRecord), Error> {
+        let position = i64::try_from(position).map_err(|_| Error::InvalidEntry)?;
+        let mut statement = self.db.prepare(
+            "SELECT m.position, m.peer, m.lookup, m.sealed, k.position, k.peer
+             FROM messages m LEFT JOIN message_keys k ON k.lookup=m.lookup
+             WHERE m.position=?1",
+        )?;
+        let mut rows = statement.query([position])?;
+        let row = rows.next()?.ok_or(Error::InvalidEntry)?;
+        let (_, entry) = decode(&self.db, &self.protection, row)?;
+        let (Key::Incoming(key), Content::File(file)) = (entry.key, entry.content) else {
+            return Err(Error::InvalidEntry);
+        };
+        if key.sender != peer || !matches!(file.status, FileStatus::Retained { .. }) {
+            return Err(Error::InvalidEntry);
+        }
+        Ok((key, file))
+    }
+
     /// Use only for a definite stop, never for a missing final receipt.
     pub fn stop_file(&mut self, key: Key, name: &FileName, size: u64) -> Result<(), Error> {
         self.finish_file(key, name, size, FileStatus::Stopped)
@@ -58,6 +101,13 @@ impl SqliteHistory<EncryptedRecords> {
         if file.status != outcome {
             if file.status != FileStatus::Unconfirmed {
                 return Err(Error::MismatchedReceipt);
+            }
+            if matches!(outcome, FileStatus::Retained { .. }) {
+                // Older readers must reject this format before displaying any rows.
+                super::outbox::ensure_tables(&tx)?;
+                if super::schema(&tx)? < super::RETAINED_SCHEMA {
+                    tx.pragma_update(None, "user_version", super::RETAINED_SCHEMA)?;
+                }
             }
             file.status = outcome;
             let sealed = seal(&self.protection, position, &entry)?;

@@ -91,6 +91,109 @@ fn files_survive_reopening_without_paths_plaintext_or_false_confirmations() {
 }
 
 #[test]
+fn retaining_a_picture_upgrades_history_atomically_and_preserves_pending_text() {
+    for queued_first in [false, true] {
+        let dir = Location::new();
+        let key = secret();
+        let route = secret();
+        let records = || EncryptedRecords::new(&key).unwrap();
+        let mut store = SqliteHistory::create(&dir.0, records()).unwrap();
+        let db = dir.raw();
+        let version = || {
+            db.query_one("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        let incoming = Key::Incoming(RECEIVED);
+        assert!(store.insert_file(incoming, name(), 182).unwrap());
+        if queued_first {
+            assert!(store.enqueue(SENT, MARKER, &route).unwrap());
+        }
+        let original = if queued_first { 6 } else { 5 };
+        assert_eq!(version(), original);
+        // Sealing a zero-width picture must roll back the format change.
+        assert!(store.retain_file(RECEIVED, &name(), 182, 0, 24).is_err());
+        assert_eq!(version(), original);
+        drop(store);
+        let mut store = SqliteHistory::open(&dir.0, records()).unwrap();
+        store.retain_file(RECEIVED, &name(), 182, 32, 24).unwrap();
+        assert_eq!(version(), 7);
+        if !queued_first {
+            assert!(store.enqueue(SENT, MARKER, &route).unwrap());
+        }
+        drop(store);
+        let mut store = SqliteHistory::open(&dir.0, records()).unwrap();
+        assert!(store.retained_file(B, 1).is_ok());
+        assert!(store.queued_text(SENT, &route).unwrap().is_some());
+        store.discard_outbox(SENT.recipient).unwrap();
+        assert!(store.queued_text(SENT, &route).unwrap().is_none());
+        assert_eq!(version(), 7);
+        db.pragma_update(None, "user_version", 6).unwrap();
+        assert!(matches!(store.find(incoming), Err(Error::DamagedRecord)));
+    }
+}
+
+#[test]
+fn retained_copies_require_a_committed_incoming_record_for_the_same_contact() {
+    let dir = Location::new();
+    let key = secret();
+    let records = || EncryptedRecords::new(&key).unwrap();
+    let mut store = SqliteHistory::create(&dir.0, records()).unwrap();
+    let incoming = Key::Incoming(RECEIVED);
+    assert!(store.insert_file(incoming, name(), 182).unwrap());
+    assert!(store.retained_file(B, 1).is_err());
+    assert_eq!(
+        store.retain_file(RECEIVED, &name(), 181, 640, 480),
+        Err(Error::MismatchedReceipt)
+    );
+    for (width, height) in [(0, 1), (1, 0), (641, 1), (1, 481)] {
+        assert!(
+            store
+                .retain_file(RECEIVED, &name(), 182, width, height)
+                .is_err()
+        );
+    }
+    for _ in 0..2 {
+        store.retain_file(RECEIVED, &name(), 182, 640, 480).unwrap();
+    }
+    assert_eq!(
+        store.retain_file(RECEIVED, &name(), 182, 320, 240),
+        Err(Error::MismatchedReceipt)
+    );
+    assert_eq!(
+        store.stop_file(incoming, &name(), 182),
+        Err(Error::MismatchedReceipt)
+    );
+    assert_eq!(
+        store.complete_file(incoming, &name(), 182),
+        Err(Error::MismatchedReceipt)
+    );
+    assert!(store.insert_file(Key::Outgoing(SENT), name(), 182).unwrap());
+    store
+        .complete_file(Key::Outgoing(SENT), &name(), 182)
+        .unwrap();
+    drop(store);
+    let store = SqliteHistory::open(&dir.0, records()).unwrap();
+    let (id, file) = store.retained_file(B, 1).unwrap();
+    assert!(
+        id == RECEIVED
+            && file.status
+                == (FileStatus::Retained {
+                    width: 640,
+                    height: 480
+                })
+    );
+    assert!(file.name == name() && file.size == 182);
+    assert!(
+        store
+            .retained_file(damson_core::PeerId(B.0 ^ 1), 1)
+            .is_err()
+    );
+    for wrong in [0, 2, 3, u64::MAX] {
+        assert!(store.retained_file(B, wrong).is_err());
+    }
+}
+
+#[test]
 fn stops_survive_reopening_and_cannot_turn_into_receipts() {
     let dir = Location::new();
     let key = secret();
