@@ -125,8 +125,16 @@ component ChatPane inherits Rectangle {
     function look-for-older() {
         if Talk.more && !Talk.loading && -log.content-y < 3 * log.visible-height { Talk.older(); }
     }
+    // Keep the newest row in place while the list grows. The height of the list
+    // is an estimate that can change with every step, so following must end with
+    // the first step up. A trackpad can move by less than a pixel.
     private property <bool> following: true;
-    changed following => { Talk.at-end = root.following; Talk.looked(); }
+    function follow-from-here() {
+        root.following = log.content-height + log.content-y <= log.visible-height + 0.1px;
+    }
+    // The newest row still counts as visible when its edge is slightly cut off.
+    private property <bool> near: root.following || log.content-height + log.content-y <= log.visible-height + 24px;
+    changed near => { Talk.at-end = root.near; Talk.looked(); }
     private property <int> newest: Talk.newest;
     changed newest => { root.following = true; root.keep-up(); }
     forward-focus: input;
@@ -208,7 +216,7 @@ component ChatPane inherits Rectangle {
                 changed content-height => { root.keep-up(); }
                 changed visible-height => { root.keep-up(); }
                 scrolled => {
-                    root.following = self.content-height + self.content-y <= self.visible-height + 24px;
+                    root.follow-from-here();
                     root.look-for-older();
                 }
                 for line in Talk.lines: Rectangle {
@@ -247,7 +255,7 @@ component ChatPane inherits Rectangle {
                 offset: -log.content-y;
                 scroll-to(to) => {
                     log.content-y = -to;
-                    root.following = to + log.visible-height >= log.content-height - 24px;
+                    root.follow-from-here();
                     root.look-for-older();
                 }
             }
@@ -260,7 +268,7 @@ component ChatPane inherits Rectangle {
                 border-radius: 4px;
                 wait := Label { width: parent.width; y: 3px; height: 15px; horizontal-alignment: center; text: "Loading older messages"; color: Skin.dim; }
             }
-            if !root.following: Rectangle {
+            if !root.near: Rectangle {
                 x: round((parent.width - self.width) / 2px) * 1px; y: parent.height - 34px;
                 width: back.preferred-width + 24px; height: 26px;
                 border-radius: 5px;

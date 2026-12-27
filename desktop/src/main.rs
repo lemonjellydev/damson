@@ -12,6 +12,8 @@ mod keys;
 mod link;
 mod runtime;
 use runtime::routing;
+#[cfg(test)]
+mod scrolling;
 mod talks;
 mod view;
 mod windows;
