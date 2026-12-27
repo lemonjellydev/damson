@@ -554,6 +554,7 @@ impl Worker<'_> {
                 self.talks[i].queued.retain(|pending| *pending != key);
                 self.refresh(chat, Key::Outgoing(key), false);
             }
+            Ok(Some(Event::Status)) => self.chats(),
             Ok(Some(Event::Call(e))) => self.audio(chat, e),
             Ok(Some(Event::File(event))) => self.file_event(chat, event),
             Ok(Some(Event::IgnoredReceipt)) => {}

@@ -114,6 +114,53 @@ impl Profiles {
 }
 
 #[test]
+fn a_status_is_visible_only_for_the_session_that_announced_it() {
+    let (pair, book, rx) = Profiles::new();
+    let mut w = pair.open(Some(book));
+    let mut peer = pair.connect(&mut w);
+    let status = || {
+        rx.try_iter()
+            .filter_map(|event| match event {
+                Tell::Chats(mut list) => Some(list.remove(0).status),
+                _ => None,
+            })
+            .last()
+            .unwrap()
+    };
+    let limit = until();
+    assert!(peer.sync_status("At lunch", limit).unwrap());
+    while !w.receive(0) {
+        assert!(Instant::now() < limit);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(status(), "At lunch");
+    let contact = w.profile.friend(ChatId(0)).peer;
+    assert!(
+        w.profile
+            .history
+            .page(contact, None)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert_eq!(peer.finish().count(), 0);
+    w.command(Ask::GoOffline);
+    assert_eq!(status(), "");
+    let mut again = pair.connect(&mut w);
+    w.chats();
+    assert_eq!(status(), "");
+    assert!(again.sync_status("Back", until()).unwrap());
+    let limit = until();
+    while !w.receive(0) {
+        assert!(Instant::now() < limit);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(status(), "Back");
+    assert_eq!(again.finish().count(), 0);
+    w.command(Ask::GoOffline);
+}
+
+#[test]
 fn offline_text_survives_restart_and_a_lost_receipt_without_duplicates() {
     let (pair, book, rx) = Profiles::new();
     let chat = ChatId(0);

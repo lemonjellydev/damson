@@ -117,8 +117,70 @@ fn dropping_handles_after_each_handoff_preserves_both_chat_directions() -> io::R
             Ok(Event::Delivered(sent))
         );
     };
+    assert!(a.sync_status("At lunch", until)?);
+    assert_eq!(b.next_event(until, &mut Store), Ok(Event::Status));
+    assert_eq!(b.peer_status(), "At lunch");
+    assert_eq!(a.peer_status(), "");
+    assert!(!a.sync_status("At lunch", until)?);
+    // The status frame cannot acknowledge the next outgoing message.
     exchange(&mut a, &mut b, "hello");
     exchange(&mut b, &mut a, "reply");
+    Ok(())
+}
+
+#[test]
+fn a_status_requires_agreement_before_sending_or_receiving() -> io::Result<()> {
+    let north = profile("North");
+    let south = profile("South");
+    let mut secret = [0; 32];
+    rand::fill(&mut secret).unwrap();
+    let route = PAIR[0];
+    let (a, b) = streams()?;
+    let until = Instant::now() + REQUEST_TIMEOUT;
+    let (mut client, mut server) = std::thread::scope(|scope| -> io::Result<_> {
+        let join = scope.spawn(|| {
+            Session::reconnect_relayed(
+                TestStream(a, route),
+                route,
+                Role::Client,
+                &north,
+                saved(2, &south, &secret),
+                until,
+            )
+        });
+        let listener = Session::reconnect_relayed(
+            TestStream(b, route),
+            route,
+            Role::Server,
+            &south,
+            saved(1, &north, &secret),
+            until,
+        )?;
+        Ok((join.join().unwrap()?, listener))
+    })?;
+    for s in [&mut client, &mut server] {
+        assert!(s.supports_status());
+        s.link.as_mut().unwrap().status_supported = false;
+        assert!(!s.sync_status("Away", until)?);
+        assert!(s.peer_status().is_empty());
+    }
+    let key = client.send("Hello".into(), until, &mut Store).unwrap();
+    assert!(matches!(
+        server.next_event(until, &mut Store),
+        Ok(Event::Received { .. })
+    ));
+    assert_eq!(
+        client.next_event(until, &mut Store),
+        Ok(Event::Delivered(key))
+    );
+    client.write(crate::Frame::Status("Hidden".into()), until)?;
+    assert_eq!(
+        server.next_event(until, &mut Store),
+        Err(ReceiveError::Closed(io::ErrorKind::InvalidData))
+    );
+    assert!(server.peer_status().is_empty());
+    assert_eq!(client.finish().count(), 0);
+    assert_eq!(server.finish().count(), 0);
     Ok(())
 }
 

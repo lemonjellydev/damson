@@ -45,12 +45,8 @@ pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && name.chars().count() <= 32
-        && name.trim() == name
-        && !name.chars().any(|c| {
-            c.is_control()
-                || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-        })
+        && damson_core::frame::valid_line(name)
+        && !name.contains(['\u{200c}', '\u{200d}'])
 }
 
 fn send_name(link: &mut Link, name: &str, until: Instant) -> io::Result<()> {
@@ -983,6 +979,7 @@ impl Session {
             decoder: Default::default(),
             files: Some(crate::files::Files::default()),
             calls: Some(crate::voice::Calls::new(role)),
+            status: Default::default(),
         })
     }
 }
@@ -1457,6 +1454,8 @@ mod tests {
             assert!(!valid_name(name))
         }
         assert!(!valid_name(&"a".repeat(33)));
+        assert!(!valid_name("a\u{200c}b"));
+        assert!(!valid_name("a\u{200d}b"));
         assert!(valid_name("Player 1"));
     }
 

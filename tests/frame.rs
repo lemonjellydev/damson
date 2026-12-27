@@ -113,6 +113,81 @@ fn reject_every_truncated_prefix_and_propagate_write_failure() {
 }
 
 #[test]
+fn a_status_can_use_joiners_but_cannot_consist_of_joiners_alone() {
+    use damson_core::frame::valid_status;
+    assert!(valid_status("\u{1f9d1}\u{200d}\u{1f4bb}"));
+    assert!(valid_status("\u{645}\u{6cc}\u{200c}\u{631}\u{648}\u{645}"));
+    assert!(!valid_status("\u{200d} \u{200c}"));
+}
+
+#[test]
+fn a_status_uses_no_message_id_and_preserves_the_next_frame() {
+    for value in [
+        String::new(),
+        "Auf dem Weg".to_owned(),
+        "\u{1f349}".repeat(128),
+    ] {
+        let mut bytes = Vec::new();
+        let item = Frame::Status(value.clone());
+        item.write_to(&mut bytes).unwrap();
+        assert_eq!(bytes[0], 3);
+        assert_eq!(bytes[1..17], [0; 16]);
+        assert_eq!(&bytes[17..21], &(value.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(MESSAGE);
+        let mut input = bytes.as_slice();
+        assert!(Frame::read_from(&mut input).unwrap() == item);
+        assert_eq!(input, MESSAGE);
+    }
+}
+
+#[test]
+fn status_rejects_bad_text_and_invalid_headers_before_dispatch() {
+    let bad = "x".repeat(129);
+    for value in [
+        " leading",
+        "trailing ",
+        "a\nb",
+        "a\u{202e}b",
+        "a\u{2060}b",
+        &bad,
+    ] {
+        let mut raw = Vec::new();
+        assert_eq!(
+            Frame::Status(value.into())
+                .write_to(&mut raw)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert!(raw.is_empty());
+        raw.push(3);
+        raw.extend_from_slice(&0u128.to_be_bytes());
+        raw.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        raw.extend_from_slice(value.as_bytes());
+        assert_eq!(
+            Frame::read_from(&mut raw.as_slice()).err().unwrap().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+    let mut bytes = [0u8; 22];
+    bytes[0] = 3;
+    for (id, len) in [(0u128, 513u32), (5, 1), (u128::MAX, 0)] {
+        bytes[1..17].copy_from_slice(&id.to_be_bytes());
+        bytes[17..21].copy_from_slice(&len.to_be_bytes());
+        let mut input = bytes.as_slice();
+        assert_eq!(
+            Frame::read_from(&mut input).err().unwrap().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(input.len(), 1);
+    }
+    bytes[1..17].fill(0);
+    bytes[17..21].copy_from_slice(&1u32.to_be_bytes());
+    bytes[21] = 0xff;
+    assert!(Frame::read_from(&mut bytes.as_slice()).is_err());
+}
+
+#[test]
 fn reject_unknown_kinds_and_bad_lengths_without_touching_the_body() {
     for (kind, len) in [
         (0, 1u32),

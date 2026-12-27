@@ -39,6 +39,9 @@ enum RequesterTrust {
 
 const INTRODUCE: &[u8] = b"damson-invite/1";
 const CONFIRM: &[u8] = b"damson-confirm/1";
+// Negotiate status frames inside the profile handshake. Both versions use
+// the same pinned credentials, channel binding and TLS requirements.
+const CONFIRM_STATUS: &[u8] = b"damson-confirm/2";
 
 fn fingerprint(spki: &[u8]) -> [u8; 32] {
     let mut result = [0; 32];
@@ -90,16 +93,17 @@ impl Identity {
         };
         match role {
             Role::Client => {
-                let config = ClientConfig::builder_with_provider(provider)
+                let mut config = ClientConfig::builder_with_provider(provider)
                     .with_protocol_versions(&[&rustls::version::TLS13])
                     .map_err(|_| refused())?
                     .dangerous()
                     .with_custom_certificate_verifier(Arc::new(pin))
                     .with_client_cert_resolver(self.key.clone());
+                config.alpn_protocols.push(CONFIRM_STATUS.to_vec());
                 client_connection(config, protocol)
             }
             Role::Server => {
-                let config = ServerConfig::builder_with_provider(provider)
+                let mut config = ServerConfig::builder_with_provider(provider)
                     .with_protocol_versions(&[&rustls::version::TLS13])
                     .map_err(|_| refused())?
                     .with_client_cert_verifier(Arc::new(RawRequester {
@@ -107,6 +111,7 @@ impl Identity {
                         algorithms: pin.algorithms,
                     }))
                     .with_cert_resolver(self.server.clone());
+                config.alpn_protocols.push(CONFIRM_STATUS.to_vec());
                 server_connection(config, protocol)
             }
         }
@@ -441,7 +446,15 @@ impl Link {
         self.socket.deadline = deadline;
         self.socket.remaining()?;
         inner.complete_io(self)?;
-        validate(&inner, CONFIRM)?;
+        let status_supported = inner.alpn_protocol() == Some(CONFIRM_STATUS);
+        validate(
+            &inner,
+            if status_supported {
+                CONFIRM_STATUS
+            } else {
+                CONFIRM
+            },
+        )?;
         if !exact_peer(inner.peer_certificates(), expected) {
             return Err(refused());
         }
@@ -470,7 +483,9 @@ impl Link {
             }
         }
         self.socket.remaining()?;
-        Comparison::new(&inner, role)
+        let comparison = Comparison::new(&inner, role)?;
+        self.status_supported = status_supported;
+        Ok(comparison)
     }
 }
 

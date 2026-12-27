@@ -390,7 +390,15 @@ impl<'a> Worker<'a> {
                 bond,
                 presence,
                 playing: None,
-                status: String::new(),
+                status: if bond == Bond::Friend {
+                    t.session
+                        .as_ref()
+                        .map(Session::peer_status)
+                        .unwrap_or_default()
+                        .to_owned()
+                } else {
+                    String::new()
+                },
                 verified: f.verified,
                 typing: false,
                 unread: t.unread.len() as u32,

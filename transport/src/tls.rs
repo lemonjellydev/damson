@@ -341,6 +341,7 @@ impl Write for TimedSocket {
 
 pub(super) struct Link {
     tls: Connection,
+    pub(super) status_supported: bool,
     socket: TimedSocket,
 }
 
@@ -402,7 +403,11 @@ impl Link {
         tls.complete_io(&mut socket)?;
         socket.remaining()?;
         validate(&tls, protocol)?;
-        Ok(Self { tls, socket })
+        Ok(Self {
+            tls,
+            socket,
+            status_supported: false,
+        })
     }
 
     pub(super) fn wait_readable(&mut self, until: Instant) -> io::Result<bool> {

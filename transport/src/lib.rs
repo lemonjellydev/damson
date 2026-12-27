@@ -9,6 +9,7 @@
 
 mod files;
 pub mod pairing;
+mod status;
 mod stream;
 mod tls;
 pub mod voice;
@@ -53,9 +54,14 @@ pub enum SendError<E> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
+    /// Read the current value from Session::peer_status. No history row or receipt.
+    Status,
     File(FileEvent),
     Call(voice::CallEvent),
-    Received { key: IncomingKey, is_new: bool },
+    Received {
+        key: IncomingKey,
+        is_new: bool,
+    },
     Delivered(MessageKey),
     IgnoredReceipt,
 }
@@ -182,6 +188,7 @@ pub struct Session {
     decoder: damson_core::frame::Decoder,
     files: Option<files::Files>,
     calls: Option<voice::Calls>,
+    status: status::Status,
 }
 
 impl Session {
@@ -203,6 +210,7 @@ impl Session {
             decoder: Default::default(),
             files: None,
             calls: None,
+            status: Default::default(),
         })
     }
 
@@ -489,6 +497,13 @@ impl Session {
             .as_mut()
             .and_then(|link| link.partial_record(deadline));
         match frame {
+            Frame::Status(value) => {
+                if !self.supports_status() || !self.status.receive(value, Instant::now()) {
+                    self.close_after_failure();
+                    return Err(ReceiveError::Closed(io::ErrorKind::InvalidData));
+                }
+                Ok(Event::Status)
+            }
             Frame::Call { id, packet } => self
                 .receive_voice(id, packet, limit)
                 .map(Event::Call)
