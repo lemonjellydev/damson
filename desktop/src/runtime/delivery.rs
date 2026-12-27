@@ -263,6 +263,9 @@ impl Worker<'_> {
         // A new send can shorten a background retry without reordering an
         // active lookup or resetting the separate receipt deadline.
         if self.online && t.route_backoff {
+            if let Some(job) = &t.routed {
+                job.message();
+            }
             t.retry_now();
         }
     }

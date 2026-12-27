@@ -187,6 +187,12 @@ impl Connector {
         Ok((url, id))
     }
 
+    /// Current headroom for scheduling listener rotation. A snapshot grants
+    /// no reservation. Each new operation must still acquire every slot.
+    pub fn available_slots(&self) -> usize {
+        self.pool.slots.available_permits()
+    }
+
     /// Check both destinations before opening either endpoint.
     pub fn approves(&self, routes: [RelayRoute; 2]) -> bool {
         !*self.pool.stopped.borrow()

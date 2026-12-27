@@ -619,14 +619,20 @@ impl Drop for Reconnect {
     }
 }
 impl Reconnect {
+    pub fn message(&self) {
+        self.retry.message();
+    }
+
     pub fn request(&mut self) {
         self.retry.request();
     }
     /// Whether the next job inherits a user request. A listener enters the
     /// directory schedule only after relay registration. If registration
     /// failed, its request was still served and must not repeat by itself.
-    pub fn pending_retry(&self) -> bool {
-        if self.listens {
+    pub fn pending_retry(&self, result: &Res<Session>) -> bool {
+        // After publication the ticket has already been consumed. A new
+        // click at the listening deadline belongs to the next registration.
+        if self.listens && !matches!(result, Err("listen-limit")) {
             self.retry.repeated()
         } else {
             self.retry.pending()
@@ -658,15 +664,19 @@ impl Reconnect {
         let budget = retry.budget();
         let job = Job::spawn(async move {
             let (session, _) = if server {
-                let offers = Offers::create(connector).await?;
+                let offers = Offers::create(connector.clone()).await?;
                 // A publication can reach the directory before its acknowledgment
                 // times out. Keep the approved endpoints available for the usual
                 // listening window. Only successful peer authentication opens a chat.
-                match service.post(offers.routes).await {
-                    Ok(_) | Err(directory::Error::Timeout) => {}
+                let posted = match service.post(offers.routes).await {
+                    Ok(validity) => Some(validity),
+                    Err(directory::Error::Timeout) => None,
                     Err(error) => return Err(directory_problem(error)),
-                }
-                offers.saved(&owner).await?
+                };
+                let extend = posted
+                    .filter(|_| background_retry)
+                    .map(|validity| (&*connector, &budget, validity));
+                offers.saved(&owner, extend).await?
             } else {
                 let stream = budget
                     .run(find_route(
@@ -725,7 +735,7 @@ async fn find_route(
     let mut launches = 0;
     let mut retried = false;
     // Keep the initial polling cadence for explicit requests and unfinished pairings.
-    let mut wait = if background_retry { 2000 } else { 180 };
+    let mut wait = if background_retry { 4000 } else { 180 };
     let mut probe = None;
     let mut completed: Option<Res<Candidate>> = None;
     let mut current = false;
@@ -784,7 +794,9 @@ async fn find_route(
                     && !retried
                     && launches < 3;
                 if previous != Some(seq) || retry {
-                    if grace && (age >= 22 || service.prior == Some(seq)) {
+                    if grace
+                        && (age >= routing::LISTEN_WINDOW.as_secs() || service.prior == Some(seq))
+                    {
                         grace = false;
                         tokio::time::sleep(Duration::from_millis(500)).await;
                         continue;
@@ -856,7 +868,7 @@ async fn find_route(
         }
         // A successful echo can expire while awaiting a matching record.
         let idle = background_retry && probe.is_none() && completed.is_none();
-        wait = (wait * 2).min(if idle { 4000 } else { 2000 });
+        wait = (wait * 2).min(if idle { 8000 } else { 2000 });
     }
     Err("no contact")
 }

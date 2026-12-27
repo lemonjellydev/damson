@@ -31,6 +31,7 @@ struct Signal {
     wake: Notify,
     pending: AtomicBool,
     requested: AtomicBool,
+    queued_text: AtomicBool,
     started: OnceLock<Instant>,
     begin: Notify,
 }
@@ -71,9 +72,19 @@ impl Signal {
 
 pub struct Budget(Arc<Signal>);
 impl Budget {
-    /// A click restores normal polling for this search even after its
-    /// priority turn has been consumed by a directory read.
+    /// A click or a new message ends the background pause. Only a click
+    /// can claim a priority turn while a lookup is waiting in the queue.
     pub async fn requested(&self) {
+        while !self.0.requested.load(Ordering::Acquire)
+            && !self.0.queued_text.load(Ordering::Acquire)
+        {
+            self.0.wake.notified().await;
+        }
+    }
+
+    /// Only an explicit retry can replace a healthy listener. A new
+    /// message must leave its published endpoints reachable.
+    pub async fn replace_listener(&self) {
         while !self.0.requested.load(Ordering::Acquire) {
             self.0.wake.notified().await;
         }
@@ -107,6 +118,11 @@ impl Budget {
 }
 
 impl Retry {
+    pub fn message(&self) {
+        self.signal.queued_text.store(true, Ordering::Release);
+        self.signal.wake.notify_one();
+    }
+
     pub fn budget(&self) -> Budget {
         Budget(self.signal.clone())
     }
@@ -194,6 +210,38 @@ impl Schedule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_text_wakes_polling_without_consuming_a_priority_slot() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let schedule = Schedule::default();
+            let (mut retry, mut ticket) = ticket();
+            let budget = retry.budget();
+            drop(schedule.enter(&mut ticket).await);
+            retry.message();
+            tokio::time::timeout(Duration::from_secs(1), budget.requested())
+                .await
+                .unwrap();
+            assert!(!retry.pending());
+            drop(schedule.enter(&mut ticket).await);
+            assert!(schedule.requested.lock().await.is_empty());
+            assert_eq!(schedule.background.lock().await.len(), 2);
+            tokio::select! {
+                biased;
+                _ = budget.replace_listener() => panic!("a send interrupted a listener"),
+                _ = tokio::task::yield_now() => {}
+            }
+            retry.request();
+            tokio::time::timeout(Duration::from_secs(1), budget.replace_listener())
+                .await
+                .unwrap();
+            assert!(retry.pending());
+        });
+    }
 
     #[test]
     fn a_manual_retry_ends_idle_polling_but_gets_only_one_priority_turn() {

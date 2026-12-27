@@ -60,6 +60,10 @@ pub(crate) struct Links {
     seeds: Arc<[SocketAddrV4]>,
 }
 
+// A live friend holds one endpoint. The last friend may need to reserve
+// all four operators before its first pair of listeners can start.
+const SAVED_ENDPOINTS: u16 = super::profile::MAX_FRIENDS as u16 + IDS.len() as u16;
+
 impl Links {
     pub(crate) fn new(relays: [RelayUrl; 4], seeds: Vec<SocketAddrV4>) -> io::Result<Self> {
         directory::validate_seeds(&seeds).map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -67,7 +71,7 @@ impl Links {
         let handle = tokio::runtime::Handle::current();
         Ok(Self {
             introductions: Arc::new(Connector::new(handle.clone(), 16, endpoints.clone())?),
-            saved: Arc::new(Connector::new(handle, 64, endpoints)?),
+            saved: Arc::new(Connector::new(handle, SAVED_ENDPOINTS, endpoints)?),
             seeds: seeds.into(),
         })
     }
@@ -129,6 +133,35 @@ pub(crate) struct Offers {
     pub(crate) routes: Pair,
     endpoints: [Listener; 2],
 }
+pub(super) const LISTEN_WINDOW: Duration = Duration::from_secs(22);
+type Renewal<'a> = (&'a Connector, &'a schedule::Budget, record::Validity);
+
+fn can_renew(available: usize, reachable: [bool; 2], current: bool) -> bool {
+    available >= IDS.len() && reachable == [true, true] && current
+}
+
+// Recheck capacity, both operators and the signed record at each boundary.
+// Keep confirmed background offers for up to three windows. A manual retry
+// ends the extension without discarding proofs already in progress.
+async fn admission_window(status: &[damson_relay::ListenerStatus; 2], extend: Option<Renewal<'_>>) {
+    sleep(LISTEN_WINDOW).await;
+    if let Some((connector, budget, validity)) = extend {
+        for _ in 0..2 {
+            if !can_renew(
+                connector.available_slots(),
+                status.each_ref().map(|s| s.reachable()),
+                validity.covers(LISTEN_WINDOW),
+            ) {
+                return;
+            }
+            tokio::select! {
+                _ = budget.replace_listener() => return,
+                _ = sleep(LISTEN_WINDOW) => {}
+            }
+        }
+    }
+}
+
 impl Offers {
     pub(crate) async fn create(connector: Arc<Connector>) -> Res<Self> {
         let mut order = IDS;
@@ -165,10 +198,15 @@ impl Offers {
         }
         (recv, jobs)
     }
-    pub(crate) async fn saved(self, p: &Credentials) -> Res<(Session, RelayRoute)> {
+    pub(crate) async fn saved(
+        self,
+        p: &Credentials,
+        extend: Option<Renewal<'_>>,
+    ) -> Res<(Session, RelayRoute)> {
         let routes = self.routes;
+        let status = self.status();
         let (mut incoming, mut listeners) = self.listen();
-        let limit = tokio::time::sleep(Duration::from_secs(22));
+        let limit = admission_window(&status, extend);
         tokio::pin!(limit);
         let mut jobs = JoinSet::new();
         type Stop = Option<Box<dyn FnOnce() + Send>>;
@@ -335,6 +373,16 @@ mod tests {
     const PUBLIC: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(1, 0, 0, 1), 1);
     const LOCAL: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1);
     const SEEDS: &[SocketAddrV4] = &[PUBLIC];
+
+    #[test]
+    fn renewing_an_offer_requires_capacity_and_two_current_listeners() {
+        assert!(can_renew(IDS.len(), [true, true], true));
+        assert!(!can_renew(IDS.len() - 1, [true, true], true));
+        assert!(!can_renew(IDS.len(), [true, true], false));
+        for failed in [[false, true], [true, false], [false, false]] {
+            assert!(!can_renew(IDS.len(), failed, true));
+        }
+    }
 
     /// Creating the connectors sends nothing. Endpoints start on first use.
     #[test]

@@ -194,7 +194,7 @@ impl Worker<'_> {
                 return;
             };
             let initial = job.original.clone();
-            let requested = job.pending_retry() && !pending;
+            let requested = job.pending_retry(&result) && !pending;
             let interrupted = job.background_retry && !talk.route_backoff;
             talk.routed = None;
             // A failed save ends the job after its record was read. Keep that

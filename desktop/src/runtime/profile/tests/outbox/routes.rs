@@ -461,7 +461,10 @@ fn a_request_that_cannot_register_ends_and_keeps_the_retry_delay() {
         let connector = worker.routes.as_ref().unwrap().links.saved.clone();
         let mut registrations = Vec::new();
         let mut cx = Context::from_waker(Waker::noop());
-        for _ in 0..16 {
+        let capacity = connector.available_slots();
+        let width = crate::runtime::routing::IDS.len();
+        assert!(capacity >= crate::runtime::profile::MAX_FRIENDS - 1 + width);
+        for _ in 0..capacity / width {
             let mut registration = Box::pin(Offers::create(connector.clone()));
             assert!(registration.as_mut().poll(&mut cx).is_pending());
             registrations.push(registration);

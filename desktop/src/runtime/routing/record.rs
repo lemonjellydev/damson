@@ -90,6 +90,26 @@ impl Validity {
     fn contains(self, at: std::time::Instant, wall: std::time::Duration) -> bool {
         (self.earliest..self.ends).contains(&wall.as_secs()) && at < self.until
     }
+    /// Reserve a full additional window on both clocks. System sleep and
+    /// a change of the daily lookup key can invalidate a live registration.
+    pub(super) fn covers(self, extra: std::time::Duration) -> bool {
+        let now = std::time::Instant::now();
+        let Ok(wall) = clock() else { return false };
+        self.covers_at(now, wall, extra)
+    }
+
+    fn covers_at(
+        self,
+        now: std::time::Instant,
+        wall: std::time::Duration,
+        extra: std::time::Duration,
+    ) -> bool {
+        let (Some(at), Some(end)) = (now.checked_add(extra), wall.checked_add(extra)) else {
+            return false;
+        };
+        self.contains(now, wall) && self.contains(at, end)
+    }
+
     pub(crate) fn check(self) -> super::Res<std::time::Instant> {
         let now = std::time::Instant::now();
         let wall = clock().map_err(|_| "clock")?;
@@ -557,13 +577,18 @@ impl Service {
             key,
         })
     }
-    pub async fn post(&mut self, routes: Routes) -> Result<i64> {
+    pub async fn post(&mut self, routes: Routes) -> Result<Validity> {
         let _busy = self.shared.activity.enter(&mut self.ticket).await;
+        let sampled = std::time::Instant::now();
+        let wall = clock()?;
+        let issued = wall.as_secs();
+        let validity = Validity::new(issued, self.key.shift, sampled, wall)?;
         self.dir
             .post(&self.key.signing, |seq| {
-                self.key.encode(seq, routes, clock()?.as_secs())
+                self.key.encode(seq, routes, issued)
             })
-            .await
+            .await?;
+        Ok(validity)
     }
     pub async fn find(
         &mut self,
@@ -605,6 +630,22 @@ pub(in crate::runtime) fn install(p: &Opened, f: &Friend) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listener_renewal_respects_record_age_and_lookup_period_on_both_clocks() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let window = super::super::LISTEN_WINDOW;
+        let wall = Duration::from_secs(DAY + 100);
+        let valid = Validity::new(wall.as_secs(), 0, now, wall).unwrap();
+        assert!(valid.covers_at(now, wall, window));
+        let near_expiry = Duration::from_secs(MAX_AGE) - window;
+        assert!(!valid.covers_at(now, wall + near_expiry, window));
+        assert!(!valid.covers_at(now + near_expiry, wall, window));
+        let next = Duration::from_secs(2 * DAY) - window;
+        let last = Validity::new(next.as_secs(), 0, now, next).unwrap();
+        assert!(!last.covers_at(now, next, window));
+    }
     const TIME: u64 = 1780000000;
 
     fn scratch() -> PathBuf {
