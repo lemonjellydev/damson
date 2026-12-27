@@ -1,0 +1,23 @@
+[package]
+name = "damson-preview"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+rust-version = "1.95"
+publish = false
+
+[[bin]]
+name = "damson-picture-service"
+path = "src/service.rs"
+required-features = ["xpc"]
+
+[features]
+xpc = []
+
+[dependencies]
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[workspace]

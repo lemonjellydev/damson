@@ -60,6 +60,35 @@ cargo clippy --locked --manifest-path desktop/Cargo.toml --all-targets -- -D war
 cargo build --locked --release --manifest-path desktop/Cargo.toml
 ```
 
+### Picture previews
+
+The preview helper decodes PNG, JPEG and GIF data in a separate process.
+Run its checks from the repository root.
+
+```sh
+cargo fmt --manifest-path desktop/preview/Cargo.toml --check
+cargo test --locked --manifest-path desktop/preview/Cargo.toml --all-features
+cargo clippy --locked --manifest-path desktop/preview/Cargo.toml --all-features --all-targets -- -D warnings
+```
+
+On Windows, build the decoder for the native architecture of the host.
+
+```sh
+cargo build --locked --release --manifest-path desktop/preview/Cargo.toml --bin damson-preview
+```
+
+On macOS, build the XPC service.
+
+```sh
+cargo build --locked --release --manifest-path desktop/preview/Cargo.toml --features xpc --bin damson-picture-service
+```
+
+Create `Contents/XPCServices/org.damson.PictureDecoder.xpc/Contents`
+in the application bundle. Copy `desktop/preview/Info.plist` into that
+directory and place `damson-picture-service` in its `MacOS` subdirectory.
+Sign the XPC service with `desktop/preview/preview.entitlements` before
+signing the application. Keep the service sandboxed.
+
 ## Desktop routing
 
 Keep the default build local. A routed build supplies a trusted relay
