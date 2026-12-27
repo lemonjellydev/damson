@@ -26,6 +26,17 @@ const ALPN: &[u8] = b"damson-relay/1";
 const CLOSE_LIMIT: Duration = Duration::from_secs(6);
 const WINDOW: u32 = 262144;
 
+// Sending an ACK for relay traffic over the direct path can delay its
+// next ping without renewing the idle timeout. Allow a second interval.
+const CONNECTION_PING_MS: u64 = 1000;
+const PATH_PING_MS: u64 = 1800;
+const PATH_IDLE_MS: u64 = 2400;
+const _: () = {
+    assert!(CONNECTION_PING_MS < PATH_PING_MS);
+    assert!(PATH_PING_MS < PATH_IDLE_MS);
+    assert!(2 * CONNECTION_PING_MS < PATH_IDLE_MS);
+};
+
 struct Only(Option<EndpointAddr>);
 impl std::fmt::Debug for Only {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -240,8 +251,11 @@ impl Pool {
         let (builder, path) = if let Some((key, path)) = path {
             let quic = quic
                 .mtu_discovery_config(None)
-                .default_path_max_idle_timeout(Duration::from_millis(2400))
-                .default_path_keep_alive_interval(Duration::from_millis(1200));
+                // Ping both paths together when idle. Per-path pings still
+                // run when traffic on one path delays the connection timer.
+                .keep_alive_interval(Duration::from_millis(CONNECTION_PING_MS))
+                .default_path_keep_alive_interval(Duration::from_millis(PATH_PING_MS))
+                .default_path_max_idle_timeout(Duration::from_millis(PATH_IDLE_MS));
             (
                 builder
                     .secret_key(key)
