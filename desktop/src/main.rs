@@ -49,7 +49,6 @@ fn connect_invite(invite: Invite, internet: bool) {
     invite.on_revoke(|| with_app(|app| app.ask(Ask::Revoke)));
     invite.on_join(|code| with_app(|app| app.join_with(&code)));
     invite.on_stop(|| with_app(App::stop_joining));
-    invite.on_open_requests(|| soon(App::open_requests));
     invite.on_open(|id| with_app(|app| app.pick(&id)));
     invite.on_answer(|accept| with_app(|app| app.answer(accept)));
     invite.on_resume(|id| with_app(|app| app.resume(&id)));
@@ -87,7 +86,7 @@ fn connect_talk(talk: Talk, lines: &Rc<VecModel<Line>>) {
     talk.on_detach(|| soon(App::detach));
     talk.on_file(|chat, what, id| soon(move |app| app.file(&chat, &what, &id)));
     talk.on_looked(|| soon(App::look));
-    talk.on_back(|| soon(App::back));
+    talk.on_back(|| soon(|app| app.show_page(Page::Talk)));
     talk.on_help(|what| soon(move |app| app.help(&what)));
     talk.on_do(|what| {
         soon(move |app| {

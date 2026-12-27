@@ -1,10 +1,10 @@
 // Renders conversation history, transfer actions and the draft editor.
 // Scroll and focus state belong to the window hosting the conversation.
 import { ListView } from "std-widgets.slint";
-import { Line, Lookup, Menu, Mine, Person, Question, Skin, Talk, Tip } from "shared.slint";
+import { Bell, Line, Lookup, Menu, Mine, Person, Question, Skin, Talk, Tip } from "shared.slint";
 import { Glyph, GlyphButton, Label, Portrait, TextButton, ThinBar } from "parts.slint";
 import { Head, Well } from "head.slint";
-import { AddPage, RequestPage, RequestsPage, SearchPage, SettingsPage } from "pages.slint";
+import { AddPage, RequestPage, SearchPage, SettingsPage } from "pages.slint";
 
 component Mark inherits Rectangle {
     in property <string> kind;
@@ -147,6 +147,8 @@ component ChatPane inherits Rectangle {
     changed looking => { if !root.looking && !root.asking { input.focus(); } }
     private property <bool> asking: Question.open;
     changed asking => { if !root.asking && !root.looking { input.focus(); } }
+    private property <bool> notified: Bell.open;
+    changed notified => { if !root.notified && !Bell.focused { input.focus(); } }
     private property <length> writer: max(22px, min(110px, input.preferred-height + 4px));
     private property <length> tray: Talk.parcel ? 62px : 0px;
     private property <length> foot: root.writer + 20px + root.tray;
@@ -388,7 +390,6 @@ export component Pane inherits Rectangle {
     if Talk.page == "talk": ChatPane { init => { self.write(); } }
     if Talk.page == "search": SearchPage { }
     if Talk.page == "add": AddPage { }
-    if Talk.page == "requests": RequestsPage { }
     if Talk.page == "request": RequestPage { }
     if Talk.page == "settings": SettingsPage { }
 }

@@ -43,7 +43,8 @@ const PATIENCE: Duration = Duration::from_secs(2);
 /// Debounce interval for history searches.
 const PAUSE: Duration = Duration::from_millis(250);
 
-/// Guard incoming call decisions and redial against clicks meant for the previous view.
+/// Ignore clicks carried over from the previous view when answering calls,
+/// responding to requests or redialing.
 const SETTLE: Duration = Duration::from_millis(700);
 
 /// Retain the remote hangup status briefly after a call ends.
@@ -59,33 +60,13 @@ pub enum Page {
     Talk,
     Search,
     Add,
-    /// Every request that still needs an answer.
-    Requests,
     Request(RequestId),
     Settings,
 }
 
 impl Page {
-    /// Open a single request directly. List several so competing names are
-    /// visible together before one of them is accepted.
-    fn requests(talks: &Talks) -> Self {
-        match talks.requests.as_slice() {
-            // The last request can end between the click and its handler.
-            [] => Self::Talk,
-            [only] => Self::Request(only.id),
-            _ => Self::Requests,
-        }
-    }
-
-    /// Return from one of several requests to the others.
-    fn back(self, talks: &Talks) -> Self {
-        match self {
-            Self::Request(id) if talks.requests.iter().any(|r| r.id != id) => Self::Requests,
-            _ => Self::Talk,
-        }
-    }
-
-    /// Leave a request page that has nothing left to answer. Add Friend explains
+    /// Leave a request page that has nothing left to answer. Never replace it with
+    /// another request, which would change who an answer is for. Add Friend explains
     /// a failed acceptance. An answer in progress keeps its page and warnings.
     fn settled(self, talks: &Talks) -> Self {
         let failed = |id| {
@@ -93,11 +74,9 @@ impl Page {
             unmade.is_some_and(|(request, _)| request.id == id)
         };
         match self {
-            Self::Requests if talks.requests.is_empty() => Self::Talk,
             Self::Request(id) if talks.displayed_request(id).is_some() => self,
             Self::Request(id) if failed(id) => Self::Add,
-            Self::Request(_) if talks.requests.is_empty() => Self::Talk,
-            Self::Request(_) => Self::Requests,
+            Self::Request(_) => Self::Talk,
             _ => self,
         }
     }
@@ -120,11 +99,28 @@ pub fn item(id: &str) -> Option<Item> {
     }
 }
 
+/// Update only the rows that changed. Replacing the model would recreate the
+/// others and lose their focus or a click in progress. Rows never swap places.
+fn update_rows(rows: &VecModel<ChatItem>, new: Vec<ChatItem>) {
+    for (at, old) in rows.iter().enumerate().collect::<Vec<_>>().iter().rev() {
+        if !new.iter().any(|row| row.id == old.id) {
+            rows.remove(*at);
+        }
+    }
+    for (at, row) in new.into_iter().enumerate() {
+        match rows.row_data(at) {
+            Some(old) if old == row => {}
+            Some(old) if old.id == row.id => rows.set_row_data(at, row),
+            _ => rows.insert(at, row),
+        }
+    }
+}
+
 pub struct App {
     pub main: MainWindow,
     pub chat: ChatWindow,
     pub list: Rc<VecModel<ChatItem>>,
-    /// Pending friend requests, shared by both windows.
+    /// Friend requests behind the notification bell.
     pub requests: Rc<VecModel<ChatItem>>,
     pub lines: Rc<VecModel<Line>>,
     /// Shared model with at most one visible call.
@@ -144,6 +140,8 @@ pub struct App {
     /// Selected conversation for typing indicators, local read state, drops and sends.
     pub current: Option<ChatId>,
     pub page: Page,
+    /// When the current page was opened.
+    turned: Instant,
     /// Chat represented by `lines`, which may lag behind the current selection.
     pub listed: Option<ChatId>,
     /// Contact and host window of the open profile card.
@@ -197,6 +195,7 @@ impl App {
             talks: Talks::default(),
             current: None,
             page: Page::Talk,
+            turned: Instant::now(),
             listed: None,
             looking: None,
             asked: None,
@@ -470,14 +469,13 @@ impl App {
                 }
             }
             self.show_list();
-            self.show_requests();
             self.show_blocked();
         }
         if change.offers && !change.chats {
             self.show_list();
         }
         // Preserve the active editor's destination when another chat becomes available.
-        let adding = matches!(self.page, Page::Add | Page::Requests | Page::Request(_));
+        let adding = matches!(self.page, Page::Add | Page::Request(_));
         self.page = self.page.settled(&self.talks);
         if let Some(chat) = change.joined.filter(|_| adding) {
             self.open(chat);
@@ -687,7 +685,7 @@ impl App {
     pub fn show_page(&mut self, page: Page) {
         self.keep_drafts();
         self.end_search();
-        self.page = page;
+        (self.page, self.turned) = (page, Instant::now());
         self.show_list();
         self.show_talk();
         self.show_invite();
@@ -871,15 +869,10 @@ impl App {
             Page::Search => page = "search",
             Page::Add => page = "add",
             Page::Settings => page = "settings",
-            Page::Requests => page = "requests",
             Page::Request(id) => {
-                let asks = self.talks.requests.iter().find(|r| r.id == id);
                 (page, state) = ("request", "asks");
-                // Preserve the displayed name if the request disappears before the reply arrives.
-                if let Some(asks) = asks {
+                if let Some(asks) = self.talks.displayed_request(id) {
                     name.clone_from(&asks.name);
-                } else {
-                    name = Talk::get(&self.main).get_name().into();
                 }
             }
         }
@@ -1387,6 +1380,7 @@ impl App {
     }
 
     pub fn show_invite(&mut self) {
+        update_rows(&self.requests, view::requests(&self.talks));
         let invitation = self.talks.invitation.as_ref();
         let expires = invitation.and_then(|i| view::expires(i.expires, clock::now()));
         let code = invitation.filter(|_| expires.is_some());
@@ -1420,7 +1414,7 @@ impl App {
                         if self.talks.already_connected(r) {
                             format!("{} used your code. You are already connected.", r.name)
                         } else {
-                            format!("{} used your code. Open Requests to answer.", r.name)
+                            format!("{} used your code. Click the bell to answer.", r.name)
                         }
                     })
                     .unwrap_or_default();
@@ -1471,27 +1465,6 @@ impl App {
         }
     }
 
-    /// Update the entry beside the chat list and the list on its page.
-    fn show_requests(&self) {
-        let new = view::requests(&self.talks);
-        // Presence changes of any friend end up here. Replacing an unchanged
-        // model would recreate its rows and lose a click.
-        if self.requests.iter().eq(new.iter().cloned()) {
-            return;
-        }
-        let before = self.main.get_asking();
-        self.requests.set_vec(new);
-        self.make_room(self.main.get_asking() - before);
-    }
-
-    pub fn open_requests(&mut self) {
-        self.show_page(Page::requests(&self.talks));
-    }
-
-    pub fn back(&mut self) {
-        self.show_page(self.page.back(&self.talks));
-    }
-
     pub fn invite(&mut self) {
         let ask = self.talks.invite();
         self.ask(ask);
@@ -1523,8 +1496,12 @@ impl App {
         self.show_invite();
     }
 
+    /// The page can appear under the pointer that opened it. The second half of a
+    /// double click must not answer the request.
     pub fn answer(&mut self, accept: bool) {
-        if let Page::Request(request) = self.page {
+        if let Page::Request(request) = self.page
+            && self.turned.elapsed() >= SETTLE
+        {
             let ask = self.talks.answer(request, accept);
             self.ask(ask);
             self.show_invite();
@@ -1605,28 +1582,11 @@ mod tests {
     }
 
     #[test]
-    fn several_requests_are_listed_and_a_single_one_opens() {
-        let page = |id| Page::Request(RequestId(id));
-        assert_eq!(Page::requests(&asking(&[4])), page(4));
-        assert_eq!(Page::requests(&asking(&[4, 5])), Page::Requests);
-        assert_eq!(Page::requests(&asking(&[])), Page::Talk);
-        assert_eq!(Page::Requests.settled(&asking(&[])), Page::Talk);
-
-        assert_eq!(page(4).back(&asking(&[4])), Page::Talk);
-        assert_eq!(page(4).back(&asking(&[4, 5])), Page::Requests);
-        assert_eq!(page(4).back(&asking(&[5])), Page::Requests);
-        for other in [Page::Requests, Page::Add, Page::Search, Page::Settings] {
-            assert_eq!(other.back(&asking(&[4, 5])), Page::Talk);
-        }
-    }
-
-    #[test]
     fn an_ended_request_never_leaves_another_one_on_its_page() {
         let page = Page::Request(RequestId(4));
         assert_eq!(page.settled(&asking(&[4, 5])), page);
-        assert_eq!(page.settled(&asking(&[5])), Page::Requests);
+        assert_eq!(page.settled(&asking(&[5])), Page::Talk);
         assert_eq!(page.settled(&asking(&[])), Page::Talk);
-        assert_eq!(Page::Requests.settled(&asking(&[5])), Page::Requests);
         // Requests arrive and end without closing any other page.
         for other in [Page::Talk, Page::Add, Page::Search, Page::Settings] {
             for ids in [&[][..], &[4], &[4, 5]] {
@@ -1650,6 +1610,24 @@ mod tests {
             });
             assert_eq!(page.settled(&talks), Page::Add);
         }
+    }
+
+    #[test]
+    fn requests_behind_the_bell_follow_every_change() {
+        let rows = VecModel::default();
+        let mut talks = Talks::default();
+        // Remove an interior row, replace several rows, then repopulate an empty list.
+        for ids in [&[1][..], &[1, 2, 3], &[1, 3], &[3, 4, 5], &[], &[6]] {
+            talks.requests = asking(ids).requests;
+            update_rows(&rows, view::requests(&talks));
+            let shown = rows.iter().map(|r| r.id.to_string());
+            let newest = ids.iter().rev().map(|id| format!("r{id}"));
+            assert!(shown.eq(newest), "{ids:?}");
+        }
+        // The status changes in place.
+        assert!(talks.answer(RequestId(6), false).is_some());
+        update_rows(&rows, view::requests(&talks));
+        assert_eq!(rows.row_data(0).unwrap().doing, "Sending your answer");
     }
 
     #[test]

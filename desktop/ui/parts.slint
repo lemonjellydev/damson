@@ -8,6 +8,17 @@ export component Label inherits Text {
     vertical-alignment: center;
 }
 
+// Number of unread or pending items for the top right corner of a portrait or button.
+export component Count inherits Rectangle {
+    in property <int> number;
+    width: max(16px, count.preferred-width + 8px); height: 16px;
+    border-radius: 3px;
+    border-width: 1px;
+    border-color: white;
+    background: Skin.accent;
+    count := Label { width: parent.width; y: 1px; height: 14px; horizontal-alignment: center; text: root.number > 99 ? "99+" : root.number; color: white; font-weight: 700; }
+}
+
 // Avatar with an optional presence border.
 export component Portrait inherits Rectangle {
     in property <string> initial;
@@ -30,15 +41,7 @@ export component Portrait inherits Rectangle {
             color: root.state == "offline" ? Skin.dim.transparentize(0.4) : Skin.dim;
         }
     }
-    if root.unread > 0: Rectangle {
-        x: parent.width - self.width + 5px; y: -5px;
-        width: max(16px, count.preferred-width + 8px); height: 16px;
-        border-radius: 3px;
-        border-width: 1px;
-        border-color: white;
-        background: Skin.accent;
-        count := Label { width: parent.width; y: 1px; height: 14px; horizontal-alignment: center; text: root.unread > 99 ? "99+" : root.unread; color: white; font-weight: 700; }
-    }
+    if root.unread > 0: Count { x: parent.width - self.width + 5px; y: -5px; number: root.unread; }
 }
 
 export component FrameButton inherits Rectangle {
@@ -216,6 +219,7 @@ export component Glyph inherits Rectangle {
         : root.kind == "lock" ? "M3 7.2H13V14H3ZM5 7.2V4.8C5 3 6.3 1.8 8 1.8C9.7 1.8 11 3 11 4.8V7.2M8 9.8V11.4"
         : root.kind == "mic" ? "M8 1.5C6.6 1.5 5.7 2.5 5.7 3.8V7.6C5.7 8.9 6.6 9.9 8 9.9C9.4 9.9 10.3 8.9 10.3 7.6V3.8C10.3 2.5 9.4 1.5 8 1.5ZM3.2 7.5C3.2 10.4 5.2 12.2 8 12.2C10.8 12.2 12.8 10.4 12.8 7.5M8 12.2V14.6M5.5 14.6H10.5"
         : root.kind == "headset" ? "M2 10V8C2 4.6 4.6 2.2 8 2.2C11.4 2.2 14 4.6 14 8V10M2 9H4.8V13.8H3.4C2.6 13.8 2 13.2 2 12.4ZM14 9H11.2V13.8H12.6C13.4 13.8 14 13.2 14 12.4Z"
+        : root.kind == "bell" ? "M8 2C5.6 2 4.2 3.7 4.2 6.2V9L2.8 11.5H13.2L11.8 9V6.2C11.8 3.7 10.4 2 8 2ZM6.4 13.8H9.6"
         : root.kind == "about" ? "M14.5 8A6.5 6.5 0 1 1 1.5 8A6.5 6.5 0 1 1 14.5 8M8 7.4V11.4M8 4.7V5"
         : "";
     }
@@ -294,6 +298,8 @@ export component GlyphButton inherits Rectangle {
     in property <color> ink: Skin.dim;
     callback clicked();
     out property <bool> hover: area.has-hover;
+    out property <bool> focused: scope.has-focus;
+    public function take-focus() { scope.focus(); }
     width: 28px;
     height: 28px;
     border-radius: 4px;

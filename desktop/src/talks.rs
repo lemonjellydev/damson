@@ -822,15 +822,20 @@ impl Talks {
         matches!(request.known, RequestMatch::SameKey(id) if self.connected(id))
     }
 
-    // The pending list drops a request as soon as its answer starts.
-    // Keep the original identity warning visible until the result arrives.
+    /// Requests without a final answer, newest first. The worker drops a request
+    /// from its list as soon as the answer starts, so take those from the answers
+    /// in progress. They stay pending until the result arrives.
+    pub fn pending_requests(&self) -> Vec<&Request> {
+        let started = self.answering.iter().map(|(r, _)| r);
+        let started = started.filter(|a| !self.requests.iter().any(|r| r.id == a.id));
+        let mut all: Vec<_> = self.requests.iter().chain(started).collect();
+        all.sort_by_key(|r| std::cmp::Reverse(r.id.0));
+        all
+    }
+
+    /// Keep the original identity warning visible until the result arrives.
     pub fn displayed_request(&self, id: RequestId) -> Option<&Request> {
-        self.requests.iter().find(|r| r.id == id).or_else(|| {
-            self.answering
-                .iter()
-                .find(|(r, _)| r.id == id)
-                .map(|(r, _)| r)
-        })
+        self.pending_requests().into_iter().find(|r| r.id == id)
     }
 
     pub fn answering(&self, id: RequestId) -> bool {

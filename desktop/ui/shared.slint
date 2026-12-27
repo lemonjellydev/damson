@@ -1,7 +1,7 @@
 // Slint models, callbacks and theme values shared by the main and detached windows.
 // Identifiers in callbacks refer to the item that rendered the control.
 
-// Entry for a conversation in the chat list or a friend request in its own list.
+// Entry for a conversation in the chat list or a friend request behind the bell.
 export struct ChatItem {
     id: string,
     name: string,
@@ -139,7 +139,7 @@ export global Call {
 // Slint globals are window-local. The UI controller synchronizes these properties
 // across the main and detached windows when the conversation changes.
 export global Talk {
-    // "talk", "search", "add", "requests", "request" or "settings"
+    // "talk", "search", "add", "request" or "settings"
     in property <string> page: "add";
     in property <string> id;
     in property <string> name;
@@ -207,7 +207,7 @@ export global Talk {
     callback split-or-join();
     callback grab();
     callback do(string);
-    out property <string> title: page == "add" ? "Add Friend" : page == "settings" ? "Settings" : page == "search" ? "Search" : page == "requests" ? "Requests" : name;
+    out property <string> title: page == "add" ? "Add Friend" : page == "settings" ? "Settings" : page == "search" ? "Search" : name;
 }
 
 // Search state for the selected conversation.
@@ -260,8 +260,8 @@ export global Invite {
     in property <bool> waiting;
     in property <bool> stopping;
     in property <bool> failed;
-    // Requests that still need an answer. They join the chat list only as
-    // accepted friends, so a request can't be mistaken for a conversation.
+    // Requests without a final answer, newest first. They join the chat list only
+    // as accepted friends, so a request can't be mistaken for a conversation.
     in property <[ChatItem]> requests;
     // Time and response status of the request on its page.
     in property <string> asked;
@@ -276,10 +276,21 @@ export global Invite {
     callback revoke();
     callback join(string);
     callback stop();
-    callback open-requests();
     callback open(string);
     callback answer(bool);
     callback resume(string);
+}
+
+// Placement of the list behind the notification bell. The list closes without
+// changing what is pending, so nothing is lost by looking at it.
+export global Bell {
+    in-out property <bool> open;
+    // Right end of the edge next to the bell, and whether the list extends upward from it.
+    in-out property <length> x;
+    in-out property <length> y;
+    in-out property <bool> up;
+    // The bell had the keyboard focus when it opened the list.
+    in-out property <bool> focused;
 }
 
 // Application version and license information.

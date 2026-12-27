@@ -1,0 +1,86 @@
+// Notification bell and the list of friend requests behind it. The list only opens
+// requests. Accepting and declining stay on the request page beside its warnings,
+// because rows move when a request arrives or ends.
+import { Bell, ChatItem, Invite, Skin } from "shared.slint";
+import { Count, GlyphButton, Label, Portrait, ThinBar } from "parts.slint";
+
+export component BellButton inherits GlyphButton {
+    glyph: "bell";
+    label: "Notifications";
+    on: Bell.open;
+    accessible-label: Invite.requests.length == 0 ? self.label : self.label + ", " + Invite.requests.length;
+    clicked => {
+        // Align with the settings button so a side list keeps the chat uncovered.
+        Bell.x = root.absolute-position.x + root.width + 30px;
+        Bell.y = root.absolute-position.y + (root.above ? -4px : root.height + 4px);
+        Bell.up = root.above;
+        Bell.focused = root.focused;
+        Bell.open = true;
+    }
+    private property <bool> open: Bell.open;
+    changed open => { if !self.open && Bell.focused { self.take-focus(); } }
+    if Invite.requests.length > 0: Count { x: parent.width - self.width + 5px; y: -4px; number: Invite.requests.length; }
+}
+
+component Row inherits Rectangle {
+    in property <ChatItem> person;
+    height: 46px;
+    border-radius: 4px;
+    border-width: scope.has-focus ? 1px : 0px;
+    border-color: Skin.accent;
+    background: area.pressed ? Skin.press : area.has-hover ? Skin.touch : transparent;
+    accessible-role: button;
+    accessible-label: person.name + ", " + person.doing;
+    accessible-action-default => { root.open(); }
+    // Keep the focus where the request page puts it.
+    function open() { Bell.focused = false; Bell.open = false; Invite.open(person.id); }
+    area := TouchArea { clicked => { root.open(); } }
+    scope := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == " " { root.open(); return accept; }
+            reject
+        }
+    }
+    Portrait { x: 7px; y: 5px; width: 36px; height: 36px; plain: true; initial: person.initial; }
+    Label { x: 53px; y: 6px; width: parent.width - 61px; height: 18px; text: person.name; font-weight: 700; overflow: elide; }
+    Label { x: 53px; y: 24px; width: parent.width - 61px; height: 14px; text: person.doing; font-size: 11px; color: Skin.tone(person.state); overflow: elide; }
+}
+
+export component BellLayer inherits Rectangle {
+    if Bell.open: TouchArea {
+        clicked => { Bell.open = false; }
+        pointer-event(event) => { if event.button == PointerEventButton.right && event.kind == PointerEventKind.down { Bell.open = false; } }
+    }
+    if Bell.open: FocusScope {
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if event.text == Key.Escape { Bell.open = false; return accept; }
+            reject
+        }
+        card := Rectangle {
+            // Stay clear of the title bar and the window edge in small windows.
+            private property <length> room: Bell.up ? Bell.y - 34px : root.height - Bell.y - 6px;
+            width: min(234px, root.width - 12px); height: min(self.room, rows.preferred-height);
+            x: max(6px, min(Bell.x, root.width - 6px) - self.width); y: Bell.up ? Bell.y - self.height : Bell.y;
+            background: Skin.field;
+            border-width: 1px;
+            border-color: Skin.dim;
+            border-radius: 5px;
+            accessible-role: list;
+            accessible-label: "Friend requests";
+            // Consume clicks between the rows.
+            TouchArea { }
+            flick := Flickable {
+                interactive: false;
+                content-height: rows.preferred-height;
+                rows := VerticalLayout {
+                    padding: 4px;
+                    if Invite.requests.length == 0: Label { height: 32px; horizontal-alignment: center; text: "Nothing new"; color: Skin.dim; }
+                    for person in Invite.requests: Row { person: person; }
+                }
+            }
+            ThinBar { x: parent.width - 9px; y: 3px; height: parent.height - 6px; content: rows.preferred-height; view: parent.height; offset: -flick.content-y; scroll-to(to) => { flick.content-y = -to; } }
+        }
+    }
+}

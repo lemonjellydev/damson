@@ -148,46 +148,6 @@ export component AddPage inherits Rectangle {
     }
 }
 
-// Opens one request. Accepting happens on its own page, next to its warnings,
-// so a request that arrives or ends can't move an answer under the pointer.
-component Asking inherits Rectangle {
-    in property <ChatItem> person;
-    height: 52px;
-    border-radius: 4px;
-    border-width: 1px;
-    border-color: scope.has-focus ? Skin.accent : Skin.line;
-    background: area.pressed ? Skin.line : area.has-hover ? Skin.button-hover : Skin.button;
-    accessible-role: button;
-    accessible-label: person.name + ", " + person.doing;
-    accessible-action-default => { Invite.open(person.id); }
-    area := TouchArea { clicked => { Invite.open(person.id); } }
-    scope := FocusScope {
-        focus-on-click: false;
-        key-pressed(event) => {
-            if event.text == Key.Return || event.text == " " { Invite.open(person.id); return accept; }
-            reject
-        }
-    }
-    Portrait { x: 8px; y: 8px; width: 36px; height: 36px; initial: person.initial; state: person.state; }
-    Label { x: 54px; y: 9px; width: parent.width - 64px; height: 19px; text: person.name; font-size: 15px; font-weight: 700; overflow: elide; }
-    Label { x: 54px; y: 27px; width: parent.width - 64px; height: 14px; text: person.doing; font-size: 11px; color: Skin.tone(person.state); overflow: elide; }
-}
-
-export component RequestsPage inherits Rectangle {
-    Head { title: "Requests"; can-go-back: Talk.can-go-back; }
-    Well { y: 48px; height: parent.height - 48px;
-    Sheet {
-        x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px;
-        most: 400px;
-        tall: all.preferred-height + 32px;
-        all := VerticalLayout {
-            y: 16px; height: self.preferred-height;
-            spacing: 8px;
-            for person in Invite.requests: Asking { person: person; }
-        }
-    } }
-}
-
 export component RequestPage inherits Rectangle {
     Head { portrait: true; title: Talk.name; under: Invite.status; can-go-back: Talk.can-go-back; }
     Well { y: 48px; height: parent.height - 48px;

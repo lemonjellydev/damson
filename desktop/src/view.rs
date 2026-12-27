@@ -100,17 +100,21 @@ pub fn blocked(talks: &Talks) -> Vec<ChatItem> {
 /// The default sort preserves the worker's conversation order.
 pub const ORDERS: [&str; 3] = ["Newest first", "Online first", "By name"];
 
-/// Requests that still need an answer, in the order they arrived.
+/// Requests behind the notification bell.
 pub fn requests(talks: &Talks) -> Vec<ChatItem> {
     let row = |r: &Request| ChatItem {
         id: format!("r{}", r.id.0).into(),
         name: r.name.as_str().into(),
         initial: initial(&r.name).into(),
         state: "asks".into(),
-        doing: request_status(r.known, talks.already_connected(r)).into(),
+        doing: if talks.answering(r.id) {
+            "Sending your answer".into()
+        } else {
+            request_status(r.known, talks.already_connected(r)).into()
+        },
         ..Default::default()
     };
-    talks.requests.iter().map(row).collect()
+    talks.pending_requests().into_iter().map(row).collect()
 }
 
 /// List only conversations. Friend requests have their own list and are never
@@ -962,7 +966,7 @@ pub fn unmade(name: &str, how: Answered) -> String {
         | Answered::Pending => String::new(),
         Answered::Gone => format!(
             "The request from {name} had ended or changed before you accepted it, so nothing was \
-             saved. If it's still under Requests, open it again. If not, they can ask again while \
+             saved. If the bell still shows it, open it again. If not, they can ask again while \
              your code works."
         ),
         Answered::ContactLimit => {
@@ -1429,6 +1433,37 @@ mod tests {
         assert_eq!(requests(&talks)[0].doing, "Already connected");
         talks.chats[2].presence = Presence::Offline;
         assert_eq!(requests(&talks)[0].doing, "Wants to pair again");
+    }
+
+    #[test]
+    fn a_request_stays_behind_the_bell_until_its_answer_is_final() {
+        let ask = |id| Request {
+            id: RequestId(id),
+            known: RequestMatch::New,
+            name: "Alpha".into(),
+            at: 0,
+        };
+        let waiting = |talks: &Talks| -> Vec<_> {
+            let rows = requests(talks).into_iter();
+            rows.map(|r| (r.id.to_string(), r.doing.to_string()))
+                .collect()
+        };
+        let row = |id: &str, says: &str| (id.to_owned(), says.to_owned());
+        let asks = "Wants to be friends";
+        for (accept, how) in [(true, Answered::Gone), (false, Answered::Declined)] {
+            let mut talks = Talks::default();
+            talks.hear(Tell::Requests(vec![ask(1), ask(2)]));
+            assert_eq!(waiting(&talks), [row("r2", asks), row("r1", asks)]);
+            assert!(talks.answer(RequestId(2), accept).is_some());
+            let sending = [row("r2", "Sending your answer"), row("r1", asks)];
+            assert_eq!(waiting(&talks), sending);
+            // The worker takes it from its list before the outcome is known.
+            talks.hear(Tell::Requests(vec![ask(1)]));
+            assert_eq!(waiting(&talks), sending);
+            let request = RequestId(2);
+            talks.hear(Tell::Answered { request, how });
+            assert_eq!(waiting(&talks), [row("r1", asks)]);
+        }
     }
 
     #[test]
