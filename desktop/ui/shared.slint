@@ -88,10 +88,14 @@ export global Skin {
     public pure function tone(state: string) -> color {
         return state == "play" ? play : state == "asks" ? accent-text : dim;
     }
-    // Presence colors for portrait borders and status indicators.
+    // Green during a connection, whether direct or relayed. Gray otherwise.
     public pure function sign(state: string) -> color {
         return state == "online" || state == "play" ? (dark ? #5fb957 : #45a045)
             : (dark ? #746f78 : #a19c97);
+    }
+    // Accessible name for the same indicator.
+    public pure function connection(bond: string, state: string) -> string {
+        return bond != "friend" ? bond : state == "online" || state == "play" ? "Connected" : "Disconnected";
     }
     out property <color> touch: dark ? #ffffff12 : #0000000d;
     out property <color> press: dark ? #ffffff24 : #0000001c;

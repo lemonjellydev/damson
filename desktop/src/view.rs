@@ -25,7 +25,8 @@ pub fn bond(chat: &Chat) -> &'static str {
     }
 }
 
-/// Hide activity for disconnected, removed and blocked contacts.
+/// Choose the connection indicator and hide activity without a connection.
+/// Background retries count as disconnected.
 pub fn state(chat: &Chat) -> &'static str {
     match chat.presence {
         _ if chat.bond != Bond::Friend => "offline",
@@ -35,24 +36,35 @@ pub fn state(chat: &Chat) -> &'static str {
     }
 }
 
-pub fn doing(chat: &Chat) -> String {
-    match (&chat.playing, chat.presence) {
-        _ if chat.bond != Bond::Friend => bond(chat).into(),
-        (_, Presence::Offline) => "offline".into(),
-        (_, Presence::Reconnecting) => "reconnecting".into(),
-        (Some(playing), _) => format!("{}, {}", playing.game, duration(playing.minutes)),
-        (None, _) if !chat.status.is_empty() => chat.status.clone(),
-        (None, Presence::Online) => "online".into(),
+/// A custom status is current only during a connection.
+pub fn status(chat: &Chat) -> &str {
+    match state(chat) {
+        "offline" => "",
+        _ => &chat.status,
     }
 }
 
+/// Text below the name. The indicator already shows the connection, so this
+/// stays empty for a friend without an activity or a custom status.
+pub fn doing(chat: &Chat) -> String {
+    match &chat.playing {
+        _ if chat.bond != Bond::Friend => bond(chat).into(),
+        Some(playing) if state(chat) == "play" => {
+            format!("{}, {}", playing.game, duration(playing.minutes))
+        }
+        _ => status(chat).into(),
+    }
+}
+
+/// Lasting facts about the contact for the profile card.
 pub fn standing(chat: &Chat) -> &'static str {
-    match (chat.bond, chat.presence) {
-        (Bond::Removed, _) => "Removed",
-        (Bond::Blocked, _) => "Blocked",
-        (_, Presence::Online) => "Online",
-        (_, Presence::Reconnecting) => "Reconnecting",
-        (_, Presence::Offline) => "Offline",
+    match (chat.bond, chat.verified) {
+        (Bond::Friend, false) => "",
+        (Bond::Friend, true) => "Verified",
+        (Bond::Removed, false) => "Removed",
+        (Bond::Removed, true) => "Removed, verified",
+        (Bond::Blocked, false) => "Blocked",
+        (Bond::Blocked, true) => "Blocked, verified",
     }
 }
 
@@ -81,9 +93,8 @@ fn row(chat: &Chat) -> ChatItem {
         state: state(chat).into(),
         doing: doing(chat).into(),
         brief: match (&chat.playing, state(chat)) {
-            _ if chat.bond != Bond::Friend => bond(chat).into(),
             (Some(playing), "play") => playing.game.as_str().into(),
-            (_, state) => state.into(),
+            _ => doing(chat).into(),
         },
         unread: i32::try_from(chat.unread).unwrap_or(i32::MAX),
     }
@@ -98,7 +109,7 @@ pub fn blocked(talks: &Talks) -> Vec<ChatItem> {
 }
 
 /// The default sort preserves the worker's conversation order.
-pub const ORDERS: [&str; 3] = ["Newest first", "Online first", "By name"];
+pub const ORDERS: [&str; 3] = ["Newest first", "Connected first", "By name"];
 
 /// Requests behind the notification bell.
 pub fn requests(talks: &Talks) -> Vec<ChatItem> {
@@ -607,19 +618,12 @@ pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) ->
             "",
         );
     }
-    match (connection, chat.presence) {
-        (Connection::Offline, _) => {
-            return say(
-                "You are offline",
-                "Texts wait here until you both connect.",
-                GO_ONLINE,
-            );
-        }
-        (Connection::Online, Presence::Reconnecting) => {
-            let detail = "Queued texts will go out when you reconnect.";
-            return say("Connection lost", detail, TRY_NOW);
-        }
-        _ => {}
+    if connection == Connection::Offline {
+        return say(
+            "You are offline",
+            "Texts wait here until you both connect.",
+            GO_ONLINE,
+        );
     }
     match trouble {
         Some(Trouble::History(problem)) => say("Messages can't be shown", why(problem), ""),
@@ -1381,16 +1385,58 @@ mod tests {
     }
 
     #[test]
-    fn a_game_shows_only_while_the_friend_can_be_reached() {
+    fn a_game_and_a_status_show_only_during_a_connection() {
+        let away = "Back at nine";
+        let mut talks = Talks::default();
+        let mut shown = |presence, game, status: &str| {
+            let status = status.into();
+            let friend = Chat {
+                status,
+                ..chat(1, "Alpha", presence, game)
+            };
+            let status = super::status(&friend).to_owned();
+            talks.chats = vec![friend];
+            let row = list(&talks, "", "").remove(0);
+            let [state, doing, brief] = [row.state, row.doing, row.brief].map(String::from);
+            (state, doing, brief, status)
+        };
+        let says = |state: &str, doing: &str, brief: &str, status: &str| {
+            let [state, doing, brief, status] = [state, doing, brief, status].map(String::from);
+            (state, doing, brief, status)
+        };
+        for (game, status, during) in [
+            (None, "", says("online", "", "", "")),
+            (None, away, says("online", away, away, away)),
+            (
+                Some("Game One"),
+                away,
+                says("play", "Game One, 1 h 12 min", "Game One", away),
+            ),
+        ] {
+            assert_eq!(shown(Presence::Online, game, status), during);
+            for presence in [Presence::Offline, Presence::Reconnecting] {
+                assert_eq!(shown(presence, game, status), says("offline", "", "", ""));
+            }
+        }
+    }
+
+    #[test]
+    fn a_background_retry_looks_like_any_other_absence() {
         let mut talks = Talks::default();
         talks.chats = vec![
-            chat(1, "Alpha", Presence::Online, Some("Game One")),
-            chat(2, "Bravo", Presence::Reconnecting, Some("Game One")),
+            chat(1, "Alpha", Presence::Reconnecting, None),
+            chat(2, "Bravo", Presence::Online, None),
+            chat(3, "Charlie", Presence::Offline, None),
         ];
-        let shown = list(&talks, "", "");
-        assert_eq!(shown[0].brief, "Game One");
-        assert_eq!(shown[1].brief, "offline");
-        assert_eq!(shown[1].doing, "reconnecting");
+        let sorted = list(&talks, "", ORDERS[1]);
+        let names: Vec<_> = sorted.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Bravo", "Alpha", "Charlie"]);
+        for chat in talks.chats.clone() {
+            let talk = talks.talk(chat.id);
+            let shown = notice(false, Connection::Online, &chat, talk);
+            assert_eq!(shown, Notice::default());
+            assert_eq!(standing(&chat), "");
+        }
     }
 
     #[test]
@@ -1416,12 +1462,12 @@ mod tests {
         assert_eq!(names("", ORDERS[0]), all);
         assert_eq!(names(" DEL", ""), ["Delta"]);
         assert_eq!(names("ch", ""), ["Charlie"]);
-        let online = ["alpha", "Charlie", "Delta", "Bravo"];
-        assert_eq!(names("", ORDERS[1]), online);
+        let connected = ["alpha", "Charlie", "Delta", "Bravo"];
+        assert_eq!(names("", ORDERS[1]), connected);
         let named = ["alpha", "Bravo", "Charlie", "Delta"];
         assert_eq!(names("", ORDERS[2]), named);
         assert_eq!(list(&talks, "alpha", "")[0].doing, "Game One, 1 h 12 min");
-        assert_eq!(list(&talks, "delta", "")[0].doing, "offline");
+        assert_eq!(list(&talks, "delta", "")[0].doing, "");
         assert!(names("echo", "").is_empty());
 
         // The filter and the sort order apply only to chats.
@@ -1756,13 +1802,15 @@ mod tests {
         let quiet = Notice::default();
         assert_eq!(notice(false, on, &there, talks.talk(id)), quiet);
         assert_eq!(notice(false, off, &there, talks.talk(id)).action, GO_ONLINE);
-        assert_eq!(notice(false, on, &lost, talks.talk(id)).action, TRY_NOW);
+        assert_eq!(notice(false, on, &lost, talks.talk(id)), quiet);
         assert_eq!(notice(false, off, &lost, talks.talk(id)).action, GO_ONLINE);
         let why = Problem::KeysUnavailable;
         talks.hear(Tell::NoHistory { chat: id, why });
         let headline = |talks: &mut Talks, c, chat| notice(false, c, chat, talks.talk(id)).headline;
-        assert_eq!(headline(&mut talks, on, &there), "Messages can't be shown");
-        assert_eq!(headline(&mut talks, on, &lost), "Connection lost");
+        for chat in [&there, &lost] {
+            assert_eq!(headline(&mut talks, on, chat), "Messages can't be shown");
+            assert_eq!(headline(&mut talks, off, chat), "You are offline");
+        }
         let why = Some(Problem::DiskFull);
         talks.hear(Tell::NotReceived { chat: id, why });
         let received = "A message can't be received";

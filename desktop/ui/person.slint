@@ -55,7 +55,7 @@ component Card inherits Rectangle {
     border-color: Skin.dim;
     border-radius: 8px;
     accessible-role: groupbox;
-    accessible-label: Person.name;
+    accessible-label: Person.name + ", " + Skin.connection(Person.bond, Person.state);
     // Consume clicks inside the card so they cannot activate the underlying conversation.
     TouchArea { }
     all := VerticalLayout {
@@ -64,8 +64,8 @@ component Card inherits Rectangle {
         Rectangle {
             height: 64px;
             Portrait { x: 0px; y: 0px; width: 64px; height: 64px; rim: 3px; border-radius: 6px; initial: Person.initial; state: Person.state; }
-            Label { x: 78px; y: 6px; height: 24px; width: parent.width - 78px - (Person.bond == "friend" ? 28px : 0px); text: Person.name; font-size: 18px; font-weight: 700; overflow: elide; }
-            Label { x: 78px; y: 34px; height: 17px; width: parent.width - 78px; text: Person.standing + (Person.verified ? ", verified" : ""); color: Skin.dim; overflow: elide; }
+            Label { x: 78px; y: Person.standing == "" ? 20px : 6px; height: 24px; width: parent.width - 78px - (Person.bond == "friend" ? 28px : 0px); text: Person.name; font-size: 18px; font-weight: 700; overflow: elide; }
+            Label { x: 78px; y: 34px; height: 17px; width: parent.width - 78px; text: Person.standing; color: Skin.dim; overflow: elide; }
             if Person.bond == "friend" && root.plain: more := GlyphButton {
                 x: parent.width - 24px; y: -4px; glyph: "more"; label: "More";
                 clicked => { Menu.show("person", more.absolute-position.x - 80px, more.absolute-position.y + 32px, ["Nickname…", "-", "Block…", "Remove…"], ""); }

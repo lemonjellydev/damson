@@ -38,7 +38,7 @@ export component Head inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.profile(); }
         accessible-role: button;
-        accessible-label: "Profile";
+        accessible-label: Talk.name + ", " + Skin.connection(Talk.bond, Talk.state) + ", Profile";
         accessible-enabled: root.person;
         accessible-action-default => { if root.person { root.profile(); } }
     }

@@ -76,6 +76,9 @@ Open **Search** in a chat to find text in that conversation on this device,
 including while offline. Search shows up to 50 matches, newest first.
 It tells you if it skipped an unreadable message.
 
+A green frame around a friend's picture means this device is connected
+to them. A gray frame means there is no connection.
+
 You can send a text while either person is offline. **Queued** means
 Damson saved it on your device for delivery when you both connect.
 Each chat can hold up to 256 queued texts. Damson spaces out long bursts

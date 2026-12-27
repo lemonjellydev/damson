@@ -1358,7 +1358,7 @@ impl App {
         person.set_initial(view::initial(&chat.name).into());
         person.set_state(view::state(&chat).into());
         person.set_standing(view::standing(&chat).into());
-        person.set_message(chat.status.as_str().into());
+        person.set_message(view::status(&chat).into());
         person.set_doing(
             if playing {
                 view::doing(&chat)
