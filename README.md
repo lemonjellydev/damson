@@ -195,6 +195,14 @@ can find each other through signed, encrypted Mainline records. The
 records identify possible routes. Only an authenticated peer can
 confirm delivery.
 
+In routed builds, introductions stay on relays. After mutual approval,
+compatible clients try a direct IPv4 path and use a relay if it fails.
+The clients exchange addresses inside the authenticated connection.
+Each can send up to three random 32-byte UDP probes per attempt to
+one public address. A friend could supply someone else's address,
+exposing your IP to that computer. Both clients must confirm receipt
+over the encrypted session before using the path for chat.
+
 Profile sessions also support file offers up to 100 MB. The recipient
 must accept before content is sent. A file receipt follows a successful
 save. Transfers end when the connection closes. Both peers need the same

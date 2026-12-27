@@ -432,6 +432,9 @@ dependencies = [
  "damson-core",
  "damson-transport",
  "iroh",
+ "iroh-base",
+ "n0-watcher",
+ "noq-udp",
  "tokio",
 ]
 

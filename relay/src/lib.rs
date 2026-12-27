@@ -1,9 +1,10 @@
-//! Ordered relay streams for temporary invitations and saved contacts.
+//! Ordered relay streams and authenticated direct paths for saved contacts.
 //!
 //! The application supplies trusted operators and chooses a route. The
 //! invitation supplies only an operator number and a temporary endpoint.
 //! Authenticate the contact separately with damson-transport.
 
+pub mod direct;
 mod endpoint;
 mod names;
 mod selection;
@@ -18,8 +19,8 @@ use iroh::{EndpointId, endpoint::Incoming};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 use std::net::Ipv4Addr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 pub use stream::Tunnel;
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -71,8 +72,10 @@ async fn until<T>(end: Instant, work: impl Future<Output = io::Result<T>>) -> io
 
 struct Pool {
     runtime: Handle,
+    admission: Mutex<()>,
     slots: Arc<Semaphore>,
     limit: u32,
+    path_slots: u32,
     stopped: watch::Sender<bool>,
     close_failed: AtomicBool,
     names: iroh::dns::DnsResolver,
@@ -105,11 +108,27 @@ impl Pool {
     /// clear when endpoints close. `InvalidInput` exceeds the pool's limit
     /// and cannot succeed later.
     fn reserve(&self, count: usize) -> io::Result<Reservation> {
+        self.acquire(count, self.path_slots)
+    }
+
+    fn path_slot(&self) -> io::Result<OwnedSemaphorePermit> {
+        self.acquire(1, 0)?.take()
+    }
+
+    // Reserve the entire set atomically so concurrent listener rotations
+    // cannot consume capacity needed to replace a working connection.
+    fn acquire(&self, count: usize, spare: u32) -> io::Result<Reservation> {
         self.check()?;
         let count = u32::try_from(count)
             .ok()
-            .filter(|n| *n <= self.limit)
+            .filter(|n| *n <= self.limit - spare)
             .ok_or(ErrorKind::InvalidInput)?;
+        // Check and take only the requested slots. Borrowing the reserve
+        // even briefly could reject a concurrent path at full capacity.
+        let _admission = self.admission.lock().map_err(|_| stopped())?;
+        if self.slots.available_permits() < (count + spare) as usize {
+            return Err(ErrorKind::WouldBlock.into());
+        }
         let slots = self
             .slots
             .clone()
@@ -149,9 +168,21 @@ impl Connector {
         limit: u16,
         operators: impl IntoIterator<Item = (u8, RelayUrl)>,
     ) -> io::Result<Self> {
+        Self::with_path_slots(runtime, limit, 0, operators)
+    }
+
+    /// Keep a bounded number of additional slots for address observations
+    /// and replacements while the original authenticated streams stay open.
+    pub fn with_path_slots(
+        runtime: Handle,
+        limit: u16,
+        extra: u16,
+        operators: impl IntoIterator<Item = (u8, RelayUrl)>,
+    ) -> io::Result<Self> {
         if limit == 0 || !matches!(runtime.runtime_flavor(), RuntimeFlavor::MultiThread) {
             return Err(ErrorKind::InvalidInput.into());
         }
+        let limit = limit.checked_add(extra).ok_or(ErrorKind::InvalidInput)?;
         let mut approved = BTreeMap::new();
         let mut destinations = BTreeSet::new();
         for (number, url) in operators {
@@ -169,8 +200,10 @@ impl Connector {
             operators: approved,
             pool: Arc::new(Pool {
                 runtime,
+                admission: Mutex::new(()),
                 slots: Arc::new(Semaphore::new(limit.into())),
                 limit: limit.into(),
+                path_slots: extra.into(),
                 stopped: watch::channel(false).0,
                 close_failed: AtomicBool::new(false),
                 names: names::resolver(),
@@ -190,7 +223,10 @@ impl Connector {
     /// Current headroom for scheduling listener rotation. A snapshot grants
     /// no reservation. Each new operation must still acquire every slot.
     pub fn available_slots(&self) -> usize {
-        self.pool.slots.available_permits()
+        self.pool
+            .slots
+            .available_permits()
+            .saturating_sub(self.pool.path_slots as usize)
     }
 
     /// Check both destinations before opening either endpoint.

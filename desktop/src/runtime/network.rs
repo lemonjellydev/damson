@@ -656,6 +656,7 @@ impl Reconnect {
         let mut service = record::Service::new(p, f, lease.clone(), server, now, routes, ticket)?;
         let owner = Credentials {
             proofs: routes.pool.proofs.clone(),
+            direct: routes.direct.clone(),
             lease: lease.clone(),
             identity: p.identity.clone(),
             friend: f.clone(),

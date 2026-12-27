@@ -19,6 +19,57 @@ fn url(port: u16) -> RelayUrl {
 }
 
 #[test]
+fn admitted_paths_keep_capacity_when_every_listener_slot_is_in_use() {
+    let rt = runtime();
+    rt.block_on(async {
+        let connector =
+            Connector::with_path_slots(rt.handle().clone(), 4, 2, [(1, url(65535))]).unwrap();
+        let held = connector.pool.reserve(4).unwrap();
+        assert_eq!(connector.available_slots(), 0);
+        assert!(matches!(connector.pool.reserve(1),Err(e) if e.kind()==ErrorKind::WouldBlock));
+        let one = connector.pool.path_slot().unwrap();
+        let two = connector.pool.path_slot().unwrap();
+        assert!(matches!(connector.pool.path_slot(),Err(e) if e.kind()==ErrorKind::WouldBlock));
+        drop((one, two, held));
+        assert_eq!(connector.available_slots(), 4);
+        connector
+            .close(Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn concurrent_listener_reservations_leave_the_path_allowance_available() {
+    let rt = runtime();
+    let connector =
+        Connector::with_path_slots(rt.handle().clone(), 68, 8, [(1, url(65535))]).unwrap();
+    let pool = &connector.pool;
+    let _runtime = rt.enter();
+    let held = pool.reserve(64).unwrap();
+    let start = std::sync::Barrier::new(4);
+    let grants = std::thread::scope(|scope| {
+        let jobs: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    let _guard = pool.runtime.enter();
+                    start.wait();
+                    pool.reserve(1).unwrap()
+                })
+            })
+            .collect();
+        jobs.into_iter()
+            .map(|job| job.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(connector.available_slots(), 0);
+    let paths: Vec<_> = (0..8).map(|_| pool.path_slot().unwrap()).collect();
+    assert_eq!(pool.slots.available_permits(), 0);
+    drop((paths, grants, held));
+    assert_eq!(connector.available_slots(), 68);
+}
+
+#[test]
 fn operator_numbers_and_destinations_are_unique() {
     let rt = runtime();
     let connector = |list| Connector::new(rt.handle().clone(), 2, list);

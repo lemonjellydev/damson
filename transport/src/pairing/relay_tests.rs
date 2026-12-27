@@ -300,6 +300,28 @@ fn a_full_list_still_allows_the_same_person_to_replace_their_own_request() -> io
 }
 
 #[test]
+fn losing_the_relay_after_readiness_preserves_contact_approval() -> io::Result<()> {
+    let mut owner = Invitation::create_relayed(&profile("North"), PAIR)?;
+    let until = Instant::now() + REQUEST_TIMEOUT;
+    let selected = send(&mut owner, &profile("South"), 1, until)?;
+    let id = selected.id();
+    std::thread::scope(|scope| -> io::Result<()> {
+        let join = scope.spawn(move || -> io::Result<()> {
+            let contact = selected.decision(until)?.ok_or_else(refused)?;
+            let session = contact.start_routed::<TestStream>(PeerId(1), until, |_| {
+                Err(io::ErrorKind::ConnectionReset.into())
+            })?;
+            assert!(session.is_none());
+            Ok(())
+        });
+        let contact = owner.approve(id, until)?;
+        let session = contact.start_routed::<TestStream>(PeerId(2), until, |_| Ok(None))?;
+        assert!(session.is_none());
+        join.join().unwrap()
+    })
+}
+
+#[test]
 fn only_the_approved_route_can_start_a_chat() -> io::Result<()> {
     let mut owner = Invitation::create_relayed(&profile("North"), PAIR)?;
     let until = Instant::now() + REQUEST_TIMEOUT;

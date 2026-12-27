@@ -269,6 +269,25 @@ impl Lease {
             close();
         }
     }
+    pub fn active(&self) -> bool {
+        self.0.lock().is_ok_and(|active| !active.stopped)
+    }
+
+    // Unlike a temporary permit, an attachment lives until the entire
+    // attempt is retired or handed to the profile worker. A late attachment
+    // must close its resource even if cancellation has already drained the list.
+    pub fn attach(&self, close: Interrupt) -> bool {
+        if let Ok(mut active) = self.0.lock()
+            && !active.stopped
+            && let Some(slot) = active.proofs.iter_mut().find(|p| p.is_none())
+        {
+            *slot = Some(close);
+            return true;
+        }
+        close();
+        false
+    }
+
     pub fn enter(&self, close: Interrupt) -> Option<Permit> {
         let mut active = self.0.lock().ok()?;
         if active.stopped {

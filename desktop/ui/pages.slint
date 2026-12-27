@@ -87,7 +87,7 @@ export component AddPage inherits Rectangle {
             // Covers both sections below. Keep it ahead of their buttons.
             if Invite.internet: Title { text: "Who can see your IP address"; }
             if Invite.internet: Paragraph {
-                text: "Creating a code or sending a request shows it to the relay servers that connect you. After a request is accepted, your friend may see it too, even if connecting fails. So may other computers on the Internet that help Damson find your friends.";
+                text: "Relay servers see it when you create a code or send a request. After acceptance, your friend and computers that help find them may see it, even if connecting fails. A friend or relay could also make Damson contact another computer, which would then see it.";
                 color: Skin.text;
             }
             if Invite.internet: Rectangle { height: 13px; Rectangle { y: 6px; height: 1px; background: Skin.line; } }
@@ -165,7 +165,7 @@ export component RequestPage inherits Rectangle {
             }
             // Stay visible while Accept is disabled. It can become available again.
             if Invite.internet: Paragraph {
-                text: "If you accept, this person may see your IP address, even if connecting fails. So may other computers on the Internet that help Damson find your friends.";
+                text: "If you accept, this person and computers that help find them may see your IP address, even if connecting fails. A friend or relay could also make Damson contact another computer, which would then see it.";
                 color: Skin.text;
             }
             HorizontalLayout {

@@ -39,9 +39,9 @@ enum RequesterTrust {
 
 const INTRODUCE: &[u8] = b"damson-invite/1";
 const CONFIRM: &[u8] = b"damson-confirm/1";
-// Negotiate status frames inside the profile handshake. Both versions use
+// Negotiate routing and status frames inside the profile handshake. Both versions use
 // the same pinned credentials, channel binding and TLS requirements.
-const CONFIRM_STATUS: &[u8] = b"damson-confirm/2";
+const CONFIRM_V2: &[u8] = b"damson-confirm/2";
 
 fn fingerprint(spki: &[u8]) -> [u8; 32] {
     let mut result = [0; 32];
@@ -99,7 +99,7 @@ impl Identity {
                     .dangerous()
                     .with_custom_certificate_verifier(Arc::new(pin))
                     .with_client_cert_resolver(self.key.clone());
-                config.alpn_protocols.push(CONFIRM_STATUS.to_vec());
+                config.alpn_protocols.push(CONFIRM_V2.to_vec());
                 client_connection(config, protocol)
             }
             Role::Server => {
@@ -111,7 +111,7 @@ impl Identity {
                         algorithms: pin.algorithms,
                     }))
                     .with_cert_resolver(self.server.clone());
-                config.alpn_protocols.push(CONFIRM_STATUS.to_vec());
+                config.alpn_protocols.push(CONFIRM_V2.to_vec());
                 server_connection(config, protocol)
             }
         }
@@ -446,15 +446,8 @@ impl Link {
         self.socket.deadline = deadline;
         self.socket.remaining()?;
         inner.complete_io(self)?;
-        let status_supported = inner.alpn_protocol() == Some(CONFIRM_STATUS);
-        validate(
-            &inner,
-            if status_supported {
-                CONFIRM_STATUS
-            } else {
-                CONFIRM
-            },
-        )?;
+        let protocol_v2 = inner.alpn_protocol() == Some(CONFIRM_V2);
+        validate(&inner, if protocol_v2 { CONFIRM_V2 } else { CONFIRM })?;
         if !exact_peer(inner.peer_certificates(), expected) {
             return Err(refused());
         }
@@ -484,7 +477,7 @@ impl Link {
         }
         self.socket.remaining()?;
         let comparison = Comparison::new(&inner, role)?;
-        self.status_supported = status_supported;
+        self.protocol_v2 = protocol_v2;
         Ok(comparison)
     }
 }

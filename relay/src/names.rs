@@ -78,6 +78,45 @@ impl Resolver for System {
     }
 }
 
+// Keep the observation and the route checks on the same operator address.
+// The hostname still identifies the TLS server.
+#[derive(Clone)]
+struct Fixed(String, Ipv4Addr);
+
+impl std::fmt::Debug for Fixed {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("relay observation resolver")
+    }
+}
+
+pub(super) fn fixed(host: &str, ip: Ipv4Addr) -> DnsResolver {
+    DnsResolver::custom(Fixed(host.to_owned(), ip))
+}
+
+impl Resolver for Fixed {
+    fn lookup_ipv4(&self, host: String) -> Lookup<BoxIter<Ipv4Addr>> {
+        let ip = host
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(self.0.trim_end_matches('.'))
+            .then_some(self.1);
+        Box::pin(async move { Ok(Box::new(ip.into_iter()) as BoxIter<Ipv4Addr>) })
+    }
+    fn lookup_ipv6(&self, _: String) -> Lookup<BoxIter<Ipv6Addr>> {
+        Box::pin(async { Ok(Box::new(std::iter::empty()) as BoxIter<Ipv6Addr>) })
+    }
+    fn lookup_txt(&self, _: String) -> Lookup<BoxIter<TxtRecordData>> {
+        Box::pin(async {
+            Err(DnsError::NoResponse {
+                meta: Default::default(),
+            })
+        })
+    }
+    fn clear_cache(&self) {}
+    fn reset(&self) -> Box<dyn Resolver> {
+        Box::new(self.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

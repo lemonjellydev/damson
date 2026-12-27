@@ -341,7 +341,7 @@ impl Write for TimedSocket {
 
 pub(super) struct Link {
     tls: Connection,
-    pub(super) status_supported: bool,
+    pub(super) protocol_v2: bool,
     socket: TimedSocket,
 }
 
@@ -350,6 +350,13 @@ fn exact_peer(chain: Option<&[CertificateDer<'_>]>, expected: &CertificateDer<'_
 }
 
 impl Link {
+    pub(super) fn relay_route(&self) -> Option<crate::pairing::RelayRoute> {
+        match &self.socket.stream {
+            Wire::Local(_) => None,
+            Wire::Relay(stream) => Some(stream.route()),
+        }
+    }
+
     pub(super) fn interrupter(&self) -> io::Result<Box<dyn FnOnce() + Send>> {
         self.socket.stream.interrupt()
     }
@@ -406,7 +413,7 @@ impl Link {
         Ok(Self {
             tls,
             socket,
-            status_supported: false,
+            protocol_v2: false,
         })
     }
 

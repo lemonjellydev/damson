@@ -159,8 +159,8 @@ fn a_status_requires_agreement_before_sending_or_receiving() -> io::Result<()> {
         Ok((join.join().unwrap()?, listener))
     })?;
     for s in [&mut client, &mut server] {
-        assert!(s.supports_status());
-        s.link.as_mut().unwrap().status_supported = false;
+        assert!(s.uses_v2());
+        s.link.as_mut().unwrap().protocol_v2 = false;
         assert!(!s.sync_status("Away", until)?);
         assert!(s.peer_status().is_empty());
     }

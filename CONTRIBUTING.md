@@ -80,6 +80,12 @@ both paths during a conversation. Check that each message arrives once
 and remains unconfirmed until the matching receipt. Verify that blocking
 or removing the friend prevents reconnection.
 
+For direct paths, count traffic on both the peer sockets and relays.
+Verify that pending contacts receive no probes. Drop direct traffic
+during a conversation and check delivery through the relay. Repeat
+with a change of network and verify that the old socket stops sending
+when the selected source address changes.
+
 ## Changes
 
 Keep changes focused. Include a regression test for bug fixes and update

@@ -35,13 +35,13 @@ impl Status {
 }
 
 impl Session {
-    pub(super) fn supports_status(&self) -> bool {
-        self.link.as_ref().is_some_and(|link| link.status_supported)
+    pub(super) fn uses_v2(&self) -> bool {
+        self.link.as_ref().is_some_and(|link| link.protocol_v2)
     }
 
     /// The peer's status is empty until this session receives an update.
     pub fn peer_status(&self) -> &str {
-        if self.supports_status() {
+        if self.uses_v2() {
             &self.status.peer
         } else {
             ""
@@ -52,7 +52,7 @@ impl Session {
     /// within one second coalesce. Older peers receive no status frames.
     /// Returns true only when this call wrote a frame.
     pub fn sync_status(&mut self, value: &str, until: Instant) -> io::Result<bool> {
-        if !self.supports_status()
+        if !self.uses_v2()
             || self.status.sent == value
             || self.status.next.is_some_and(|at| Instant::now() < at)
         {

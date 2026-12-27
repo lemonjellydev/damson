@@ -1,6 +1,10 @@
 //! Bind a single relay and retain its slot through final endpoint shutdown.
 
-use super::{Pool, Tunnel, denied, reset, stopped};
+use super::{
+    Pool, Tunnel, denied,
+    direct::{Path, PreferDirect},
+    reset, stopped,
+};
 use damson_transport::pairing::RelayRoute;
 use iroh::Watcher;
 use iroh::{
@@ -22,7 +26,7 @@ const ALPN: &[u8] = b"damson-relay/1";
 const CLOSE_LIMIT: Duration = Duration::from_secs(6);
 const WINDOW: u32 = 262144;
 
-struct Only(RelayUrl, Option<EndpointId>);
+struct Only(Option<EndpointAddr>);
 impl std::fmt::Debug for Only {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.write_str("approved relay")
@@ -35,11 +39,7 @@ impl iroh::endpoint::EndpointHooks for Only {
         alpn: &'a [u8],
     ) -> iroh::endpoint::BeforeConnectOutcome {
         use iroh::endpoint::BeforeConnectOutcome as Action;
-        if self.1 == Some(to.id)
-            && alpn == ALPN
-            && to.addrs.len() == 1
-            && to.relay_urls().any(|r| *r == self.0)
-        {
+        if self.0.as_ref() == Some(to) && alpn == ALPN {
             Action::Accept
         } else {
             Action::Reject
@@ -50,12 +50,14 @@ impl iroh::endpoint::EndpointHooks for Only {
 struct Guard {
     url: RelayUrl,
     ep: Endpoint,
+    path: Option<Path>,
     pool: Arc<Pool>,
     close: Option<(OwnedSemaphorePermit, JoinHandle<()>)>,
 }
 
 impl Drop for Guard {
     fn drop(&mut self) {
+        let path = self.path.take();
         let Some((permit, task)) = self.close.take() else {
             return;
         };
@@ -69,6 +71,11 @@ impl Drop for Guard {
                 task.await.is_ok() && ep.is_closed()
             })
             .await;
+            // Normal close drains the final stream data before relinquishing UDP.
+            // Cancellation revokes immediately through Tunnel::interrupt.
+            if let Some(path) = path {
+                path.direct.revoke();
+            }
             if !matches!(done, Ok(true)) {
                 abort.abort();
                 pool.close_failed.store(true, Ordering::Release);
@@ -91,12 +98,117 @@ async fn serve(ep: Endpoint, queue: mpsc::Sender<Incoming>) {
 #[derive(Clone)]
 pub(super) struct Managed(Arc<Guard>);
 
+impl super::Connector {
+    /// Ask the authenticated session's operator for the external mapping of
+    /// one fresh IPv4 socket. The observation endpoint has no application ALPN,
+    /// peer lookup, port mapping or peer dialer. It must release its socket
+    /// before the address can be offered on the existing encrypted stream.
+    pub fn observe(
+        &self,
+        number: u8,
+        end: std::time::Instant,
+        public: fn(std::net::Ipv4Addr) -> bool,
+    ) -> io::Result<super::direct::Candidate> {
+        let url = self
+            .operators
+            .get(&number)
+            .filter(|url| url.scheme() == "https")
+            .ok_or_else(denied)?;
+        self.pool.runtime.block_on(
+            self.pool
+                .pending(super::until(end, self.pool.observation(url, public))),
+        )
+    }
+}
+
 impl Pool {
+    async fn observation(
+        self: &Arc<Self>,
+        url: &RelayUrl,
+        public: fn(std::net::Ipv4Addr) -> bool,
+    ) -> io::Result<super::direct::Candidate> {
+        use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+        let permit = self.path_slot()?;
+        let host = url.host_str().ok_or_else(denied)?;
+        let ip = self
+            .names
+            .lookup_ipv4(host, Duration::from_secs(2))
+            .await
+            .map_err(|_| denied())?
+            .find_map(|ip| match ip {
+                IpAddr::V4(ip) if public(ip) => Some(ip),
+                _ => None,
+            })
+            .ok_or_else(denied)?;
+        let port = iroh::RelayConfig::from(url.clone())
+            .quic
+            .ok_or_else(denied)?
+            .port;
+        let route = super::direct::Route::new(SocketAddrV4::new(ip, port))?;
+        let ep = Endpoint::builder(presets::Minimal)
+            .clear_ip_transports()
+            .bind_addr((Ipv4Addr::UNSPECIFIED, 0))
+            .map_err(|_| denied())?
+            .clear_address_lookup()
+            .alpns(Vec::new())
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .net_report_config(iroh::NetReportConfig::minimal())
+            .dns_resolver(super::names::fixed(host, ip))
+            .relay_mode(RelayMode::custom([url.clone()]))
+            .hooks(Only(None))
+            .bind()
+            .await
+            .map_err(|_| io::ErrorKind::AddrNotAvailable)?;
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let task = self.runtime.spawn(serve(ep.clone(), tx));
+        let mut guard = Guard {
+            ep,
+            path: None,
+            pool: self.clone(),
+            url: url.clone(),
+            close: Some((permit, task)),
+        };
+        let sockets = guard.ep.bound_sockets();
+        let [SocketAddr::V4(bound)] = sockets.as_slice() else {
+            return Err(denied());
+        };
+        if !bound.ip().is_unspecified() || bound.port() < 1024 {
+            return Err(denied());
+        }
+        let report = guard.ep.net_report().initialized().await;
+        let observed = report
+            .global_v4
+            .filter(|_| report.udp_v4 && report.mapping_varies_by_dest_ipv4 != Some(true))
+            .ok_or_else(denied)?;
+        guard.ep.close().await;
+        let (_, task) = guard.close.as_mut().ok_or_else(stopped)?;
+        let joined = task.await;
+        let _slot = guard.close.take();
+        if joined.is_err() || !guard.ep.is_closed() {
+            self.close_failed.store(true, Ordering::Release);
+            return Err(stopped());
+        }
+        drop(guard);
+        let socket = tokio::net::UdpSocket::bind(*bound).await?;
+        super::direct::Candidate::new(socket, observed, route)
+    }
+
     pub(super) async fn bind(
         self: &Arc<Self>,
         permit: OwnedSemaphorePermit,
         url: &RelayUrl,
         to: Option<EndpointId>,
+    ) -> io::Result<(Managed, mpsc::Receiver<Incoming>)> {
+        self.bind_routed(permit, url, to, None).await
+    }
+
+    pub(super) async fn bind_routed(
+        self: &Arc<Self>,
+        permit: OwnedSemaphorePermit,
+        url: &RelayUrl,
+        to: Option<EndpointId>,
+        path: Option<(iroh::SecretKey, Path)>,
     ) -> io::Result<(Managed, mpsc::Receiver<Incoming>)> {
         self.check()?;
         let mut config = iroh::NetReportConfig::default();
@@ -112,10 +224,9 @@ impl Pool {
             .datagram_send_buffer_size(0)
             .stream_receive_window(WINDOW.into())
             .receive_window(WINDOW.into())
-            .send_window(WINDOW.into())
-            .build();
-        let ep = Endpoint::builder(presets::Minimal)
-            .transport_config(quic)
+            .send_window(WINDOW.into());
+        let builder = Endpoint::builder(presets::Minimal)
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
             .net_report_config(config)
             .dns_resolver(self.names.clone())
             .clear_ip_transports()
@@ -125,8 +236,26 @@ impl Pool {
             } else {
                 Vec::new()
             })
-            .relay_mode(RelayMode::custom([url.clone()]))
-            .hooks(Only(url.clone(), to))
+            .relay_mode(RelayMode::custom([url.clone()]));
+        let (builder, path) = if let Some((key, path)) = path {
+            let quic = quic
+                .mtu_discovery_config(None)
+                .default_path_max_idle_timeout(Duration::from_millis(2400))
+                .default_path_keep_alive_interval(Duration::from_millis(1200));
+            (
+                builder
+                    .secret_key(key)
+                    .transport_config(quic.build())
+                    .add_custom_transport(Arc::new(path.direct.clone()))
+                    .path_selector(Arc::new(PreferDirect)),
+                Some(path),
+            )
+        } else {
+            (builder.transport_config(quic.build()), None)
+        };
+        let approved = to.map(|id| destination(url, id, path.as_ref()));
+        let ep = builder
+            .hooks(Only(approved))
             .bind()
             .await
             .map_err(|_| io::ErrorKind::AddrNotAvailable)?;
@@ -134,6 +263,7 @@ impl Pool {
         let task = self.runtime.spawn(serve(ep.clone(), tx));
         let owner = Managed(Arc::new(Guard {
             ep,
+            path,
             pool: self.clone(),
             url: url.clone(),
             close: Some((permit, task)),
@@ -143,15 +273,35 @@ impl Pool {
     }
 }
 
-fn relayed(c: &Connection) -> io::Result<()> {
-    let paths = c.paths();
-    if paths.iter().any(|p| p.is_ip()) || paths.iter().filter(|p| p.is_relay()).count() != 1 {
-        return Err(denied());
+fn destination(url: &RelayUrl, id: EndpointId, path: Option<&Path>) -> EndpointAddr {
+    let addr = EndpointAddr::new(id).with_relay_url(url.clone());
+    if let Some(path) = path {
+        addr.with_addrs([iroh::TransportAddr::Custom(path.direct.peer.clone())])
+    } else {
+        addr
     }
-    Ok(())
 }
 
 impl Managed {
+    pub(super) fn path(&self) -> Option<&Path> {
+        self.0.path.as_ref()
+    }
+    fn check_paths(&self, c: &Connection) -> io::Result<()> {
+        if self.path().is_some_and(|p| p.peer != c.remote_id()) {
+            return Err(denied());
+        }
+        let allowed = destination(&self.0.url, c.remote_id(), self.path());
+        let paths = c.paths();
+        if paths.is_empty()
+            || paths
+                .iter()
+                .any(|p| !allowed.addrs.contains(p.remote_addr()))
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     pub(super) fn pool(&self) -> &Pool {
         &self.0.pool
     }
@@ -212,10 +362,10 @@ impl Managed {
             return Err(denied());
         }
         let c = incoming.await.map_err(|_| reset())?;
-        relayed(&c)?;
+        self.check_paths(&c)?;
         // The probe is the caller's first stream write. Once QUIC is up,
         // reserve time for a second caller if the first sends nothing.
-        let (tx, rx, nonce) = timeout(Duration::from_secs(2), async {
+        let (mut tx, rx, nonce) = timeout(Duration::from_secs(2), async {
             let (tx, mut rx) = c.accept_bi().await.map_err(|_| reset())?;
             let mut nonce = [0; 32];
             rx.read_exact(&mut nonce).await.map_err(|_| reset())?;
@@ -223,8 +373,17 @@ impl Managed {
         })
         .await
         .map_err(|_| super::expired())??;
-        relayed(&c)?;
-        Ok(Tunnel::new(self.clone(), route, c, tx, rx, Some(nonce)))
+        self.check_paths(&c)?;
+        // The authenticated worker has already admitted a replacement.
+        // Its caller needs the echo before either side can report readiness
+        // on the original connection. Defer all other echoes until admission.
+        let probe = if self.path().is_some() {
+            tx.write_all(&nonce).await.map_err(|_| reset())?;
+            None
+        } else {
+            Some(nonce)
+        };
+        Ok(Tunnel::new(self.clone(), route, c, tx, rx, probe))
     }
 
     pub(super) async fn dial(
@@ -236,14 +395,14 @@ impl Managed {
         let c = self
             .0
             .ep
-            .connect(EndpointAddr::new(id).with_relay_url(url.clone()), ALPN)
+            .connect(destination(url, id, self.path()), ALPN)
             .await
             .map_err(|_| reset())?;
         if c.remote_id() != id {
             return Err(denied());
         }
         self.validate(url)?;
-        relayed(&c)?;
+        self.check_paths(&c)?;
         let (mut tx, mut rx) = c.open_bi().await.map_err(|_| reset())?;
         // Only the route chosen after this echo starts contact authentication.
         let nonce = iroh::SecretKey::generate().public();
@@ -253,7 +412,7 @@ impl Managed {
         if &reply != nonce.as_bytes() {
             return Err(denied());
         }
-        relayed(&c)?;
+        self.check_paths(&c)?;
         Ok(Tunnel::new(self.clone(), route, c, tx, rx, None))
     }
 }

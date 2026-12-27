@@ -916,6 +916,34 @@ impl Contact {
         Session::ready(link, self.role, peer, deadline)
     }
 
+    /// Start a chat after both profiles have approved and staged the contact.
+    /// Only a mutually confirmed relay session may offer a different path.
+    /// After READY, a lost session returns Ok(None). The caller must activate
+    /// the saved friendship whether or not a connection remains available.
+    pub fn start_routed<S: crate::RelayStream>(
+        mut self,
+        peer: PeerId,
+        deadline: Instant,
+        prepare: impl FnOnce(&mut crate::Rendezvous<'_>) -> io::Result<Option<S>>,
+    ) -> io::Result<Option<Session>> {
+        let link = self.approved.take().ok_or_else(refused)?;
+        let session = Session::ready(link, self.role, peer, deadline)?;
+        let saved = crate::SavedPeer {
+            peer,
+            public_key: self.expected.as_ref(),
+            rendezvous: &self.comparison.rendezvous,
+        };
+        Ok(session
+            .negotiate(
+                self.role,
+                &self.profile,
+                saved,
+                Instant::now() + crate::RELAY_RECONNECT_TIMEOUT,
+                prepare,
+            )
+            .ok())
+    }
+
     pub fn peer(&self) -> PeerId {
         self.peer
     }

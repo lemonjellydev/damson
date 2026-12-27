@@ -50,6 +50,33 @@ fn bounded<T>(
     })
 }
 impl Tunnel {
+    // The relay can win the initial race. Retain the original session unless
+    // this connection can send directly and already has a relay for recovery.
+    pub(super) async fn wait_for_paths(&self) -> io::Result<()> {
+        let path = self.owner.path().ok_or_else(super::denied)?;
+        let direct = iroh::TransportAddr::Custom(path.direct.peer.clone());
+        timeout(Duration::from_millis(650), async {
+            loop {
+                self.check(Ok(()))?;
+                if self.connection.close_reason().is_some() {
+                    return Err(reset());
+                }
+                let ready = {
+                    let paths = self.connection.paths();
+                    paths.iter().any(|p| p.is_relay())
+                        && paths
+                            .iter()
+                            .any(|p| p.is_selected() && p.remote_addr() == &direct)
+                };
+                if ready {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .map_err(|_| expired())?
+    }
     fn check<T>(&self, r: io::Result<T>) -> io::Result<T> {
         if self.cancelled.load(SeqCst) {
             Err(stopped())
@@ -85,9 +112,13 @@ impl RelayStream for Tunnel {
     }
     fn interrupt(&self) -> Box<dyn FnOnce() + Send> {
         let c = self.connection.clone();
+        let path = self.owner.path().map(|p| p.direct.clone());
         let cancelled = self.cancelled.clone();
         Box::new(move || {
             cancelled.store(true, SeqCst);
+            if let Some(p) = path {
+                p.revoke();
+            }
             c.close(0u32.into(), b"")
         })
     }

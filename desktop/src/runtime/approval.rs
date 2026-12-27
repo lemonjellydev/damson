@@ -34,7 +34,7 @@ struct Installing {
     origin: Origin,
     concurrent: Option<RequestId>,
     staged: Staged,
-    proof: network::Proof<std::io::Result<Session>>,
+    proof: network::Proof<std::io::Result<Option<Session>>>,
 }
 #[derive(Default)]
 pub(super) struct Commitments {
@@ -449,8 +449,25 @@ impl Worker<'_> {
             Ok(staged) => {
                 let peer = staged.initial.peer;
                 let end = network::introduction_deadline();
+                let direct = self.routes.as_ref().map(|r| r.direct.clone());
                 let proof = contact.interrupter().and_then(|stop| {
-                    network::Proof::spawn(stop, move || contact.start_chat(peer, end))
+                    let Some(policy) = direct else {
+                        return network::Proof::spawn(stop, move || {
+                            contact.start_chat(peer, end).map(Some)
+                        });
+                    };
+                    let attempt = routing::record::Lease::default();
+                    if !attempt.attach(stop) {
+                        return Err(std::io::ErrorKind::ConnectionAborted.into());
+                    }
+                    let cancel = attempt.clone();
+                    network::Proof::spawn(Box::new(move || cancel.retire()), move || {
+                        // start_routed runs this callback only after both
+                        // profiles have confirmed the saved contact.
+                        contact.start_routed(peer, end, |control| {
+                            policy.prepare(peer, true, &attempt, control)
+                        })
+                    })
                 });
                 match proof {
                     Ok(proof) => {
@@ -634,7 +651,7 @@ impl Worker<'_> {
                 replacement: None,
                 prepared: None,
             },
-            session,
+            Some(session),
         )
         .is_ok()
     }
@@ -645,7 +662,7 @@ impl Worker<'_> {
         let session = contact
             .start_chat(staged.initial.peer, deadline())
             .map_err(|_| staged.interrupted())?;
-        self.complete_contact(staged, session)
+        self.complete_contact(staged, Some(session))
     }
 
     fn prepare_contact(&mut self, contact: &Contact) -> Result<Staged, CodeProblem> {
@@ -799,15 +816,17 @@ impl Worker<'_> {
     fn complete_contact(
         &mut self,
         staged: Staged,
-        mut session: Session,
+        mut session: Option<Session>,
     ) -> Result<ChatId, CodeProblem> {
         let Activation {
             id,
             changed_route,
             durable,
-        } = self
-            .activate_contact(staged)
-            .inspect_err(|_| session.interrupt())?;
+        } = self.activate_contact(staged).inspect_err(|_| {
+            if let Some(session) = &mut session {
+                session.interrupt();
+            }
+        })?;
         if changed_route {
             self.retire_queue(id, durable);
         }
@@ -822,8 +841,10 @@ impl Worker<'_> {
             });
         }
         let talk = &mut self.talks[id.0 as usize];
-        session.swap_ring_history(&mut talk.rings);
-        talk.session = Some(session);
+        if let Some(session) = &mut session {
+            session.swap_ring_history(&mut talk.rings);
+        }
+        talk.session = session;
         talk.stop_reconnect();
         talk.reconnecting = false;
         self.chats();

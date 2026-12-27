@@ -1,6 +1,7 @@
 //! Relay introductions and authenticated reconnection to saved contacts.
 //! Invitations contain operator numbers. Only a trusted build supplies URLs.
 
+pub(super) mod direct;
 pub(super) mod directory;
 
 use crate::runtime::profile::Opened;
@@ -71,7 +72,12 @@ impl Links {
         let handle = tokio::runtime::Handle::current();
         Ok(Self {
             introductions: Arc::new(Connector::new(handle.clone(), 16, endpoints.clone())?),
-            saved: Arc::new(Connector::new(handle, SAVED_ENDPOINTS, endpoints)?),
+            saved: Arc::new(Connector::with_path_slots(
+                handle,
+                SAVED_ENDPOINTS,
+                direct::BURST as u16,
+                endpoints,
+            )?),
             seeds: seeds.into(),
         })
     }
@@ -85,12 +91,14 @@ impl Links {
 
 pub(super) struct Routes {
     pub(super) links: Links,
+    pub(super) direct: direct::Policy,
     pub(super) pool: record::Pool,
     pub(super) creating: Option<super::network::Job<Offers>>,
 }
 impl Routes {
     pub(super) fn new(links: Links) -> Self {
         Self {
+            direct: direct::Policy::new(links.clone()),
             links,
             pool: Default::default(),
             creating: None,
@@ -119,6 +127,7 @@ pub(crate) fn step<T, E>(r: Result<T, E>, label: &'static str) -> Res<T> {
 }
 pub(crate) struct Credentials {
     pub(crate) proofs: Arc<tokio::sync::Semaphore>,
+    pub(super) direct: direct::Policy,
     pub(crate) lease: record::Lease,
     pub(crate) identity: damson_transport::Identity,
     pub(super) friend: crate::runtime::profile::Friend,
@@ -209,8 +218,7 @@ impl Offers {
         let limit = admission_window(&status, extend);
         tokio::pin!(limit);
         let mut jobs = JoinSet::new();
-        type Stop = Option<Box<dyn FnOnce() + Send>>;
-        let mut slots: [Stop; record::MAX_PROOFS] = std::array::from_fn(|_| None);
+        let mut slots: [Option<record::Lease>; record::MAX_PROOFS] = std::array::from_fn(|_| None);
         let mut admitting = true;
         let result = loop {
             if !admitting && jobs.is_empty() {
@@ -236,8 +244,9 @@ impl Offers {
                     let route=t.route();
                     let Some(i)=routes.iter().position(|v|*v==route) else{break Err("route")};
                     let Some(i)=(i..slots.len()).step_by(routes.len()).find(|&j|slots[j].is_none()) else{continue};
-                    slots[i]=Some(t.interrupt());
-                    let work=auth(p,t,Role::Server,None);
+                    let attempt=record::Lease::default();
+                    slots[i]=Some(attempt.clone());
+                    let work=auth(p,t,Role::Server,None,attempt);
                     jobs.spawn_blocking(move || (i,work()));
                 }
             }
@@ -245,7 +254,7 @@ impl Offers {
         listeners.shutdown().await;
         drop(incoming);
         for finish in slots.into_iter().flatten() {
-            finish();
+            finish.retire();
         }
         while let Some(done) = jobs.join_next().await {
             let _ = done.map_err(|_| "join-auth")?;
@@ -258,16 +267,25 @@ fn auth(
     stream: Tunnel,
     role: Role,
     validity: Option<record::Validity>,
+    attempt: record::Lease,
 ) -> impl FnOnce() -> io::Result<Session> + Send + 'static {
     let f = &p.friend;
     let identity = p.identity.clone();
     let route = stream.route();
     let (peer, public, secret) = (f.peer, f.public.clone(), f.route.clone());
     let lease = p.lease.clone();
+    let policy = p.direct.clone();
+    let approved = f.bond == Some(crate::link::Bond::Friend);
     let global = p.proofs.clone();
     move || {
-        let _profile = global.try_acquire().map_err(|_| abort())?;
-        let _permit = lease.enter(stream.interrupt()).ok_or_else(abort)?;
+        let proof = global.try_acquire().map_err(|_| abort())?;
+        let cancel = attempt.clone();
+        let _permit = lease
+            .enter(Box::new(move || cancel.retire()))
+            .ok_or_else(abort)?;
+        if !attempt.attach(stream.interrupt()) {
+            return Err(abort());
+        }
         let saved = damson_transport::SavedPeer {
             peer,
             public_key: &public,
@@ -277,13 +295,19 @@ fn auth(
         if let Some(window) = validity {
             window.check().map_err(|_| expired())?;
         }
-        Session::reconnect_relayed(
+        Session::reconnect_routed(
             stream,
             route,
             role,
             &identity,
             saved,
-            Instant::now() + Duration::from_secs(12),
+            Instant::now() + Duration::from_secs(16),
+            |control| {
+                // A slow mapping or blocked UDP must not occupy an
+                // authentication permit needed by another friend.
+                drop(proof);
+                policy.prepare(peer, approved, &attempt, control)
+            },
         )
     }
 }
@@ -306,10 +330,16 @@ pub(crate) async fn resume(p: &Credentials, candidate: Candidate) -> Res<(Sessio
     } = candidate;
     validity.check()?;
     let route = t.route();
-    let s = tokio::task::spawn_blocking(auth(p, t, Role::Client, Some(validity)))
-        .await
-        .map_err(|_| "worker")?
-        .map_err(|_| "resume")?;
+    let s = tokio::task::spawn_blocking(auth(
+        p,
+        t,
+        Role::Client,
+        Some(validity),
+        record::Lease::default(),
+    ))
+    .await
+    .map_err(|_| "worker")?
+    .map_err(|_| "resume")?;
     Ok((s, route))
 }
 async fn first_reachable<T>(

@@ -9,8 +9,10 @@
 
 mod files;
 pub mod pairing;
+mod route;
 mod status;
 mod stream;
+pub use route::Rendezvous;
 mod tls;
 pub mod voice;
 
@@ -170,6 +172,7 @@ impl Pending {
 
 /// Load these three fields together from one trusted contact record.
 /// The connection address and public display name cannot supply any of them.
+#[derive(Clone, Copy)]
 pub struct SavedPeer<'a> {
     pub peer: PeerId,
     pub public_key: &'a [u8],
@@ -498,7 +501,7 @@ impl Session {
             .and_then(|link| link.partial_record(deadline));
         match frame {
             Frame::Status(value) => {
-                if !self.supports_status() || !self.status.receive(value, Instant::now()) {
+                if !self.uses_v2() || !self.status.receive(value, Instant::now()) {
                     self.close_after_failure();
                     return Err(ReceiveError::Closed(io::ErrorKind::InvalidData));
                 }
