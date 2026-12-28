@@ -410,6 +410,8 @@ export global Options {
     callback choose(string, int);
     // Automatic downloads: 0 for never, 1 for images, 2 for all supported media.
     in property <int> downloads;
+    in property <int> download-limit-mib;
+    in property <bool> video-downloads;
     in property <string> media-problem;
     // "downloads", "autoplay" or "save" to try again, with the new value
     callback media(string, int);

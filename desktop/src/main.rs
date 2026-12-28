@@ -252,6 +252,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         (Options::get(&main), Which::Main),
         (Options::get(&chat), Which::Chat),
     ] {
+        options.set_download_limit_mib((picture::MAX_INPUT / (1024 * 1024)) as i32);
+        options.set_video_downloads(clips_supported());
         options.on_choose(|what, value| soon(move |app| app.choose(&what, value)));
         options.on_media(|what, value| soon(move |app| app.choose_media(&what, value)));
         options.on_unblock(move |id| {

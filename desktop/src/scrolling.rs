@@ -1,4 +1,4 @@
-//! Tests for the scroll position of a conversation, drawn without a window system.
+//! Offscreen scrolling tests for conversations and Settings.
 use crate::link::{Body, Row, RowId};
 use crate::{ChatWindow, Line, Talk, view};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
@@ -88,4 +88,98 @@ fn small_steps_leave_the_newest_message() {
     arrive(82);
     frame(&chat);
     assert!(end != frame(&chat) && talk.get_at_end());
+}
+
+#[test]
+fn the_last_settings_tab_is_reachable_at_minimum_height() {
+    use crate::{MainWindow, Options, Start};
+    use slint::platform::PointerEventButton;
+    use std::cell::Cell;
+
+    slint::platform::set_platform(Box::new(Offscreen)).unwrap();
+    for (layout, width, height, bottom) in [(1, 340.0, 240.0, 102.0), (2, 280.0, 344.0, 320.0)] {
+        let main = MainWindow::new().unwrap();
+        main.set_layout(layout);
+        Start::get(&main).set_open(false);
+        let talk = Talk::get(&main);
+        talk.set_page("settings".into());
+        talk.set_joined(true);
+        let options = Options::get(&main);
+        options.set_layout(layout);
+        let selected = Rc::new(Cell::new(None));
+        let result = Rc::clone(&selected);
+        options.on_choose(move |what, tab| {
+            assert_eq!(what, "part");
+            result.set(Some(tab));
+        });
+
+        let window = main.window();
+        window.set_size(LogicalSize::new(width, height));
+        main.show().unwrap();
+        let draw = || {
+            update_timers_and_animations();
+            window.take_snapshot().unwrap();
+        };
+        draw();
+        // Scroll the navigation column independently of the settings form.
+        let position = LogicalPosition::new(28.0, bottom);
+        window.dispatch_event(WindowEvent::PointerScrolled {
+            position,
+            delta_x: 0.0,
+            delta_y: -300.0,
+        });
+        draw();
+        let button = PointerEventButton::Left;
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert_eq!(selected.get(), Some(5), "layout {layout}");
+        main.hide().unwrap();
+    }
+}
+
+#[test]
+fn the_license_buttons_are_reachable_at_minimum_height() {
+    use crate::{About, MainWindow, Options, Start};
+    use slint::platform::PointerEventButton;
+
+    slint::platform::set_platform(Box::new(Offscreen)).unwrap();
+    for (layout, width, height) in [(1, 340.0, 240.0), (2, 280.0, 344.0)] {
+        let main = MainWindow::new().unwrap();
+        main.set_layout(layout);
+        Start::get(&main).set_open(false);
+        let talk = Talk::get(&main);
+        talk.set_page("settings".into());
+        talk.set_joined(true);
+        let options = Options::get(&main);
+        options.set_layout(layout);
+        options.set_part(5);
+        // Without license text, the end of the page is just below the buttons.
+        About::get(&main).set_others(ModelRc::new(VecModel::from(vec!["Notice".into()])));
+
+        let window = main.window();
+        window.set_size(LogicalSize::new(width, height));
+        main.show().unwrap();
+        // Whether there is any text in the last rows of the page.
+        let text = || {
+            update_timers_and_animations();
+            let pixels = window.take_snapshot().unwrap();
+            let row = pixels.width() as usize * 4;
+            let rows = pixels.as_bytes().chunks(row).skip(height as usize - 16);
+            let rows: Vec<_> = rows.take(12).map(|r| &r[80 * 4..row - 80]).collect();
+            rows.concat().chunks(4).any(|p| p != &rows[0][..4])
+        };
+        text();
+        let position = LogicalPosition::new(200.0, height - 48.0);
+        window.dispatch_event(WindowEvent::PointerScrolled {
+            position,
+            delta_x: 0.0,
+            delta_y: -300.0,
+        });
+        assert!(!text(), "layout {layout} ends below the buttons");
+        let button = PointerEventButton::Left;
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        assert!(text(), "layout {layout} shows the other software");
+        main.hide().unwrap();
+    }
 }

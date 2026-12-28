@@ -509,6 +509,32 @@ fn videos_wait_for_acceptance_unless_all_media_are_enabled() {
 }
 
 #[test]
+fn oversized_images_wait_for_approval_even_with_all_media_enabled() {
+    let (mut a, mut b) = pair();
+    let source = Folder::new();
+    let path = source.0.join("photo.png");
+    let limit = crate::picture::MAX_INPUT as u64;
+    let name = FileName::new("photo.png").unwrap();
+    assert_eq!(
+        automatic(Downloads::All, &name, limit),
+        crate::previews_supported()
+    );
+    fs::File::create(&path).unwrap().set_len(limit + 1).unwrap();
+    b.downloads = Downloads::All;
+    a.send(&path);
+    drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+    let pending = b.files.incoming.as_ref().unwrap();
+    assert!(!pending.automatic);
+    assert!(pending.preparing.is_none());
+    let offer = b.ask();
+    b.run(|f, c| f.answer(c, offer, FileAnswer::Decline));
+    drive(&mut a, &mut b, all_done);
+    assert!(a.reopen() == [FileStatus::Stopped]);
+    assert!(b.reopen().is_empty());
+    assert!(!b.root.0.join("pictures").try_exists().unwrap());
+}
+
+#[test]
 fn automatic_download_requires_an_eligible_offer_and_a_successful_decode() {
     let (mut a, mut b) = pair();
     let source = Folder::new();

@@ -13,14 +13,15 @@ component Title inherits Label {
 component Sheet inherits Rectangle {
     in property <length> tall;
     in property <length> most: 440px;
+    in property <length> gutter: 20px;
     clip: true;
     flick := Flickable {
         content-width: self.width;
         content-height: root.tall;
         interactive: false;
         Rectangle {
-            x: 20px; y: 0px;
-            width: min(root.most, root.width - 40px); height: root.tall;
+            x: root.gutter; y: 0px;
+            width: min(root.most, root.width - 2 * root.gutter); height: root.tall;
             @children
         }
     }
@@ -401,7 +402,10 @@ component Messages inherits VerticalLayout {
             Radio { label: name; on: Options.downloads == i; clicked => { Options.media("downloads", i); } }
         }
     }
-    if Talk.unviewable == "": Paragraph { text: "Images are PNG and JPEG files. All supported media adds GIFs and MP4 videos. Other files wait for your approval."; }
+    if Talk.unviewable == "": Paragraph {
+        text: "Images are PNG and JPEG files. All supported media adds " + (Options.video-downloads ? "GIFs and MP4 videos." : "GIFs.")
+            + " Other formats and files over " + Options.download-limit-mib + " MiB need your approval. Damson may also ask when media storage is nearly full.";
+    }
     if Talk.unviewable == "": Rectangle { height: 5px; }
     if Talk.unviewable == "": HorizontalLayout { alignment: start; Tick { label: "Autoplay GIFs"; on: Talk.autoplay; clicked => { Options.media("autoplay", Talk.autoplay ? 0 : 1); } } }
 }
@@ -487,57 +491,51 @@ component Privacy inherits VerticalLayout {
     }
 }
 
-component AboutPart inherits Rectangle {
+component AboutPart inherits Sheet {
     private property <bool> others;
-    clip: true;
+    // Scroll the whole page. In a short window the notices and buttons alone
+    // are taller than the page.
+    most: 560px;
+    tall: text.y + text.height;
     Image {
-        x: 20px; y: 14px;
+        x: 0px; y: 14px;
         width: 64px;
         height: 64px;
         source: Art.logo(self.width, Art.scale);
         image-fit: fill;
         image-rendering: pixelated;
     }
-    Label { x: 98px; y: 24px; height: 20px; text: "Damson"; font-size: 18px; font-weight: 700; }
-    Label { x: 98px; y: 48px; height: 14px; text: "Version " + About.version; color: Skin.dim; }
+    Label { x: 78px; y: 24px; height: 20px; text: "Damson"; font-size: 18px; font-weight: 700; }
+    Label { x: 78px; y: 48px; height: 14px; text: "Version " + About.version; color: Skin.dim; }
     terms := Paragraph {
-        x: 20px; y: 90px;
-        width: min(420px, parent.width - 40px); height: self.preferred-height;
+        x: 0px; y: 90px;
+        width: min(420px, root.width - 2 * root.gutter); height: self.preferred-height;
         text: "Copyright © 2026 Damson contributors\nYou may share and change Damson under the GNU General Public License, version 3. It comes without any warranty.";
     }
     HorizontalLayout {
-        x: 20px; y: terms.y + terms.height + 12px; width: self.preferred-width; spacing: 4px;
-        TextButton { label: "License"; on: !root.others; clicked => { root.others = false; flick.content-y = 0px; } }
-        TextButton { label: "Other Software"; on: root.others; clicked => { root.others = true; flick.content-y = 0px; } }
+        x: 0px; y: terms.y + terms.height + 12px; width: self.preferred-width; spacing: 4px;
+        TextButton { label: "License"; on: !root.others; clicked => { root.others = false; } }
+        TextButton { label: "Other Software"; on: root.others; clicked => { root.others = true; } }
     }
-    line := Rectangle { y: terms.y + terms.height + 46px; height: 1px; background: Skin.line; }
-    flick := Flickable {
-        y: line.y + 1px; height: max(0px, parent.height - self.y);
-        content-width: self.width;
-        content-height: text.preferred-height;
-        interactive: false;
-        text := VerticalLayout {
-            x: 20px; width: min(560px, root.width - 40px);
-            padding-top: 12px; padding-bottom: 12px; spacing: 8px;
-            for part in root.others ? About.others : About.license: Paragraph { text: part; color: Skin.text; }
-        }
-    }
-    ThinBar {
-        x: parent.width - self.width - 1px; y: flick.y + 2px; height: max(0px, flick.height - 4px);
-        content: flick.content-height; view: flick.height; offset: -flick.content-y;
-        scroll-to(to) => { flick.content-y = -to; }
+    line := Rectangle { x: -root.gutter; y: terms.y + terms.height + 46px; width: root.width; height: 1px; background: Skin.line; }
+    text := VerticalLayout {
+        x: 0px; y: line.y + 1px; height: self.preferred-height;
+        padding-top: 12px; padding-bottom: 12px; spacing: 8px;
+        for part in root.others ? About.others : About.license: Paragraph { text: part; color: Skin.text; }
     }
 }
 
-export component Parts inherits Rectangle {
+export component Parts inherits Sheet {
     in property <bool> bare;
     // Use a contrasting background to distinguish the selected section.
     in property <color> chosen: Skin.page;
     // Keep section indices aligned with the names model.
     private property <[string]> symbols: ["me", "brush", "chat", "keys", "lock", "about"];
-    clip: true;
+    private property <length> row-height: 34px;
+    gutter: 0px;
+    tall: 12px + Options.names.length * root.row-height;
     for name[part] in Options.names: Rectangle {
-        y: 6px + part * 34px; height: 34px;
+        y: 6px + part * root.row-height; height: root.row-height;
         private property <bool> on: Options.part == part;
         accessible-role: tab;
         accessible-label: name;
