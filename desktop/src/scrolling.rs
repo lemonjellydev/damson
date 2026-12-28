@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 const NOW: i64 = 1_798_145_400;
 
-struct Offscreen;
+pub struct Offscreen;
 
 impl Platform for Offscreen {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {

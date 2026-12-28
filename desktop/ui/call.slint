@@ -160,7 +160,9 @@ component ScreenTile inherits Rectangle {
         background: Skin.dark ? #454148 : #d3d0cc;
         if root.live: Image {
             width: parent.width; height: parent.height;
-            source: Call.picture(Call.picture-number, round(self.width / 1px * Art.scale));
+            // The friend's client chooses the shape. Request only the width that is
+            // drawn, or a narrow picture gets more rows than the renderer supports.
+            source: Call.picture(Call.picture-number, round(min(self.width / 1px, self.height / 1px * Call.shape) * Art.scale));
             image-fit: contain;
         }
         if !root.live: Glyph { x: round((parent.width - 16px) / 2px) * 1px; y: root.large ? 13px : round((parent.height - 16px) / 2px) * 1px; kind: "screen"; ink: area.has-hover && root.able ? Skin.text : Skin.dim; }

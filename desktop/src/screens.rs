@@ -358,6 +358,74 @@ mod tests {
     }
 
     #[test]
+    fn any_shape_fits_the_tile_in_a_low_window() {
+        use crate::scrolling::Offscreen;
+        use crate::{Art, CallItem, MainWindow, Options, Start, Talk};
+        use slint::platform::{WindowEvent, update_timers_and_animations};
+        use slint::{ComponentHandle, LogicalSize, ModelRc, VecModel};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        // Picture area of the tile in logical pixels.
+        const TILE: (f32, f32) = (52.0, 32.0);
+
+        slint::platform::set_platform(Box::new(Offscreen)).unwrap();
+        // The width of the chat list and the scale decide where the tile starts.
+        // A thin picture only covers a pixel in some positions.
+        let views = [1.0, 1.5, 1.75, 2.5].map(|scale| [(scale, 900.0), (scale, 340.0)]);
+        for (scale_factor, width) in views.into_iter().flatten() {
+            for from in [(480, 270), (270, 480), (640, 1), (1, 480)] {
+                let mut screen = watched();
+                assert_eq!(screen.hear(OF, 1, picture(from.0, from.1)), Some(true));
+                let shape = screen.shape();
+                let main = MainWindow::new().unwrap();
+                main.set_layout(1);
+                Options::get(&main).set_layout(1);
+                Start::get(&main).set_open(false);
+                let window = main.window();
+                window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+                window.set_size(LogicalSize::new(width, 300.0));
+                Art::get(&main).set_scale(scale_factor);
+                let talk = Talk::get(&main);
+                talk.set_id("c1".into());
+                talk.set_page("talk".into());
+                talk.set_joined(true);
+
+                let call = Call::get(&main);
+                call.set_now(ModelRc::new(VecModel::from(vec![CallItem {
+                    chat: "c1".into(),
+                    stage: "on".into(),
+                    offer: "watching".into(),
+                    ..CallItem::default()
+                }])));
+                call.set_view("inline".into());
+                call.set_shape(shape);
+                let drawn = Rc::new(RefCell::new(Vec::new()));
+                let sizes = Rc::clone(&drawn);
+                call.on_picture(move |_, width| {
+                    let image = screen.draw(usize::try_from(width).unwrap());
+                    sizes.borrow_mut().push((width, image.size().height));
+                    image
+                });
+                main.show().unwrap();
+                update_timers_and_animations();
+                // The renderer panics if an image has more than 32,767 rows.
+                window.take_snapshot().unwrap();
+                main.hide().unwrap();
+
+                let wide = (TILE.0.min(TILE.1 * shape) * scale_factor).round() as i32;
+                let rows = from.1.max((TILE.1 * scale_factor).ceil() as u32);
+                let drawn = drawn.borrow();
+                assert!(!drawn.is_empty(), "the tile shows the picture");
+                assert!(
+                    drawn.iter().all(|&(w, high)| w == wide && high <= rows),
+                    "{from:?} at {scale_factor}: {drawn:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn full_screen_returns_to_the_view_it_came_from() {
         for view in [View::Inline, View::Apart] {
             let full = view.turn("full");

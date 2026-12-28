@@ -34,12 +34,55 @@ mod windows;
 #[cfg(windows)]
 use windows::Capture;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Selection {
     Pending,
     Ready,
     Canceled,
     Failed,
+}
+
+#[cfg(any(test, windows))]
+impl Selection {
+    /// State after the capture has ended. A share or source that closes also
+    /// interrupts pending system calls, so their errors are not a failure.
+    fn ended(failed: bool, closed: bool) -> Self {
+        if failed && !closed {
+            Self::Failed
+        } else {
+            Self::Canceled
+        }
+    }
+}
+
+/// How waiting for a system operation ended.
+#[cfg(any(test, windows))]
+#[derive(Debug, Eq, PartialEq)]
+enum Wait {
+    Done,
+    /// Nobody needs the result any more. The capture itself still works.
+    Unneeded,
+    Late,
+}
+
+/// The caller cancels an operation that is not done.
+#[cfg(any(test, windows))]
+fn wait<E>(
+    limit: Duration,
+    needed: impl Fn() -> bool,
+    mut pending: impl FnMut() -> Result<bool, E>,
+) -> Result<Wait, E> {
+    let start = Instant::now();
+    while pending()? {
+        if !needed() {
+            return Ok(Wait::Unneeded);
+        }
+        if start.elapsed() > limit {
+            return Ok(Wait::Late);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(Wait::Done)
 }
 
 /// Follows the uplink by the time that whole pictures take.
@@ -429,5 +472,45 @@ mod tests {
         assert_eq!(sent(small / 2, 50, 9), small);
         assert_eq!(sent(small, 50, 3), middle);
         assert!(TARGETS.is_sorted() && large <= MAX_PICTURE);
+    }
+
+    #[test]
+    fn a_viewer_who_leaves_during_a_copy_is_not_a_failure() {
+        const LIMIT: Duration = Duration::from_secs(60);
+        let polls = std::cell::Cell::new(0);
+        let pending = |until| {
+            polls.set(0);
+            let polls = &polls;
+            move || {
+                polls.set(polls.get() + 1);
+                Ok::<_, ()>(polls.get() < until)
+            }
+        };
+        assert_eq!(wait(LIMIT, || true, pending(3)), Ok(Wait::Done));
+        assert_eq!(polls.get(), 3);
+        // The viewer leaves during the third check.
+        let watched = || polls.get() < 3;
+        assert_eq!(wait(LIMIT, watched, pending(9)), Ok(Wait::Unneeded));
+        assert_eq!(polls.get(), 3);
+        // Leaving counts as leaving, even when the limit has passed as well.
+        assert_eq!(
+            wait(Duration::ZERO, || false, pending(9)),
+            Ok(Wait::Unneeded)
+        );
+        // A copy that is ready needs no viewer.
+        assert_eq!(wait(LIMIT, || false, pending(1)), Ok(Wait::Done));
+        assert_eq!(
+            wait(Duration::ZERO, || true, pending(u32::MAX)),
+            Ok(Wait::Late)
+        );
+        assert_eq!(wait(LIMIT, || true, || Err("lost")), Err("lost"));
+    }
+
+    #[test]
+    fn only_an_error_of_an_open_share_is_a_failure() {
+        assert_eq!(Selection::ended(true, false), Selection::Failed);
+        for (failed, closed) in [(true, true), (false, true), (false, false)] {
+            assert_eq!(Selection::ended(failed, closed), Selection::Canceled);
+        }
     }
 }

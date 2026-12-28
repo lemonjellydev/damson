@@ -4,7 +4,7 @@
     unsafe_code,
     reason = "Initialize the window-owned picker and D3D11 device"
 )]
-use super::{MAX_PICTURE, Samples, Selection};
+use super::{MAX_PICTURE, Samples, Selection, Wait, wait};
 use ::windows::{
     Foundation::{PropertyType, PropertyValue, TimeSpan, TypedEventHandler},
     Graphics::{
@@ -41,6 +41,8 @@ use std::time::{Duration, Instant};
 
 const TICK: Duration = Duration::from_millis(10);
 const FRAME_PERIOD: Duration = Duration::from_millis(167);
+/// Limit for one copy or one compression by the system.
+const SYSTEM_WAIT: Duration = Duration::from_secs(2);
 const ASYNC_STARTED: i32 = 0;
 const WIDTH: u32 = 640;
 /// Width and JPEG quality, from the most detail to the smallest result.
@@ -96,15 +98,11 @@ impl Capture {
         let worker = shared.clone();
         thread::Builder::new()
             .spawn(move || {
-                let result = run(&worker, owner);
-                worker.closed.store(true, Ordering::Release);
+                let failed = run(&worker, owner).is_err();
+                let closed = worker.closed.swap(true, Ordering::AcqRel);
                 if let Ok(mut state) = worker.state.lock() {
                     state.image.clear();
-                    state.status = if result.is_err() {
-                        Selection::Failed
-                    } else {
-                        Selection::Canceled
-                    };
+                    state.status = Selection::ended(failed, closed);
                 }
             })
             .ok()?;
@@ -288,7 +286,8 @@ fn stream(
     });
     session.StartCapture()?;
     let mut next = Instant::now();
-    while shared.open() && shared.generation() == Some(generation) {
+    let watched = || shared.open() && shared.generation() == Some(generation);
+    while watched() {
         if Instant::now() < next || !ready.swap(false, Ordering::AcqRel) {
             thread::sleep(TICK);
             continue;
@@ -307,17 +306,17 @@ fn stream(
             continue;
         }
         let copy = SoftwareBitmap::CreateCopyFromSurfaceAsync(&frame.Surface()?)?;
-        let start = Instant::now();
-        while copy.Status()?.0 == ASYNC_STARTED {
-            if !shared.open()
-                || shared.generation() != Some(generation)
-                || start.elapsed() > Duration::from_secs(2)
-            {
-                copy.Cancel()?;
-                frame.Close()?;
+        let copied = wait(SYSTEM_WAIT, watched, || {
+            Ok::<_, Error>(copy.Status()?.0 == ASYNC_STARTED)
+        })?;
+        if copied != Wait::Done {
+            copy.Cancel()?;
+            frame.Close()?;
+            if copied == Wait::Late {
                 return Err(fail());
             }
-            thread::sleep(TICK);
+            // The share stays open for the next viewer.
+            break;
         }
         let bitmap = copy.GetResults()?;
         frame.Close()?;
@@ -383,13 +382,10 @@ fn jpeg(
     transform.SetScaledWidth(w.min(width).min((height * w / h).max(1)))?;
     transform.SetScaledHeight(h.min(height).min((width * h / w).max(1)))?;
     let encode = encoder.FlushAsync()?;
-    let start = Instant::now();
-    while encode.Status()?.0 == ASYNC_STARTED {
-        if !shared.open() || start.elapsed() > Duration::from_secs(2) {
-            encode.Cancel()?;
-            return Err(fail());
-        }
-        thread::sleep(TICK);
+    let pending = || Ok::<_, Error>(encode.Status()?.0 == ASYNC_STARTED);
+    if wait(SYSTEM_WAIT, || shared.open(), pending)? != Wait::Done {
+        encode.Cancel()?;
+        return Err(fail());
     }
     encode.GetResults()?;
     let len = stream.Size()?;
