@@ -44,14 +44,33 @@ fn problem(error: io::Error) -> Problem {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn descriptor_limit(error: &io::Error) -> bool {
+    const ENFILE: i32 = 23;
+    const EMFILE: i32 = 24;
+    matches!(error.raw_os_error(), Some(ENFILE | EMFILE))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn open_directory(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const O_DIRECTORY: i32 = 0x0010_0000;
+    const O_NOFOLLOW: i32 = 0x0100;
+    File::options()
+        .read(true)
+        .custom_flags(O_DIRECTORY | O_NOFOLLOW)
+        .open(path)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn same_file(file: &File, path: &Path) -> bool {
+    Found::file(file).is_ok_and(|found| holds(path, found.id, None))
+}
+
 fn open_problem(error: io::Error) -> Problem {
     #[cfg(target_os = "macos")]
-    {
-        const ENFILE: i32 = 23;
-        const EMFILE: i32 = 24;
-        if matches!(error.raw_os_error(), Some(ENFILE | EMFILE)) {
-            return Problem::DescriptorLimit;
-        }
+    if descriptor_limit(&error) {
+        return Problem::DescriptorLimit;
     }
     problem(error)
 }
@@ -98,16 +117,7 @@ impl Saving {
         // Reserve the directory handle before accepting data. Publication
         // must be able to sync the directory even if no more files can open.
         #[cfg(target_os = "macos")]
-        let directory = {
-            use std::os::unix::fs::OpenOptionsExt;
-            const O_DIRECTORY: i32 = 0x0010_0000;
-            const O_NOFOLLOW: i32 = 0x0100;
-            File::options()
-                .read(true)
-                .custom_flags(O_DIRECTORY | O_NOFOLLOW)
-                .open(&folder)
-                .map_err(open_problem)?
-        };
+        let directory = open_directory(&folder).map_err(open_problem)?;
         let random = u128::from_be_bytes(random);
         let scratch = Scratch::create(folder.join(format!("damson-{random:032x}.part")))?;
         Ok(Self {

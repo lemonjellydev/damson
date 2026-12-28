@@ -102,6 +102,31 @@ pub(super) fn read(
     Ok(Zeroizing::new(value.to_vec()))
 }
 
+pub(super) struct Sealed {
+    nonce: Nonce,
+    data: Zeroizing<Vec<u8>>,
+    tag: aws_lc_rs::aead::Tag,
+}
+
+/// Seal once before waiting for a writable destination.
+pub(super) fn seal(key: &Secret, context: &[u8], mut data: Zeroizing<Vec<u8>>) -> Result<Sealed> {
+    let cipher =
+        RandomizedNonceKey::new(&AES_256_GCM_SIV, &key[..]).map_err(|_| KeysUnavailable)?;
+    let (nonce, tag) = cipher
+        .seal_in_place_separate_tag(Aad::from(context), &mut data)
+        .map_err(|_| KeysUnavailable)?;
+    Ok(Sealed { nonce, data, tag })
+}
+
+impl Sealed {
+    pub(super) fn write_to(self, mut file: &fs::File) -> io::Result<()> {
+        file.write_all(self.nonce.as_ref())?;
+        file.write_all(&self.data)?;
+        file.write_all(self.tag.as_ref())?;
+        file.sync_all()
+    }
+}
+
 pub(super) fn write(
     path: &Path,
     key: &Secret,
@@ -116,15 +141,11 @@ pub(super) fn replace(
     path: &Path,
     key: &Secret,
     context: &[u8],
-    mut data: Zeroizing<Vec<u8>>,
+    data: Zeroizing<Vec<u8>>,
     replaced: &mut bool,
 ) -> Result<()> {
     *replaced = false;
-    let cipher =
-        RandomizedNonceKey::new(&AES_256_GCM_SIV, &key[..]).map_err(|_| KeysUnavailable)?;
-    let (nonce, tag) = cipher
-        .seal_in_place_separate_tag(Aad::from(context), &mut data)
-        .map_err(|_| KeysUnavailable)?;
+    let sealed = seal(key, context, data)?;
     let parent = path.parent().ok_or(StorageUnavailable)?;
     let tmp = parent.join(format!(".{}.tmp", hex(&random::<16>()?)));
     let mut opts = OpenOptions::new();
@@ -133,12 +154,9 @@ pub(super) fn replace(
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts.create_new(true).write(true).open(&tmp).map_err(disk)?;
+    let file = opts.create_new(true).write(true).open(&tmp).map_err(disk)?;
     let result = (|| {
-        file.write_all(nonce.as_ref())?;
-        file.write_all(&data)?;
-        file.write_all(tag.as_ref())?;
-        file.sync_all()?;
+        sealed.write_to(&file)?;
         drop(file);
         #[cfg(windows)]
         {

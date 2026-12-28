@@ -21,6 +21,7 @@ use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 const IDLE: Duration = Duration::from_secs(60);
+const FILE_DRAIN: Duration = Duration::from_secs(5);
 const REPORT: Duration = Duration::from_millis(250);
 const RESPONSE: Duration = Duration::from_secs(3);
 const OFFER_LIMIT: usize = 8;
@@ -910,7 +911,7 @@ impl Worker<'_> {
         }
         // A verified publication already in progress may still succeed.
         // Leave an unresolved attempt unconfirmed if the disk stops responding.
-        let until = Instant::now() + Duration::from_secs(5);
+        let until = Instant::now() + FILE_DRAIN;
         while self.poll_files() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
         }

@@ -228,6 +228,8 @@ impl Receive {
         if data.len() as u64 != self.size {
             return Err(FileProblem::Preview);
         }
+        #[cfg(target_os = "macos")]
+        let started = Instant::now();
         let picture = (self.decoder)(self.kind, &data)?;
         let extent = (picture.width, picture.height);
         drop(picture);
@@ -235,9 +237,85 @@ impl Receive {
         if path.try_exists().map_err(|_| FileProblem::Write)? {
             return Err(FileProblem::Write);
         }
+        #[cfg(target_os = "macos")]
+        {
+            let sealed = vault::seal(&self.storage.key, &binding, data).map_err(disk)?;
+            // Leave time for the sync and history commit during shutdown.
+            // A slow decode consumes the same budget as opening the file.
+            let last_open = started + super::FILE_DRAIN - Duration::from_millis(250);
+            let deadline = (Instant::now() + Duration::from_secs(3)).min(last_open);
+            retain(&path, sealed, deadline)?;
+        }
+        #[cfg(not(target_os = "macos"))]
         vault::write(&path, &self.storage.key, &binding, data).map_err(disk)?;
         Ok(extent)
     }
+}
+
+/// Only the media writer waits. Keep the encrypted bytes off disk until
+/// both the temporary file and the directory can be opened.
+#[cfg(target_os = "macos")]
+fn retain(path: &Path, sealed: vault::Sealed, deadline: Instant) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let folder = path.parent().ok_or(FileProblem::Write)?;
+    let temp = folder.join(format!(
+        ".{}.tmp",
+        vault::hex(&vault::random::<16>().map_err(disk)?)
+    ));
+    let original = folder.symlink_metadata().map_err(|_| FileProblem::Write)?;
+    let same = |meta: &fs::Metadata| {
+        meta.is_dir()
+            && meta.mode() & 0o077 == 0
+            && (meta.dev(), meta.ino()) == (original.dev(), original.ino())
+    };
+    let unchanged = || folder.symlink_metadata().is_ok_and(|meta| same(&meta));
+    let open = || {
+        let directory = super::save::open_directory(folder)?;
+        if !directory.metadata().is_ok_and(|meta| same(&meta)) || !unchanged() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        let file = fs::File::options()
+            .write(true)
+            .mode(0o600)
+            .create_new(true)
+            .open(&temp)?;
+        Ok((directory, file))
+    };
+    let (directory, file) = loop {
+        match open() {
+            Ok(pair) => break pair,
+            Err(error) if super::save::descriptor_limit(&error) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(FileProblem::Write);
+                }
+                std::thread::sleep(left.min(Duration::from_millis(100)));
+                if Instant::now() >= deadline {
+                    return Err(FileProblem::Write);
+                }
+            }
+            Err(error) => return Err(disk(vault::disk(error))),
+        }
+    };
+    let current = || unchanged() && super::save::same_file(&file, &temp);
+    if !current() {
+        return Err(FileProblem::Write);
+    }
+    let written = sealed.write_to(&file);
+    if !current() {
+        return Err(FileProblem::Write);
+    }
+    // Never replace a copy created while the writer was waiting.
+    let published = written.and_then(|()| fs::hard_link(&temp, path));
+    fs::remove_file(&temp).map_err(|_| FileProblem::Write)?;
+    published
+        .and_then(|()| directory.sync_all())
+        .map_err(|err| disk(vault::disk(err)))?;
+    if !unchanged() || !super::save::same_file(&file, path) {
+        return Err(FileProblem::Write);
+    }
+    Ok(())
 }
 
 impl Storage {
@@ -398,6 +476,41 @@ mod tests {
         let path = std::env::temp_dir().join(vault::hex(&vault::random::<16>().unwrap()));
         vault::private_directory(&path, true).unwrap();
         path.canonicalize().unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn retaining_a_second_copy_never_overwrites_the_first() {
+        let dir = folder();
+        let key = Secret::new(vault::random().unwrap());
+        let path = dir.join("copy");
+        let encode =
+            |bytes: &[u8]| vault::seal(&key, b"photo", Zeroizing::new(bytes.to_vec())).unwrap();
+        retain(&path, encode(b"first"), Instant::now()).unwrap();
+        let original = fs::read(&path).unwrap();
+        let result = retain(&path, encode(b"second"), Instant::now());
+        assert_eq!(result, Err(FileProblem::Write));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(
+            &vault::read(&path, &key, b"photo", 128).unwrap()[..],
+            b"first"
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn retention_requires_a_private_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = folder();
+        let key = Secret::new(vault::random().unwrap());
+        let data = vault::seal(&key, b"photo", Zeroizing::new(b"first".to_vec())).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o750)).unwrap();
+        let result = retain(&dir.join("copy"), data, Instant::now());
+        assert_eq!(result, Err(FileProblem::Write));
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]
