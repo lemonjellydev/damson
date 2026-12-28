@@ -119,6 +119,9 @@ mod local {
 }
 
 #[cfg(windows)]
+mod pipe_security;
+
+#[cfg(windows)]
 mod local {
     use super::*;
     use std::io::{Read, Write};
@@ -133,11 +136,12 @@ mod local {
         format!(r"\\.\pipe\damson-{}", vault::hex(bytes))
     }
 
-    fn pipe(name: &str, first: bool) -> io::Result<NamedPipeServer> {
-        ServerOptions::new()
+    pub(super) fn pipe(name: &str, first: bool) -> io::Result<NamedPipeServer> {
+        let mut options = ServerOptions::new();
+        options
             .first_pipe_instance(first)
-            .reject_remote_clients(true)
-            .create(name)
+            .reject_remote_clients(true);
+        pipe_security::create(&options, name)
     }
 
     pub(super) fn remove(dir: &Path) {
@@ -164,7 +168,9 @@ mod local {
     pub(super) async fn connect(dir: &Path) -> io::Result<Client> {
         let mut bytes = [0; 16];
         crate::runtime::win32::read_file(&dir.join("endpoint"))?.read_exact(&mut bytes)?;
-        ClientOptions::new().open(name(&bytes))
+        let client = ClientOptions::new().open(name(&bytes))?;
+        pipe_security::verify_owner(&client)?;
+        Ok(client)
     }
 }
 
@@ -177,26 +183,41 @@ pub(crate) struct Instance {
 
 impl Instance {
     pub(crate) fn claim() -> io::Result<Option<Self>> {
-        let dir = directory(true)?;
-        let owner = if managed() {
-            let Some(lock) = reserve(&dir)? else {
-                return Ok(None);
-            };
-            if occupied(&dir)? {
-                return Ok(None);
+        Self::claim_at(directory(true)?, managed())
+    }
+
+    fn claim_at(dir: PathBuf, managed: bool) -> io::Result<Option<Self>> {
+        // Status briefly takes the registration lock exclusively, and stop
+        // checks the listener lock. Neither probe owns a running window.
+        for attempt in 0..=10 {
+            if attempt != 0 {
+                std::thread::sleep(Duration::from_millis(10));
             }
-            Some(lock)
-        } else {
-            None
-        };
-        let window = registration(&dir)?;
-        window.try_lock_shared().map_err(io::Error::from)?;
-        Ok(Some(Self {
-            runtime: None,
-            dir,
-            _owner: owner,
-            _window: window,
-        }))
+            let owner = if managed {
+                let Some(lock) = reserve(&dir)? else {
+                    continue;
+                };
+                if occupied(&dir)? {
+                    continue;
+                }
+                Some(lock)
+            } else {
+                None
+            };
+            let window = registration(&dir)?;
+            match window.try_lock_shared() {
+                Ok(()) => {}
+                Err(fs::TryLockError::WouldBlock) => continue,
+                Err(fs::TryLockError::Error(error)) => return Err(error),
+            }
+            return Ok(Some(Self {
+                runtime: None,
+                dir,
+                _owner: owner,
+                _window: window,
+            }));
+        }
+        Ok(None)
     }
 
     pub(crate) fn listen(&mut self, core: &Handle) -> io::Result<()> {
@@ -215,7 +236,16 @@ impl Instance {
         let authority = core.authority.clone();
         pool.spawn(async move {
             let slots = Arc::new(tokio::sync::Semaphore::new(8));
-            while let Ok(stream) = listener.accept().await {
+            loop {
+                // A temporary resource shortage must not disable the listener
+                // until the user restarts the entire desktop.
+                let stream = match listener.accept().await {
+                    Ok(stream) => stream,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                };
                 let Ok(slot) = slots.clone().try_acquire_owned() else {
                     continue;
                 };
@@ -485,6 +515,35 @@ mod tests {
             });
         local::remove(&dir);
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn managed_start_retries_short_status_and_stop_locks() {
+        let dir = std::env::temp_dir().join(vault::hex(&vault::random::<16>().unwrap()));
+        vault::private_directory(&dir, true).unwrap();
+        for status in [true, false] {
+            let probe = if status {
+                let file = registration(&dir).unwrap();
+                file.try_lock().unwrap();
+                file
+            } else {
+                reserve(&dir).unwrap().unwrap()
+            };
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                drop(probe);
+            });
+            let window = Instance::claim_at(dir.clone(), true).unwrap();
+            release.join().unwrap();
+            assert!(window.is_some());
+            assert!(listener_running(&dir).unwrap());
+            assert!(occupied(&dir).unwrap());
+            drop(window);
+        }
+        let other = Instance::claim_at(dir.clone(), false).unwrap().unwrap();
+        assert!(Instance::claim_at(dir.clone(), true).unwrap().is_none());
+        drop(other);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

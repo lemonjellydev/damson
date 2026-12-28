@@ -15,6 +15,8 @@ use tokio::sync::oneshot;
 
 const LINK_TIME: Duration = Duration::from_secs(60);
 const APPROVAL_TIME: Duration = Duration::from_secs(40);
+const AFTER_APPROVAL: Duration = Duration::from_secs(2);
+const AFTER_DISMISSAL: Duration = Duration::from_secs(10);
 const TEXT_LIMIT: usize = 2048;
 const SEND_LIMIT: usize = 5;
 
@@ -176,8 +178,22 @@ impl Access {
     fn cancel(&mut self) {
         self.policy = Arc::new(());
         if let Some(p) = self.pending.take() {
-            p.request.answer(Reply::Denied);
+            self.decline(p);
         }
+    }
+
+    fn decline(&mut self, pending: Pending) {
+        // Start the delay when the card disappears, even after a timeout.
+        self.next_prompt = Some(Instant::now() + AFTER_DISMISSAL);
+        pending.request.answer(Reply::Denied);
+    }
+
+    fn expire_pending(&mut self) -> bool {
+        if self.pending.as_ref().is_some_and(|p| !p.request.live()) {
+            self.cancel();
+            return true;
+        }
+        false
     }
 
     fn clear(&mut self) {
@@ -324,8 +340,7 @@ impl Worker<'_> {
             self.agent_state();
             return Duration::MAX;
         }
-        if a.pending.as_ref().is_some_and(|p| !p.request.live()) {
-            a.cancel();
+        if a.expire_pending() {
             self.agent_state();
         }
         // Only a connected Hub needs a disconnect check while the profile is idle.
@@ -376,12 +391,11 @@ impl Worker<'_> {
                 let Some(p) = a.pending.take_if(|p| p.prompt.request == request) else {
                     return;
                 };
-                self.access.next_prompt =
-                    Some(Instant::now() + Duration::from_secs(if allow { 2 } else { 10 }));
-                if allow {
+                if allow && p.request.live() {
+                    a.next_prompt = Some(Instant::now() + AFTER_APPROVAL);
                     self.complete_agent(p, AgentPermission::Ask);
                 } else {
-                    p.request.answer(Reply::Denied);
+                    a.decline(p);
                 }
             }
             _ => return,
@@ -478,7 +492,6 @@ impl Worker<'_> {
             if self.access.next_prompt.is_some_and(|t| t > now) {
                 return false;
             }
-            self.access.next_prompt = Some(now + Duration::from_secs(2));
             self.access.pending = Some(p);
         } else {
             self.complete_agent(p, permission);
@@ -547,7 +560,43 @@ impl Worker<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::suitable;
+    use super::*;
+
+    #[test]
+    fn unanswered_prompt_delays_the_next_request_from_expiry() {
+        let connection = Arc::new(());
+        let authority = Arc::new(());
+        let (mut request, mut reply) = Request::new(
+            &connection,
+            Arc::downgrade(&authority),
+            Tool::Message {
+                handle: "1".repeat(24),
+                action: AgentAction::Send,
+                text: "Hello".into(),
+            },
+        );
+        let now = Instant::now();
+        Arc::get_mut(&mut request.0).unwrap().until = now;
+        let mut access = Access {
+            pending: Some(Pending {
+                request,
+                row: None,
+                prompt: AgentPrompt {
+                    request: 1,
+                    chat: ChatId(0),
+                    action: AgentAction::Send,
+                    text: "Hello".into(),
+                },
+            }),
+            ..Access::default()
+        };
+        assert!(access.expire_pending());
+        assert!(matches!(reply.try_recv(), Ok(Reply::Denied)));
+        let next = access.next_prompt.unwrap();
+        assert!(next >= now + Duration::from_secs(10));
+        assert!(!access.expire_pending());
+        assert_eq!(access.next_prompt, Some(next));
+    }
 
     #[test]
     fn a_prompt_shows_everything_an_agent_would_read() {
