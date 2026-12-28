@@ -119,6 +119,8 @@ is unavailable, the recipient can still save the file.
 
 ## Desktop routing
 
+To volunteer server capacity, see [Run a volunteer relay](relay/operator/README.md).
+
 Keep the default build local. A routed build supplies a trusted relay
 table and Mainline bootstrap nodes in [the routing module](desktop/src/runtime/routing/mod.rs).
 Use public IPv4 addresses for bootstrap nodes. A local or reserved address

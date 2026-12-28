@@ -3,11 +3,6 @@
 Damson is a desktop messenger. The prototype lets profiles on one computer
 exchange encrypted messages and files and make voice calls without a hosted account.
 
-## Relay status
-
-The default build has no public relays or discovery nodes configured.
-It connects profiles on one computer without contacting the public network.
-
 ## Desktop app
 
 Build and run the [desktop app](desktop/src/main.rs) with

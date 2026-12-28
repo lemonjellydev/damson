@@ -1,0 +1,17 @@
+enable_relay = true
+enable_quic_addr_discovery = true
+enable_metrics = false
+http_bind_addr = "127.0.0.1:8080"
+relay_urls = ["https://relay.example.org/"]
+min_protocol_version = "iroh-relay-v3"
+
+[tls]
+cert_mode = "Manual"
+manual_cert_path = "tls/fullchain.pem"
+manual_key_path = "tls/key.pem"
+https_bind_addr = "0.0.0.0:8443"
+quic_bind_addr = "0.0.0.0:7842"
+
+[limits.client.rx]
+bytes_per_second = 2097152
+max_burst_bytes = 4194304
