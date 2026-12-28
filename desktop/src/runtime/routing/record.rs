@@ -525,21 +525,49 @@ impl Journal for Ledger {
 }
 
 use super::schedule::{Schedule, Ticket};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
+
+const PROOFS_PER_PROFILE: usize = 8;
+// Keep room for a different operator, even if the primary relay stalls.
+const PROOFS_PER_OPERATOR: usize = PROOFS_PER_PROFILE - 2;
+
+pub struct Proofs {
+    total: Semaphore,
+    operators: [Semaphore; IDS.len()],
+}
+
+impl Default for Proofs {
+    fn default() -> Self {
+        Self {
+            total: Semaphore::new(PROOFS_PER_PROFILE),
+            operators: IDS.map(|_| Semaphore::new(PROOFS_PER_OPERATOR)),
+        }
+    }
+}
+
+impl Proofs {
+    pub(super) fn acquire(&self, number: u8) -> Option<[SemaphorePermit<'_>; 2]> {
+        let i = IDS.iter().position(|&id| id == number)?;
+        let operator = self.operators[i].try_acquire().ok()?;
+        let total = self.total.try_acquire().ok()?;
+        Some([operator, total])
+    }
+}
+
 struct Shared {
     client: Client,
     activity: Arc<Schedule>,
 }
 pub struct Pool {
     active: std::sync::Weak<Shared>,
-    pub proofs: Arc<Semaphore>,
+    pub proofs: Arc<Proofs>,
     activity: Arc<Schedule>,
 }
 impl Default for Pool {
     fn default() -> Self {
         Self {
             active: std::sync::Weak::new(),
-            proofs: Arc::new(Semaphore::new(8)),
+            proofs: Arc::default(),
             activity: Arc::new(Schedule::default()),
         }
     }
@@ -668,6 +696,24 @@ pub(in crate::runtime) fn install_at(p: &Opened, f: &Friend, now: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_operator_cannot_exhaust_reconnect_capacity() {
+        let pool = Pool::default();
+        let other = pool.proofs.clone();
+        let take = |n| pool.proofs.acquire(n);
+        assert!(take(0).is_none());
+        for primary in IDS {
+            let backup = *IDS.iter().find(|&&n| n != primary).unwrap();
+            let mut active: Vec<_> = (0..6).map(|_| take(primary).unwrap()).collect();
+            assert!(other.acquire(primary).is_none());
+            active.push(take(backup).unwrap());
+            active.push(take(backup).unwrap());
+            assert!(IDS.into_iter().all(|n| take(n).is_none()));
+            active.clear();
+            assert!(take(primary).is_some());
+        }
+    }
 
     #[test]
     fn listener_renewal_respects_record_age_and_lookup_period_on_both_clocks() {

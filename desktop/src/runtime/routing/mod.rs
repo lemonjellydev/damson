@@ -128,7 +128,7 @@ pub(crate) fn step<T, E>(r: Result<T, E>, label: &'static str) -> Res<T> {
     r.map_err(|_| label)
 }
 pub(crate) struct Credentials {
-    pub(crate) proofs: Arc<tokio::sync::Semaphore>,
+    pub(crate) proofs: Arc<record::Proofs>,
     pub(super) direct: direct::Policy,
     pub(crate) lease: record::Lease,
     pub(crate) identity: damson_transport::Identity,
@@ -327,7 +327,7 @@ fn auth(
     let approved = f.bond == Some(crate::link::Bond::Friend);
     let global = p.proofs.clone();
     move || {
-        let proof = global.try_acquire().map_err(|_| abort())?;
+        let proof = global.acquire(route.number).ok_or_else(abort)?;
         let cancel = attempt.clone();
         let _permit = lease
             .enter(Box::new(move || cancel.retire()))
