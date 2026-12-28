@@ -55,10 +55,17 @@ fn a_silent_requester_cannot_hold_up_the_profile() {
         assert_eq!(mic.heard(&block), Callback::Complete);
         w.poll();
         assert!(w.pump_audio());
-        assert!(matches!(
-            other.next_event(until(), &mut store),
-            Ok(Event::Call(CallEvent::Playback(id,b))) if id==token && *b==block
-        ));
+        // Service the peer's pulse timer while the request is pending.
+        // Control packets cannot extend the wait for this block.
+        let deadline = until();
+        assert!(other.expire_call(deadline).unwrap().is_none());
+        loop {
+            match other.next_event(deadline, &mut store).unwrap() {
+                Event::Call(CallEvent::Pulse(id, _)) if id == token => continue,
+                Event::Call(CallEvent::Playback(id, b)) if id == token && *b == block => break,
+                _ => panic!("unexpected event during approval"),
+            }
+        }
         thread::sleep(Duration::from_millis(20));
     }
     assert!(started.elapsed() < Duration::from_secs(2));

@@ -58,7 +58,13 @@ pub(super) fn answer_call(
         other.next_event(until(), store),
         Ok(Event::Call(CallEvent::Connected(id))) if id == token
     ));
+    // Each end sends a pulse as soon as it is connected.
     wait(|| w.receive(0));
+    wait(|| w.receive(0));
+    assert!(matches!(
+        other.next_event(until(), store),
+        Ok(Event::Call(CallEvent::Pulse(id, _))) if id == token
+    ));
     (token, call)
 }
 

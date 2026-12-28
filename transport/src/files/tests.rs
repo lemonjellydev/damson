@@ -28,7 +28,15 @@ fn call(a: &mut Session, b: &mut Session) -> (CallId, CallId) {
     b.answer(y, deadline()).unwrap();
     assert_eq!(listen(a), V::Connected(x));
     assert_eq!(listen(b), V::Connected(y));
+    first_pulse(a);
+    first_pulse(b);
     (x, y)
+}
+/// With timed audio, both ends send one as soon as they are connected.
+fn first_pulse(session: &mut Session) {
+    if session.timed_audio() {
+        assert!(matches!(listen(session), V::Pulse(..)));
+    }
 }
 
 fn upload_with_two_chunks_in_flight(a: &mut Session, b: &mut Session) -> io::Result<FileId> {
@@ -163,7 +171,9 @@ fn voice_both_must_consent_before_any_samples() {
     assert_eq!(listen(&mut a), V::Connected(x));
     assert!(a.voice(x, sound(4), deadline()).unwrap());
     assert_eq!(listen(&mut b), V::Connected(y));
+    first_pulse(&mut b);
     assert_eq!(listen(&mut b), V::Playback(y, sound(4)));
+    first_pulse(&mut a);
     assert!(b.voice(y, sound(-7), deadline()).unwrap());
     assert_eq!(listen(&mut a), V::Playback(x, sound(-7)));
 }
@@ -252,8 +262,9 @@ fn voice_unexpected_media_or_sequence_closes_only_the_bad_session() {
         a.write(
             Frame::Call {
                 id: 2,
-                packet: Voice::Audio {
-                    sequence: u32::from(!before),
+                packet: Voice::Timed {
+                    elapsed_ms: 0,
+                    track: damson_core::voice::Track::Voice(u32::from(!before)),
                     samples: sound(1),
                 },
             },
@@ -267,6 +278,53 @@ fn voice_unexpected_media_or_sequence_closes_only_the_bad_session() {
         ));
         assert!(b.ring(deadline()).is_err());
         assert!(store.received.is_none() && !store.confirmed);
+    }
+}
+
+#[test]
+fn voice_uses_the_negotiated_format_in_both_directions() {
+    use crate::tls::Protocol;
+    for version in [
+        Protocol::Basic,
+        Protocol::Routing,
+        Protocol::Screen,
+        Protocol::Timed,
+    ] {
+        let (mut a, mut b) = sessions().unwrap();
+        for session in [&mut a, &mut b] {
+            let link = session.link.as_mut().unwrap();
+            assert!(link.protocol == Protocol::Timed);
+            link.protocol = version;
+        }
+        let (mine, theirs) = call(&mut a, &mut b);
+        assert!(a.voice(mine, sound(1), deadline()).unwrap());
+        assert_eq!(listen(&mut b), V::Playback(theirs, sound(1)));
+        assert!(b.voice(theirs, sound(2), deadline()).unwrap());
+        assert_eq!(listen(&mut a), V::Playback(mine, sound(2)));
+        let wrong = if version == Protocol::Timed {
+            Voice::Audio {
+                sequence: 1,
+                samples: sound(3),
+            }
+        } else {
+            Voice::Timed {
+                elapsed_ms: 5,
+                track: damson_core::voice::Track::Voice(1),
+                samples: sound(3),
+            }
+        };
+        a.write(
+            Frame::Call {
+                id: 2,
+                packet: wrong,
+            },
+            deadline(),
+        )
+        .unwrap();
+        assert!(matches!(
+            b.next_event(deadline(), &mut Messages::default()),
+            Err(crate::ReceiveError::Closed(io::ErrorKind::InvalidData))
+        ));
     }
 }
 

@@ -476,6 +476,12 @@ fn screen_requires_a_live_viewer_and_does_not_consume_text_receipts() -> io::Res
     b.answer(theirs, soon())?;
     assert!(next(&mut a) == Event::Call(CallEvent::Connected(mine)));
     assert!(next(&mut b) == Event::Call(CallEvent::Connected(theirs)));
+    // With timed audio, both ends send a pulse as soon as they are connected.
+    for session in [&mut a, &mut b] {
+        assert!(
+            !session.timed_audio() || matches!(next(session), Event::Call(CallEvent::Pulse(..)))
+        );
+    }
     assert!(a.screen(mine, offer(), soon())?);
     assert!(next(&mut b) == Event::Call(CallEvent::Screen(theirs, offer())));
     assert!(a.picture(mine, view, picture()).is_err());
@@ -550,6 +556,11 @@ fn a_file_and_a_picture_take_turns_during_a_call() -> io::Result<()> {
     b.answer(theirs, soon())?;
     let (connected, _) = (next(&mut a), next(&mut b));
     assert!(connected == Event::Call(CallEvent::Connected(mine)));
+    for session in [&mut a, &mut b] {
+        assert!(
+            !session.timed_audio() || matches!(next(session), Event::Call(CallEvent::Pulse(..)))
+        );
+    }
     let (share, audio) = (1, false);
     let view = View { share, watch: 1 };
     assert!(a.screen(mine, Offer { share, audio }, soon())?);

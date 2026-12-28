@@ -154,6 +154,10 @@ impl Sharing {
         })
     }
 
+    pub(super) fn admit_playback(&mut self, now: Instant) -> bool {
+        self.remote.sound.take(now, FRAME, BURST)
+    }
+
     fn collect(
         &mut self,
         view: View,
@@ -217,7 +221,8 @@ impl Sharing {
                 if !source.matches(view) || !source.audio {
                     return Err(invalid());
                 }
-                return Ok(source.sound.take(now, FRAME, BURST));
+                // Incoming sound is charged only if it can still be played.
+                return Ok(!sending || source.sound.take(now, FRAME, BURST));
             }
             Next(view) => {
                 // The viewer confirms every piece before asking for more.
@@ -328,9 +333,12 @@ impl Call {
 impl Session {
     /// This capability is negotiated only inside the confirmed profile channel.
     pub fn supports_screen(&self) -> bool {
-        self.link
-            .as_ref()
-            .is_some_and(|link| link.protocol == crate::tls::Protocol::Screen)
+        self.link.as_ref().is_some_and(|link| {
+            matches!(
+                link.protocol,
+                crate::tls::Protocol::Screen | crate::tls::Protocol::Timed
+            )
+        })
     }
 
     fn shared(&mut self, id: CallId) -> io::Result<(u128, &mut Sharing)> {
@@ -346,14 +354,32 @@ impl Session {
     /// watch later. Discard a sound block and supply fresh input. Stop, Leave
     /// and Next are never limited. Use `picture` for pictures.
     pub fn screen(&mut self, id: CallId, packet: Screen, until: Instant) -> io::Result<bool> {
-        let (wire, sharing) = self.shared(id)?;
-        if !sharing
-            .apply(&packet, Instant::now(), true)
+        if !self.supports_screen() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let timed = self.timed_audio();
+        let now = Instant::now();
+        let call = self.calls()?.active(id)?;
+        let wire = call.wire;
+        if !call
+            .sharing(now)?
+            .apply(&packet, now, true)
             .map_err(|_| denied())?
         {
             return Ok(false);
         }
-        self.voice_packet(wire, Packet::Screen(packet), until)?;
+        let packet = match packet {
+            Screen::Sound(view, samples) => {
+                let Some(audio) =
+                    call.audio_packet(super::Track::Screen(view), samples, now, timed)
+                else {
+                    return Ok(false);
+                };
+                audio
+            }
+            packet => Packet::Screen(packet),
+        };
+        self.voice_packet(wire, packet, until)?;
         Ok(true)
     }
 
@@ -422,6 +448,65 @@ mod tests {
         state
     }
 
+    #[test]
+    fn timed_sound_requires_a_live_view_and_does_not_delay_stop() {
+        use crate::voice::{CallEvent, Calls, Track};
+        let now = Instant::now();
+        let mut calls = Calls::new(crate::Role::Client);
+        let (wire, id) = calls.begin(now).unwrap();
+        calls.receive(wire, Packet::Answer, now).unwrap();
+        calls.active(id).unwrap().sharing = watching(now);
+        calls
+            .receive(
+                wire,
+                Packet::TimedPulse {
+                    elapsed_ms: 0,
+                    heard_ms: 0,
+                    pause: false,
+                    paused: false,
+                },
+                now,
+            )
+            .unwrap();
+        let audio = |elapsed_ms| Packet::Timed {
+            elapsed_ms,
+            track: Track::Screen(V),
+            samples: Box::new([1; damson_core::voice::SAMPLES]),
+        };
+        let at = now + Duration::from_secs(2);
+        // Old sound must leave room for the fresh blocks in the same burst.
+        for n in 1..=30 {
+            assert!(matches!(
+                calls.receive(wire, audio(20 * n), at),
+                Ok((CallEvent::Ignored, None))
+            ));
+        }
+        assert!(matches!(
+            calls.receive(wire, audio(1990), at),
+            Ok((CallEvent::Screen(_, Sound(..)), None))
+        ));
+        // The live burst still has the same limit as voice.
+        for n in 1..=20 {
+            let (event, _) = calls.receive(wire, audio(1990), at).unwrap();
+            assert_eq!(matches!(event, CallEvent::Screen(_, Sound(..))), n < 20);
+        }
+        let stop = Packet::Screen(Stop { share: 1 });
+        assert!(matches!(
+            calls.receive(wire, stop, at),
+            Ok((CallEvent::Screen(_, Stop { .. }), None))
+        ));
+        // A block for the previous view can already be in flight.
+        assert!(matches!(
+            calls.receive(wire, audio(2000), at),
+            Ok((CallEvent::Ignored, None))
+        ));
+        let ungranted = Packet::Timed {
+            elapsed_ms: 2000,
+            track: Track::Screen(View { share: 1, watch: 2 }),
+            samples: Box::new([1; damson_core::voice::SAMPLES]),
+        };
+        assert!(calls.receive(wire, ungranted, at).is_err());
+    }
     #[test]
     fn new_source_and_new_view_each_require_fresh_consent() {
         let now = Instant::now();

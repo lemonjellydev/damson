@@ -1145,7 +1145,12 @@ fn a_live_call_needs_an_answer_and_hangup_keeps_the_chat() {
     assert!(
         matches!(other.next_event(until(),&mut store),Ok(Event::Call(CallEvent::Connected(i))) if i==id)
     );
+    // Each end sends a pulse as soon as it is connected.
     receive(&mut worker);
+    receive(&mut worker);
+    assert!(
+        matches!(other.next_event(until(),&mut store),Ok(Event::Call(CallEvent::Pulse(i,_))) if i==id)
+    );
     let mut mic = Microphone::new(pair.out.audio.clone(), call).unwrap();
     let samples = [71; damson_core::voice::SAMPLES];
     assert_eq!(mic.heard(&samples), Callback::Complete);

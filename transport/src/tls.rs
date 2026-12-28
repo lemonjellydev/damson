@@ -344,6 +344,7 @@ pub(super) enum Protocol {
     Basic,
     Routing,
     Screen,
+    Timed,
 }
 
 pub(super) struct Link {

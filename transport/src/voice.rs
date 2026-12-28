@@ -1,18 +1,21 @@
 //! A call belongs only to its authenticated connection. No invitation, sample
 //! or call state goes to disk or to an offline retry queue.
 mod screen;
+mod timing;
 use super::{Frame, Role, Session};
 use damson_core::voice::screen::{Screen, View};
-use damson_core::voice::{Packet, Samples};
+use damson_core::voice::{Packet, Samples, Track};
 pub use screen::PICTURE_INTERVAL;
 use screen::Update;
 use std::io;
 use std::time::{Duration, Instant};
+use timing::Timing;
 const LIVE_WAIT: Duration = Duration::from_secs(30);
 // The recipient's ring begins after transmission. Allow the answer and
 // the following start to travel without extending the local answer button.
 const TRAVEL: Duration = Duration::from_secs(5);
-const REFRESH: Duration = Duration::from_secs(1);
+const REFRESH: Duration = Duration::from_millis(250);
+const LEGACY_REFRESH: Duration = Duration::from_secs(1);
 pub const SILENCE_LIMIT: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -116,19 +119,97 @@ mod tests {
         assert!(v.active(id).is_err());
     }
     #[test]
+    fn discarded_audio_still_checks_sequence_and_permission() {
+        let mut calls = Calls::new(Role::Client);
+        let start = Instant::now();
+        let (wire, id) = calls.begin(start).unwrap();
+        calls.receive(wire, Packet::Answer, start).unwrap();
+        let ms = Duration::from_millis;
+        let block = |elapsed_ms, track| Packet::Timed {
+            elapsed_ms,
+            track,
+            samples: Box::new([1; damson_core::voice::SAMPLES]),
+        };
+        calls
+            .receive(
+                wire,
+                Packet::TimedPulse {
+                    elapsed_ms: 0,
+                    heard_ms: 0,
+                    pause: false,
+                    paused: false,
+                },
+                start,
+            )
+            .unwrap();
+        let now = start + ms(3450);
+        for n in 0..100 {
+            let p = block(20 * n as u64, Track::Voice(n));
+            assert!(matches!(
+                calls.receive(wire, p, now),
+                Ok((CallEvent::Ignored, None))
+            ));
+        }
+        let stale = block(2000, Track::Voice(101));
+        assert!(calls.receive(wire, stale, now).is_err());
+        let forbidden = block(2000, Track::Screen(View { share: 1, watch: 1 }));
+        assert!(calls.receive(wire, forbidden, now).is_err());
+        let fresh = block(3430, Track::Voice(100));
+        assert!(matches!(
+            calls.receive(wire, fresh, now),
+            Ok((CallEvent::Playback(..), None))
+        ));
+        let call = calls.active(id).unwrap();
+        assert_eq!(call.deadline, start + SILENCE_LIMIT);
+        let expired = block(6000, Track::Voice(101));
+        assert!(matches!(
+            calls.receive(wire, expired, start + SILENCE_LIMIT),
+            Ok((CallEvent::Ignored, None))
+        ));
+    }
+    #[test]
+    fn first_pulse_can_take_a_full_round_trip() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut call = Call::new(1, Phase::Answering, start).unwrap();
+        call.activate(start);
+        for n in 1..=4 {
+            call.timing.pulse(start + ms(n * 250));
+            assert!(call.can_send_audio(start + ms(n * 250), true));
+        }
+        assert!(call.can_send_audio(start + ms(1499), false));
+        assert!(!call.can_send_audio(start + ms(1500), false));
+        assert!(!call.can_send_audio(start + ms(1500), true));
+
+        let mut calls = Calls::new(Role::Client);
+        let (wire, id) = calls.begin(start).unwrap();
+        calls.receive(wire, Packet::Answer, start).unwrap();
+        calls.active(id).unwrap().timing.pulse(start + ms(250));
+        let peer = Packet::TimedPulse {
+            elapsed_ms: 750,
+            heard_ms: 250,
+            pause: false,
+            paused: false,
+        };
+        calls.receive(wire, peer, start + ms(1050)).unwrap();
+        let call = calls.active(id).unwrap();
+        assert!(call.can_send_audio(start + ms(1549), true));
+        assert!(!call.can_send_audio(start + ms(1550), true));
+    }
+    #[test]
     fn incoming_burst_is_bounded_and_new_media_recovers() {
         let now = Instant::now();
         let mut c = Call::new(1, Phase::Active, now).unwrap();
         let samples = || Box::new([0; damson_core::voice::SAMPLES]);
         for n in 0..22 {
-            let event = c.audio(n, samples(), now).unwrap();
+            let event = c.audio(n, samples(), now, false).unwrap();
             assert_eq!(matches!(event, CallEvent::Playback(..)), n < 20);
         }
         assert!(matches!(
-            c.audio(22, samples(), now + FRAME),
+            c.audio(22, samples(), now + FRAME, false),
             Ok(CallEvent::Playback(..))
         ));
-        assert!(c.audio(22, samples(), now + FRAME).is_err());
+        assert!(c.audio(22, samples(), now + FRAME, false).is_err());
     }
 }
 impl CallId {
@@ -196,6 +277,7 @@ struct Call {
     refresh: Instant,
     settings: Controls,
     sharing: screen::Sharing,
+    timing: Timing,
     sent: u32,
     received: u32,
     credit: Duration,
@@ -220,6 +302,7 @@ impl Call {
             refresh: now + REFRESH,
             settings: Controls::default(),
             sharing: screen::Sharing::default(),
+            timing: Timing::new(now),
             sent: 0,
             received: 0,
             credit: BURST,
@@ -229,12 +312,57 @@ impl Call {
     fn close(&mut self) {
         self.closing = true;
     }
+    fn answer(&mut self, now: Instant) {
+        self.phase = Phase::Answering;
+        self.deadline = now + 2 * TRAVEL;
+        // Include any delay to `Start` when measuring the age of the first
+        // pulse and the speech queued behind it.
+        self.timing = Timing::new(now);
+    }
     fn activate(&mut self, now: Instant) {
+        self.timing.connected(now);
         self.phase = Phase::Active;
         self.deadline = now + SILENCE_LIMIT;
         self.refresh = now + REFRESH;
     }
-    fn audio(&mut self, sequence: u32, samples: Samples, now: Instant) -> io::Result<CallEvent> {
+    // Bound the speech queued ahead of control packets while the return
+    // path is down. Pulses and hangup remain available throughout recovery.
+    fn can_send_audio(&self, now: Instant, timed: bool) -> bool {
+        let remaining = self.deadline.saturating_duration_since(now);
+        if !timed {
+            return remaining > SILENCE_LIMIT - (LEGACY_REFRESH + REFRESH * 2);
+        }
+        remaining > SILENCE_LIMIT - self.timing.grace() && !self.timing.paused(now)
+    }
+    fn audio_packet(
+        &mut self,
+        track: Track,
+        samples: Samples,
+        now: Instant,
+        timed: bool,
+    ) -> Option<Packet> {
+        if !self.can_send_audio(now, timed) {
+            return None;
+        }
+        if timed {
+            return Some(Packet::Timed {
+                elapsed_ms: self.timing.stamp(now),
+                track,
+                samples,
+            });
+        }
+        Some(match track {
+            Track::Voice(sequence) => Packet::Audio { sequence, samples },
+            Track::Screen(view) => Packet::Screen(Screen::Sound(view, samples)),
+        })
+    }
+    fn audio(
+        &mut self,
+        sequence: u32,
+        samples: Samples,
+        now: Instant,
+        late: bool,
+    ) -> io::Result<CallEvent> {
         if self.phase != Phase::Active || sequence != self.received {
             return Err(invalid());
         }
@@ -244,7 +372,12 @@ impl Call {
             .saturating_add(now.saturating_duration_since(self.last))
             .min(BURST);
         self.last = now;
-        if self.closing || self.settings.deafened() || self.credit < FRAME {
+        if self.closing
+            || now >= self.deadline
+            || late
+            || self.settings.deafened()
+            || self.credit < FRAME
+        {
             return Ok(CallEvent::Ignored);
         }
         self.credit -= FRAME;
@@ -373,6 +506,37 @@ impl Calls {
             .find(|s| s.as_ref().is_some_and(|c| c.wire == wire))
             .ok_or_else(invalid)?;
         let c = slot.as_mut().unwrap();
+        // Keep the normal sequence, consent and rate checks even when
+        // samples arrived too late for playback.
+        let mut answer = false;
+        let (packet, late) = match packet {
+            P::TimedPulse {
+                elapsed_ms,
+                heard_ms,
+                pause,
+                paused,
+            } => {
+                answer = c
+                    .timing
+                    .feedback(elapsed_ms, heard_ms, pause, paused, now)?;
+                (P::Pulse, false)
+            }
+            P::Timed {
+                elapsed_ms,
+                track,
+                samples,
+            } => {
+                let late = c.timing.late(elapsed_ms, now)?;
+                let packet = match track {
+                    Track::Voice(sequence) => P::Audio { sequence, samples },
+                    Track::Screen(view) => {
+                        P::Screen(damson_core::voice::screen::Screen::Sound(view, samples))
+                    }
+                };
+                (packet, late)
+            }
+            packet => (packet, false),
+        };
         let event = match packet {
             P::NoAnswer if c.phase != Phase::Offering => return Err(invalid()),
             P::End | P::NoAnswer => {
@@ -400,6 +564,7 @@ impl Calls {
                     c.close();
                     (NoAnswer(c.token), Some(P::End))
                 } else {
+                    c.timing = Timing::new(now);
                     c.activate(now);
                     (Connected(c.token), Some(P::Start))
                 }
@@ -419,12 +584,13 @@ impl Calls {
             P::Pulse if c.phase == Phase::Active => {
                 if !c.closing && now < c.deadline {
                     c.deadline = now + SILENCE_LIMIT;
-                    (Pulse(c.token, c.deadline), None)
+                    let reply = answer.then(|| c.timing.pulse(now));
+                    (Pulse(c.token, c.deadline), reply)
                 } else {
                     (Ignored, None)
                 }
             }
-            P::Audio { sequence, samples } => (c.audio(sequence, samples, now)?, None),
+            P::Audio { sequence, samples } => (c.audio(sequence, samples, now, late)?, None),
             P::Screen(_) if c.phase == Phase::Active && (c.closing || now >= c.deadline) => {
                 (Ignored, None)
             }
@@ -433,7 +599,11 @@ impl Calls {
                 let got = |view| Some(P::Screen(S::Got(view)));
                 match c.sharing.receive(packet, now)? {
                     Update::Ignored => (Ignored, None),
-                    Update::Control(S::Sound(..)) if c.settings.deafened() => (Ignored, None),
+                    Update::Control(S::Sound(..))
+                        if late || c.settings.deafened() || !c.sharing.admit_playback(now) =>
+                    {
+                        (Ignored, None)
+                    }
                     Update::Control(packet) => (Screen(c.token, packet), None),
                     Update::Piece(view) => (Ignored, got(view)),
                     Update::Picture(view, bytes) => (Picture(c.token, view, bytes), got(view)),
@@ -465,18 +635,39 @@ impl Session {
     fn voice_packet(&mut self, id: u128, packet: Packet, until: Instant) -> io::Result<()> {
         self.write(Frame::Call { id, packet }, self.pending.limit(until))
     }
+    pub(super) fn timed_audio(&self) -> bool {
+        self.link
+            .as_ref()
+            .is_some_and(|link| link.protocol == crate::tls::Protocol::Timed)
+    }
     pub(super) fn receive_voice(
         &mut self,
         id: u128,
         packet: Packet,
         until: Instant,
     ) -> io::Result<CallEvent> {
-        if matches!(packet, Packet::Screen(_)) && !self.supports_screen() {
-            return Err(invalid());
+        match &packet {
+            Packet::Timed { .. } | Packet::TimedPulse { .. } if !self.timed_audio() => {
+                return Err(invalid());
+            }
+            Packet::Pulse | Packet::Audio { .. } | Packet::Screen(Screen::Sound(..))
+                if self.timed_audio() =>
+            {
+                return Err(invalid());
+            }
+            Packet::Screen(_) if !self.supports_screen() => return Err(invalid()),
+            _ => {}
         }
         let (event, response) = self.calls()?.receive(id, packet, Instant::now())?;
         if let Some(reply) = response {
             self.voice_packet(id, reply, until)?;
+        }
+        // Send the calibration pulse before the first audio block.
+        if let CallEvent::Connected(token) = event
+            && self.timed_audio()
+        {
+            let pulse = self.calls()?.active(token)?.timing.pulse(Instant::now());
+            self.voice_packet(id, pulse, until)?;
         }
         Ok(event)
     }
@@ -487,11 +678,11 @@ impl Session {
     }
     pub fn answer(&mut self, id: CallId, until: Instant) -> io::Result<()> {
         let c = self.calls()?.active(id)?;
-        if c.phase != Phase::Ringing || Instant::now() >= c.deadline {
+        let now = Instant::now();
+        if c.phase != Phase::Ringing || now >= c.deadline {
             return Err(denied());
         }
-        c.phase = Phase::Answering;
-        c.deadline = Instant::now() + 2 * TRAVEL;
+        c.answer(now);
         let wire = c.wire;
         self.voice_packet(wire, Packet::Answer, until)
     }
@@ -505,6 +696,7 @@ impl Session {
         Ok(&mut self.calls()?.active(id)?.settings)
     }
     pub fn voice(&mut self, id: CallId, samples: Samples, until: Instant) -> io::Result<bool> {
+        let timed = self.timed_audio();
         let c = self.calls()?.active(id)?;
         if c.phase != Phase::Active {
             return Err(denied());
@@ -512,14 +704,19 @@ impl Session {
         if c.settings.muted() {
             return Ok(false);
         }
-        let sequence = c.sent;
+        let Some(packet) = c.audio_packet(Track::Voice(c.sent), samples, Instant::now(), timed)
+        else {
+            return Ok(false);
+        };
         c.sent = c.sent.checked_add(1).ok_or_else(denied)?;
         let wire = c.wire;
-        self.voice_packet(wire, Packet::Audio { sequence, samples }, until)?;
+        self.voice_packet(wire, packet, until)?;
         Ok(true)
     }
     pub fn expire_call(&mut self, until: Instant) -> io::Result<Option<CallId>> {
         let now = Instant::now();
+        let timed = self.timed_audio();
+        let interval = if timed { REFRESH } else { LEGACY_REFRESH };
         if self.calls.is_none() {
             return Ok(None);
         }
@@ -545,8 +742,13 @@ impl Session {
             return Ok(Some(id));
         }
         if c.phase == Phase::Active && now >= c.refresh {
-            c.refresh = now + REFRESH;
-            self.voice_packet(wire, Packet::Pulse, until)?;
+            c.refresh = now + interval;
+            let pulse = if timed {
+                c.timing.pulse(now)
+            } else {
+                Packet::Pulse
+            };
+            self.voice_packet(wire, pulse, until)?;
         }
         Ok(None)
     }
