@@ -43,20 +43,25 @@ impl Attempts {
             return Admission::Deny;
         }
         let mut free = BURST;
+        let mut next = None;
         for &(_, at) in self.starts.iter().rev() {
             if now.saturating_duration_since(at) >= Duration::from_secs(1) {
                 break;
             }
+            let expires = at + Duration::from_secs(1);
             free -= 1;
             if free == 0 {
-                return Admission::Retry(at + Duration::from_secs(1));
+                return Admission::Retry(expires);
             }
+            next = Some(expires);
         }
         // Each earlier waiter has first claim on one opening. Charge only
         // actual starts, since delayed workers may wake in the same interval.
         let ahead = self.waiting.iter().take_while(|&&id| id != peer).count();
         if ahead >= free {
-            return Admission::Wait;
+            // Earlier waiters own the current openings. Another start
+            // may expire before the next cancellation check.
+            return Admission::Wait(next);
         }
         self.starts.push_back((peer, now));
         Admission::Allow
@@ -67,7 +72,7 @@ impl Attempts {
 enum Admission {
     Allow,
     Retry(Instant),
-    Wait,
+    Wait(Option<Instant>),
     Deny,
 }
 
@@ -105,7 +110,7 @@ fn reserve(queue: &Mutex<Attempts>, peer: PeerId, lease: &Lease, limit: Instant)
         let wake = match attempts.admit(peer, now) {
             Admission::Allow => break true,
             Admission::Retry(at) if at < until => at,
-            Admission::Wait => until,
+            Admission::Wait(next) => next.unwrap_or(until).min(until),
             _ => break false,
         };
         drop(attempts);
@@ -192,12 +197,38 @@ mod tests {
             attempts.admit(first, start + Duration::from_millis(100)),
             Admission::Retry(next)
         );
-        assert_eq!(attempts.admit(second, next), Admission::Wait);
+        let later = next + Duration::from_millis(1);
+        assert_eq!(attempts.admit(second, next), Admission::Wait(Some(later)));
         assert_eq!(attempts.admit(first, next), Admission::Allow);
         attempts.waiting.pop_front();
-        let later = next + Duration::from_millis(1);
-        assert_eq!(attempts.admit(PeerId(12), later), Admission::Wait);
+        assert_eq!(
+            attempts.admit(PeerId(12), later),
+            Admission::Wait(Some(later + Duration::from_millis(1)))
+        );
         assert_eq!(attempts.admit(second, later), Admission::Allow);
+    }
+
+    #[test]
+    fn queued_checks_can_start_before_an_earlier_worker_wakes() {
+        let start = Instant::now();
+        let mut attempts = Attempts::default();
+        for id in 0..BURST {
+            let at = start + Duration::from_millis(id as u64);
+            assert_eq!(attempts.admit(PeerId(id as u128), at), Admission::Allow);
+        }
+        let first = PeerId(10);
+        let second = PeerId(11);
+        attempts.waiting.extend([first, second]);
+        let now = start + Duration::from_secs(1);
+        let next = now + Duration::from_millis(1);
+        assert_eq!(attempts.admit(second, now), Admission::Wait(Some(next)));
+        assert_eq!(attempts.admit(second, next), Admission::Allow);
+        attempts.waiting.pop_back();
+        assert_eq!(attempts.admit(first, next), Admission::Allow);
+        assert_eq!(
+            attempts.admit(PeerId(12), next),
+            Admission::Retry(next + Duration::from_millis(1))
+        );
     }
 
     #[test]
