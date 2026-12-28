@@ -260,7 +260,11 @@ impl Worker<'_> {
 
     fn queued_message(&mut self, i: usize, ticket: Ticket) {
         let t = &mut self.talks[i];
-        t.saved = Some(ticket);
+        // Ticket zero belongs to the Hub. Its writes must not acknowledge
+        // or invalidate a concurrent edit in the user's composer.
+        if ticket != Ticket(0) {
+            t.saved = Some(ticket);
+        }
         // A new send can shorten a background retry without reordering an
         // active lookup or resetting the separate receipt deadline.
         if self.online && t.route_backoff {
@@ -272,41 +276,69 @@ impl Worker<'_> {
     }
 
     pub(super) fn send(&mut self, chat: ChatId, ticket: Ticket, text: String) {
+        self.submit_text(chat, ticket, text, || true);
+    }
+
+    /// Only a committed local enqueue returns true. The recipient's receipt
+    /// is handled separately, even if a session is already connected.
+    pub(super) fn submit_text(
+        &mut self,
+        chat: ChatId,
+        ticket: Ticket,
+        text: String,
+        allowed: impl FnOnce() -> bool,
+    ) -> bool {
         let i = chat.0 as usize;
-        let refuse = |why| self.out.emit(Tell::Refused { chat, ticket, why });
+        let refuse = |why| {
+            if ticket != Ticket(0) {
+                self.out.emit(Tell::Refused { chat, ticket, why });
+            }
+        };
         if self.talks[i].checking.is_some() {
             refuse(Problem::StorageBusy);
-            return;
+            return false;
         }
         if let Some(why) = self.talks[i].queue.problem() {
             refuse(why);
-            return;
+            return false;
         }
-        self.talks[i].saved = None;
+        if ticket != Ticket(0) {
+            self.talks[i].saved = None;
+        }
         let friend = self.profile.friend(chat);
         // A new pairing cannot authorize messages queued for the previous one.
         let stranded = self.talks[i].session.is_none() && self.talks[i].route.needs_pairing();
         if friend.bond != Some(Bond::Friend) || stranded {
             refuse(Problem::NotConnected);
-            return;
+            return false;
         }
         let Ok(random) = super::vault::random() else {
             refuse(Problem::KeysUnavailable);
-            return;
+            return false;
         };
         let key = MessageKey {
             recipient: friend.peer,
             message: u128::from_be_bytes(random),
         };
         let route = friend.route.clone();
-        match self.profile.history.enqueue(key, &text, &route) {
+        let result = if ticket == Ticket(0) {
+            self.profile
+                .history
+                .enqueue_if_authorized(key, &text, &route, allowed)
+        } else {
+            self.profile.history.enqueue(key, &text, &route)
+        };
+        match result {
             Ok(true) => {
                 self.queued_message(i, ticket);
-                self.out.emit(Tell::Saved { chat, ticket });
+                if ticket != Ticket(0) {
+                    self.out.emit(Tell::Saved { chat, ticket });
+                }
                 self.reload_queue(i);
                 if !self.dispatch(i) || self.talks[i].sending != Some(key) {
                     self.refresh(chat, Key::Outgoing(key), false);
                 }
+                return true;
             }
             Ok(false) => refuse(Problem::DamagedRecord),
             Err(Error::OutboxFull) => refuse(Problem::OutboxFull),
@@ -316,12 +348,15 @@ impl Worker<'_> {
                 Problem::TooLong
             }),
             Err(e) => {
-                self.out.emit(Tell::Checking { chat, ticket });
+                if ticket != Ticket(0) {
+                    self.out.emit(Tell::Checking { chat, ticket });
+                }
                 self.talks[i].checking =
                     Some(Check::new(Key::Outgoing(key), ticket, text, problem(e)));
                 self.recheck(chat);
             }
         }
+        false
     }
 
     pub(super) fn reload_queue(&mut self, i: usize) {
@@ -498,16 +533,20 @@ impl Worker<'_> {
                 self.reload_queue(i);
                 self.show(chat, pos, entry, false);
                 self.queued_message(i, ticket);
-                self.out.emit(Tell::Saved { chat, ticket });
+                if ticket != Ticket(0) {
+                    self.out.emit(Tell::Saved { chat, ticket });
+                }
                 self.settle_draft(chat, check.draft, true);
                 return;
             }
             Ok(None) => {
-                self.out.emit(Tell::Refused {
-                    chat,
-                    ticket,
-                    why: check.why,
-                });
+                if ticket != Ticket(0) {
+                    self.out.emit(Tell::Refused {
+                        chat,
+                        ticket,
+                        why: check.why,
+                    });
+                }
                 self.settle_draft(chat, check.draft, false);
                 return;
             }

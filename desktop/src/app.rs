@@ -4,6 +4,7 @@
 //! share the same drafts. Deferred actions capture the originating chat ID
 //! because the selection can change before a callback runs.
 
+use crate::agents;
 use crate::calls::Stage;
 use crate::choose;
 use crate::dock::Rect;
@@ -11,8 +12,9 @@ use crate::hotkeys::{self, Hold, Hotkeys};
 use crate::keys::{Action, Chord, Editor, GLOBAL, Keys, LOCAL, Press, Refusal};
 use crate::link::ManageProblem::DurabilityUnknown;
 use crate::link::{
-    Answered, Ask, Bond, CallEnd, ChatId, CodeProblem, Device, FileAnswer, FileProblem, Layout,
-    Management, OfferId, Profile, ProfileId, RequestId, RequestMatch, RowId, Tell,
+    AgentCommand, Answered, Ask, Bond, CallEnd, ChatId, CodeProblem, Device, FileAnswer,
+    FileProblem, Layout, Management, OfferId, Profile, ProfileId, RequestId, RequestMatch, RowId,
+    Tell,
 };
 use crate::media::Need;
 use crate::runtime::{self, Handle};
@@ -21,9 +23,9 @@ use crate::talks::{Change, Compared, Finding, Inviting, Joining, Talks, too_long
 use crate::view::TalkKey;
 use crate::windows::{Drag, Place, Which, center, show_scale};
 use crate::{
-    Bell, Call, CallItem, ChatItem, ChatWindow, Invite, Line, Lookup, MainWindow, Menu, Mine,
-    Options, Person, ProfileItem, Question, ScreenWindow, ShortcutItem, Shortcuts, Skin, Start,
-    Talk, Tip, clock, view,
+    AgentChat, AgentRequest, Bell, Call, CallItem, ChatItem, ChatWindow, Invite, Line, Lookup,
+    MainWindow, Menu, Mine, Options, Person, ProfileItem, Question, ScreenWindow, ShortcutItem,
+    Shortcuts, Skin, Start, Talk, Tip, clock, view,
 };
 use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::keyboard::ModifiersState;
@@ -52,8 +54,8 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const PAUSE: Duration = Duration::from_millis(250);
 
 /// Ignore clicks carried over from the previous view when answering calls,
-/// responding to requests or redialing.
-const SETTLE: Duration = Duration::from_millis(700);
+/// friend requests and agent requests, or redialing.
+pub const SETTLE: Duration = Duration::from_millis(700);
 
 /// Retain the remote hangup status briefly after a call ends.
 const GOODBYE: Duration = Duration::from_secs(4);
@@ -136,6 +138,13 @@ fn update_rows(rows: &VecModel<ChatItem>, new: Vec<ChatItem>) {
     }
 }
 
+/// Action behind a confirmation dialog.
+pub enum Pending {
+    Quit,
+    Manage(ChatId, Management),
+    Agent(AgentCommand),
+}
+
 pub struct App {
     pub main: MainWindow,
     pub chat: ChatWindow,
@@ -170,8 +179,8 @@ pub struct App {
     pub listed: Option<ChatId>,
     /// Contact and host window of the open profile card.
     pub looking: Option<(ChatId, Which)>,
-    /// Pending confirmation bound to its originating window, contact and operation.
-    asked: Option<(Which, ChatId, Management)>,
+    /// Pending confirmation bound to its originating window and operation.
+    asked: Option<(Which, Pending)>,
     find: String,
     /// Search generation used to discard superseded timer callbacks.
     typed: u64,
@@ -198,6 +207,10 @@ pub struct App {
     talk_timer: slint::Timer,
     /// Keybinding rows grouped into General and Calls.
     pub shortcuts: [Rc<VecModel<ShortcutItem>>; 2],
+    /// Friends on the settings page with the access of agents.
+    pub agent_chats: Rc<VecModel<AgentChat>>,
+    /// Shared model with at most one request of an agent.
+    pub agent_requests: Rc<VecModel<AgentRequest>>,
     /// Releasing the pointer here docks the detached chat.
     pub snapped: bool,
     newest: i32,
@@ -263,6 +276,8 @@ impl App {
             talk: Hold::Up,
             talk_timer: slint::Timer::default(),
             shortcuts: Default::default(),
+            agent_chats: Rc::default(),
+            agent_requests: Rc::default(),
             snapped: false,
             newest: 0,
             grown: 0,
@@ -323,6 +338,8 @@ impl App {
             && !self.broken
         {
             self.core.audio.stop_if_needed(&ask);
+            // A revocation applies to agents even while it waits in this queue.
+            self.core.authority.hold(&ask);
             self.asks.push_back(ask);
             // A nonempty queue already has a retry scheduled.
             if self.asks.len() == 1 {
@@ -380,6 +397,7 @@ impl App {
         self.show_call();
         self.show_invite();
         self.show_found();
+        self.show_agents();
         self.question(
             "Damson has to be restarted",
             "It stopped working. Saved messages are safe. Copy the text you haven't sent before \
@@ -388,16 +406,19 @@ impl App {
         );
     }
 
-    /// Show a prompt in the main window. Any nonempty `action` exposes the quit path in
-    /// `confirm` because `say` clears the pending contact action. Leave it empty for notices.
+    /// Show a prompt in the main window. A nonempty `action` quits Damson.
+    /// Leave it empty for notices.
     fn question(&mut self, headline: &str, text: &str, action: &str) {
         self.say(Which::Main, headline, text, action);
+        if !action.is_empty() {
+            self.asked = Some((Which::Main, Pending::Quit));
+        }
         self.main.window().set_minimized(false);
     }
 
     /// Invalidate the previous contact action before reusing its confirmation dialog.
     fn say(&mut self, window: Which, headline: &str, text: &str, action: &str) {
-        if let Some((there, ..)) = self.asked.take() {
+        if let Some((there, _)) = self.asked.take() {
             self.question_in(there).set_open(false);
         }
         let question = self.question_in(window);
@@ -416,10 +437,39 @@ impl App {
     }
 
     pub fn confirm(&mut self, window: Which) {
-        match self.asked.take_if(|(there, ..)| *there == window) {
-            Some((_, chat, change)) => self.manage(chat, change),
-            None if window == Which::Main => self.finish(),
+        match self.asked.take_if(|(there, _)| *there == window) {
+            Some((_, Pending::Manage(chat, change))) => self.manage(chat, change),
+            Some((_, Pending::Agent(command))) => {
+                if crate::agents::unambiguous(&self.talks, &command) {
+                    self.ask(Ask::Agent(command));
+                }
+            }
+            Some((_, Pending::Quit)) => self.finish(),
+            // The action was withdrawn after the click.
             None => {}
+        }
+    }
+
+    /// Bind an action to the confirmation dialog of `window`.
+    pub fn ask_first(
+        &mut self,
+        window: Which,
+        headline: &str,
+        text: &str,
+        action: &str,
+        then: Pending,
+    ) {
+        self.say(window, headline, text, action);
+        self.asked = Some((window, then));
+    }
+
+    /// Close a question about agents that no longer applies.
+    pub fn withdraw_agent_question(&mut self) {
+        let agents = &self.talks.agents;
+        let over =
+            |p: &Pending| matches!(p, Pending::Agent(command) if !agents.still_open(command));
+        if let Some((there, _)) = self.asked.take_if(|(_, pending)| over(pending)) {
+            self.question_in(there).set_open(false);
         }
     }
 
@@ -484,6 +534,8 @@ impl App {
         self.core.audio.stop_if_needed(&Ask::Shutdown);
         self.set_talk(Hold::Up);
         if self.ending.is_none() {
+            // Once for the command below, like `ask`.
+            self.core.authority.hold(&Ask::Shutdown);
             // Submit pending saves before the shutdown command on the same FIFO queue.
             self.keep_draft();
             self.asks.extend(self.talks.last_settings());
@@ -540,6 +592,9 @@ impl App {
             let ask = self.talks.next_keys();
             self.ask(ask);
             self.show_keys();
+        }
+        if change.agents || change.chats {
+            self.hear_agents();
         }
         if change.media {
             let ask = self.talks.next_media();
@@ -649,6 +704,15 @@ impl App {
         self.talks.me.opened.as_ref().map_or("", |p| &p.name)
     }
 
+    /// Leave a page. Agent Access belongs to Privacy.
+    pub fn go_back(&mut self) {
+        if self.page == Page::Settings && self.options()[0].get_part() == agents::PART {
+            self.choose("part", agents::PRIVACY);
+        } else {
+            self.show_page(Page::Talk);
+        }
+    }
+
     pub fn my_menu(&mut self, what: &str) {
         match what {
             "Online" => self.ask(Ask::GoOnline),
@@ -688,6 +752,7 @@ impl App {
     pub fn focus(&mut self, which: Which, focused: bool) {
         if focused {
             self.focused = Some(which);
+            self.uncover_agents();
         } else if self.focused == Some(which) {
             self.focused = None;
             self.stop_editing();
@@ -748,6 +813,11 @@ impl App {
         self.talks
             .talk(chat)
             .edit(draft.into(), selected, at(cursor));
+        self.keep_soon();
+    }
+
+    /// Store the drafts after a pause in writing.
+    pub fn keep_soon(&mut self) {
         if !self.keeping {
             self.keeping = true;
             later(KEEP, |app| {
@@ -892,8 +962,8 @@ impl App {
     fn ask_about(&mut self, window: Which, id: ChatId, change: Management) {
         let question = self.talks.chat(id).and_then(|c| view::parting(&change, c));
         if let Some((headline, text, action)) = question {
-            self.say(window, &headline, text, action);
-            self.asked = Some((window, id, change));
+            let then = Pending::Manage(id, change);
+            self.ask_first(window, &headline, text, action, then);
         }
     }
 
@@ -937,6 +1007,7 @@ impl App {
     pub fn show_talk(&mut self) {
         self.leave_clip();
         self.show_selected();
+        self.show_agents();
         self.show_call_window();
         let chat = self.current.and_then(|id| self.talks.chat(id)).cloned();
         let connection = self.talks.me.connection;

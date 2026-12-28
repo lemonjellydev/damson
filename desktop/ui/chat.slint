@@ -1,11 +1,12 @@
 // Renders conversation history, transfer actions and the draft editor.
 // Scroll and focus state belong to the window hosting the conversation.
 import { ListView } from "std-widgets.slint";
-import { Art, Bell, Call, Clip, Line, Lookup, Menu, Mine, Person, Question, Shortcuts, Shown, Skin, Talk, Tip } from "shared.slint";
+import { Agents, Art, Bell, Call, Clip, Line, Lookup, Menu, Mine, Person, Question, Shortcuts, Shown, Skin, Talk, Tip } from "shared.slint";
 import { Glyph, GlyphButton, Label, Portrait, TextButton, ThinBar } from "parts.slint";
 import { CallPanel } from "call.slint";
 import { Player, PlayMark } from "player.slint";
 import { Head, Well } from "head.slint";
+import { Suggestion } from "agents.slint";
 import { AddPage, RequestPage, SearchPage, SettingsPage } from "pages.slint";
 
 component Mark inherits Rectangle {
@@ -246,7 +247,10 @@ component ChatPane inherits Rectangle {
     changed closed => { if input.has-focus { input.clear-focus(); input.focus(); } }
     private property <bool> empty: root.closed && Talk.draft == "";
     // Space reserved below the conversation notice.
-    private property <length> rest: root.empty ? 12px : root.foot + 36px;
+    private property <length> rest: (root.empty ? 12px : root.foot + 36px) + root.advice;
+    // In a low window a long text of the user comes before a suggestion.
+    private property <length> spare: root.height - 48px - root.call - root.foot - 36px - (root.notice ? 50px : 0px);
+    private property <length> advice: Agents.draft == "" || root.closed || root.spare < 66px ? 0px : suggestion.height + 8px;
     // Bind menu actions to the original chat and row across selection changes.
     private property <string> aim;
     private property <string> aim-chat;
@@ -388,6 +392,14 @@ component ChatPane inherits Rectangle {
             Label { x: 12px; y: 5px; height: 16px; width: parent.room; text: Talk.problem; font-weight: 700; color: #3a2d08; overflow: elide; }
             Label { x: 12px; y: 21px; height: 15px; width: parent.room; text: Talk.problem-note; color: #3a2d08; overflow: elide; }
             help := TextButton { visible: Talk.problem-action != ""; x: parent.width - self.width - 8px; y: 8px; label: Talk.problem-action; clicked => { Talk.help(Talk.problem-action); } }
+        }
+
+        suggestion := Suggestion {
+            visible: root.advice > 0px;
+            x: 12px; y: parent.height - root.rest + 2px;
+            width: parent.width - 24px;
+            room: root.spare - 30px;
+            taken => { input.focus(); root.to-end(); }
         }
 
         // Move an empty, disabled editor offscreen. Hiding it would drop keyboard

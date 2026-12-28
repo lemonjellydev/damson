@@ -1,6 +1,7 @@
 //! Initializes the Slint event loop and binds the windows to a single profile worker.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod agents;
 mod app;
 mod art;
 mod calls;
@@ -144,7 +145,7 @@ fn connect_talk(talk: Talk, lines: &Rc<VecModel<Line>>) {
         soon(move |app| app.want(&chat, &id, play, width));
     });
     talk.on_looked(|| soon(App::look));
-    talk.on_back(|| soon(|app| app.show_page(Page::Talk)));
+    talk.on_back(|| soon(App::go_back));
     talk.on_help(|what| soon(move |app| app.help(&what)));
     talk.on_do(|what| {
         soon(move |app| {
@@ -179,6 +180,12 @@ macro_rules! connect_band {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mut instance = match runtime::agenthub::Instance::claim() {
+        Ok(None) if runtime::agenthub::managed() => return Ok(()),
+        Ok(instance) => instance,
+        Err(e) if runtime::agenthub::managed() => return Err(e.into()),
+        Err(_) => None,
+    };
     let deployment = routing::DEPLOYMENT;
     let pool = deployment
         .as_ref()
@@ -264,6 +271,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             });
         });
     }
+    agents::connect(&Agents::get(&main), Which::Main);
+    agents::connect(&Agents::get(&chat), Which::Chat);
     for shortcuts in [Shortcuts::get(&main), Shortcuts::get(&chat)] {
         shortcuts.on_change(|id| with_app(|app| app.change_key(id)));
         shortcuts.on_remove(|id| with_app(|app| app.remove_key(id)));
@@ -292,6 +301,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     main.show()?;
     let core = runtime::start(wake, links.clone());
+    if let Some(instance) = &mut instance {
+        instance.listen(&core)?;
+    }
     let app = App::new(main, chat, screen, list, lines, core);
     for talk in app.talks() {
         let previews = Rc::clone(&app.talks.previews);
@@ -327,6 +339,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let [general, calls] = app.shortcuts.each_ref().map(Rc::clone);
         shortcuts.set_general(ModelRc::from(general));
         shortcuts.set_calls(ModelRc::from(calls));
+    }
+    for agents in [Agents::get(&app.main), Agents::get(&app.chat)] {
+        agents.set_chats(ModelRc::from(Rc::clone(&app.agent_chats)));
+        agents.set_requests(ModelRc::from(Rc::clone(&app.agent_requests)));
     }
     APP.set(Some(app));
     with_app(App::listen_to_core);
@@ -364,6 +380,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(windows)]
 fn main() {
     // A GUI launch has no console for a startup or event-loop error.
+    runtime::agenthub::command();
     runtime::prepare_previews();
     let result = std::panic::catch_unwind(run);
     runtime::finish_previews();
@@ -375,6 +392,7 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
+    runtime::agenthub::command();
     if let Err(error) = run() {
         // Startup errors can contain local paths. Restrict detailed diagnostics to debug builds.
         if cfg!(debug_assertions) {

@@ -204,13 +204,37 @@ impl SqliteHistory<EncryptedRecords> {
         text: &str,
         secret: &[u8; 32],
     ) -> Result<bool, Error> {
+        self.enqueue_text(key, text, secret, true, || true)
+    }
+
+    /// Enqueue text independently of the user's draft. Evaluate the authority
+    /// check after all writes, while rollback still covers the entire change.
+    /// The callback must not block or access the database.
+    pub fn enqueue_if_authorized(
+        &mut self,
+        key: MessageKey,
+        text: &str,
+        secret: &[u8; 32],
+        authorized: impl FnOnce() -> bool,
+    ) -> Result<bool, Error> {
+        self.enqueue_text(key, text, secret, false, authorized)
+    }
+
+    fn enqueue_text(
+        &mut self,
+        key: MessageKey,
+        text: &str,
+        secret: &[u8; 32],
+        consume_draft: bool,
+        authorized: impl FnOnce() -> bool,
+    ) -> Result<bool, Error> {
         validate::<()>(text).map_err(|_| Error::InvalidText)?;
         let entry = Entry {
             key: Key::Outgoing(key),
             content: Content::Text(text.to_owned()),
             confirmation: None,
         };
-        let previous = self.insert_with(entry, |tx, p, position| {
+        let previous = self.insert_with(entry, consume_draft, |tx, p, position| {
             ensure_tables(tx)?;
             let tag = p.peer_tag(key.recipient)?;
             let mut queue = p.queue(tx, &tag, secret)?;
@@ -225,7 +249,11 @@ impl SqliteHistory<EncryptedRecords> {
                 return Err(Error::DamagedRecord);
             }
             queue.entries.push((position, key.message));
-            save(tx, &tag, queue.seal(p, &tag)?)
+            save(tx, &tag, queue.seal(p, &tag)?)?;
+            if !authorized() {
+                return Err(Error::Unavailable);
+            }
+            Ok(())
         })?;
         Ok(previous.is_none())
     }

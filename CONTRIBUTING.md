@@ -153,6 +153,10 @@ the same session regains its backup. Then interrupt direct traffic.
 Check that audio resumes in both directions without redialing and that
 each message arrives once.
 
+The [AgentHub integration](desktop/AGENTHUB.md) uses the desktop binary.
+Keep the version, archive names and executable paths in [agenthub.json](agenthub.json)
+consistent with the native packages.
+
 ## Changes
 
 Keep changes focused. Include a regression test for bug fixes and update

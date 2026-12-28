@@ -361,13 +361,13 @@ fn read_book(dir: &Path, id: &Id, key: &Secret) -> Result<Book> {
 }
 
 #[cfg(windows)]
-fn lock(dir: &Path) -> Result<File> {
+pub(super) fn lock(dir: &Path) -> Result<File> {
     private_directory(dir, false)?;
     super::win32::lock(dir)
 }
 
 #[cfg(not(windows))]
-fn lock(dir: &Path) -> Result<File> {
+pub(super) fn lock(dir: &Path) -> Result<File> {
     private_directory(dir, false)?;
     let file = File::open(dir).map_err(disk)?;
     file.try_lock().map_err(|error| match error {
@@ -1113,6 +1113,7 @@ mod tests {
         };
         let mut worker = Worker {
             clips: Default::default(),
+            access: Default::default(),
             media: None,
             incoming_id: 0,
             device_fault: false,
@@ -1422,6 +1423,7 @@ mod tests {
         };
         let mut worker = Worker {
             clips: Default::default(),
+            access: Default::default(),
             media: None,
             incoming_id: 0,
             device_fault: false,
@@ -1566,6 +1568,7 @@ mod tests {
         };
         let mut worker = Worker {
             clips: Default::default(),
+            access: Default::default(),
             media: None,
             incoming_id: 0,
             device_fault: false,
@@ -1744,6 +1747,7 @@ mod tests {
         };
         let mut worker = Worker {
             clips: Default::default(),
+            access: Default::default(),
             media: None,
             incoming_id: 0,
             device_fault: false,
@@ -2023,6 +2027,7 @@ mod tests {
                 };
                 let mut worker = Worker {
                     clips: Default::default(),
+                    access: Default::default(),
                     media: None,
                     incoming_id: 0,
                     device_fault: false,
@@ -2149,6 +2154,7 @@ mod tests {
         };
         let mut worker = Worker {
             clips: Default::default(),
+            access: Default::default(),
             media: None,
             incoming_id: 0,
             device_fault: false,

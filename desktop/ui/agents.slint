@@ -1,0 +1,196 @@
+// Permissions, requests and suggested drafts of agents that use AgentHub.
+import { AgentChat, Agents, Call, Skin, Talk } from "shared.slint";
+import { Label, Portrait, Radio, TextButton, ThinBar } from "parts.slint";
+import { Paragraph, Title } from "head.slint";
+
+// One action with its three permissions.
+component Permission inherits VerticalLayout {
+    in property <AgentChat> chat;
+    in property <int> action;
+    in property <string> name;
+    in property <string> used;
+    in property <int> now;
+    in property <string> note;
+    spacing: 2px;
+    Rectangle {
+        height: 17px;
+        Label { x: 0px; height: 16px; text: root.name; font-weight: 700; }
+        Label { x: parent.width - self.width; height: 16px; text: root.used; font-size: 11px; color: Skin.dim; }
+    }
+    HorizontalLayout {
+        // The three choices just fit beside each other in the smallest window.
+        alignment: start; spacing: root.width < 230px ? 6px : 14px;
+        for permission[i] in (root.chat.ambiguous ? ["Never"] : ["Never", "Ask every time", "Always"]): Radio {
+            label: permission; on: root.now == i;
+            accessible-label: root.name + ": " + permission;
+            clicked => { Agents.set(root.chat.id, root.action, i); }
+        }
+    }
+    if root.note != "": Paragraph { text: root.note; }
+}
+
+// Entry in the Privacy settings while AgentHub manages Damson.
+export component AgentEntry inherits VerticalLayout {
+    spacing: 7px;
+    Title { text: "Agent access"; }
+    Paragraph { text: Agents.linked ? "Connected through AgentHub" : Agents.session != "" ? "An agent wants to connect" : "Not connected"; }
+    HorizontalLayout {
+        alignment: start;
+        TextButton {
+            label: "Manage"; accessible-label: "Manage agent access";
+            on: !Agents.linked && Agents.session != "";
+            clicked => { Agents.settings(); }
+        }
+    }
+}
+
+// Settings page below Privacy.
+export component AgentAccess inherits VerticalLayout {
+    spacing: 7px;
+    if !Agents.linked && Agents.session == "": Paragraph { text: "No agent is connected. When one asks through AgentHub, a code appears here."; }
+    if !Agents.linked && Agents.session != "": Paragraph { text: "Connect only if your agent shows the same code."; color: Skin.text; }
+    if !Agents.linked && Agents.session != "": HorizontalLayout {
+        alignment: start; spacing: 14px;
+        Label { height: 26px; text: Agents.code; font-size: 20px; font-weight: 700; letter-spacing: 2px; }
+        TextButton { label: "Connect"; on: Agents.can-connect; enabled: Agents.can-connect; clicked => { Agents.connect(Agents.session); } }
+    }
+    if !Agents.linked: Paragraph { text: "After that, agents can use only the chats you choose. What they read can reach their provider, and you can't take it back."; }
+    if Agents.linked: Paragraph { text: "All agents on this AgentHub connection share these permissions until you disconnect or quit. Their providers may keep messages they read."; }
+    if Agents.linked: HorizontalLayout { alignment: start; TextButton { label: "Disconnect"; clicked => { Agents.disconnect(); } } }
+    if Agents.linked && Agents.chats.length > 0: Rectangle {
+        height: people.preferred-height + 2px;
+        border-width: 1px; border-color: Skin.line; border-radius: 5px; background: Skin.field;
+        people := VerticalLayout {
+            y: 1px; height: self.preferred-height;
+            for person in Agents.chats: VerticalLayout {
+                Rectangle {
+                    height: 38px;
+                    Portrait { x: 7px; y: 5px; width: 28px; height: 28px; plain: true; initial: person.initial; }
+                    Label { x: 44px; y: 4px; height: 16px; width: change.x - 52px; text: person.name; font-size: 13px; overflow: elide; }
+                    Label { x: 44px; y: 20px; height: 14px; width: change.x - 52px; text: person.summary; font-size: 11px; color: Skin.dim; overflow: elide; }
+                    change := TextButton {
+                        x: parent.width - self.width - 6px; y: 6px;
+                        label: person.open ? "Done" : "Change";
+                        accessible-label: self.label + ": " + person.name;
+                        clicked => { Agents.unfold(person.id); }
+                    }
+                }
+                if person.open: VerticalLayout {
+                    padding-left: 9px; padding-right: 9px; padding-top: 3px; padding-bottom: 10px; spacing: 9px;
+                    if person.ambiguous: Paragraph { text: "Two friends share this name. Set a distinct nickname in the friend's profile before allowing access. You can still revoke permissions here."; }
+                    Permission {
+                        chat: person; action: 0; name: "Read the latest text"; used: person.reads; now: person.read;
+                        note: "Only the newest message, if it is incoming text. Always includes future messages.";
+                    }
+                    Permission { chat: person; action: 1; name: "Suggest a draft"; used: person.drafts; now: person.draft; }
+                    Permission {
+                        chat: person; action: 2; name: "Send a text"; used: person.sends; now: person.send;
+                        note: person.limited ? "Agents sent five texts within a minute, so Damson asks again in every chat. Select Always again after a minute."
+                            : person.send == 2 ? "Five texts within a minute, counted across all chats. After that, Damson asks again." : "";
+                    }
+                    if person.handle != "": Rectangle {
+                        height: 26px;
+                        Label { x: 0px; height: 25px; width: copy.x - 8px; text: "Handle for your agent: " + person.handle; overflow: elide; }
+                        copy := TextButton { x: parent.width - self.width; label: "Copy"; clicked => { copied.text = person.handle; copied.select-all(); copied.copy(); copied.text = ""; } }
+                    }
+                }
+            }
+        }
+    }
+    // Use a hidden text field for native clipboard operations.
+    Rectangle { height: 0px; copied := TextInput { visible: false; width: 1px; height: 1px; } }
+}
+
+// Request that needs an answer. Like an incoming call it never takes the
+// keyboard focus, so typing cannot allow it.
+export component AgentPanel inherits Rectangle {
+    // Center in a window that only holds the list.
+    in property <bool> alone;
+    // First row below the headings.
+    in property <length> top;
+    private property <length> below: root.top + (Call.here && Call.asks ? 102px : 0px);
+    if Agents.here: Rectangle {
+        // A new request replaces the controls so a pending click cannot reach it.
+        for request in Agents.requests: Rectangle {
+            private property <length> head: request.doubt == "" ? 50px : 66px;
+            private property <length> most: max(34px, min(150px, root.height - self.head - 82px));
+            width: min(320px, root.width - 12px);
+            height: self.head + field.height + 46px;
+            x: root.alone ? round((root.width - self.width) / 2px) * 1px : root.width - self.width - 6px;
+            // Leave the title bar usable.
+            y: max(30px, min(root.below, root.height - self.height - 4px));
+            background: Skin.field;
+            border-width: 1px;
+            border-color: Skin.dim;
+            border-radius: 8px;
+            accessible-role: groupbox;
+            accessible-label: request.title + ". " + request.what;
+            // Consume clicks beside the controls.
+            TouchArea { }
+            Portrait { x: 11px; y: 9px; width: 32px; height: 32px; plain: true; initial: request.initial; }
+            Label { x: 52px; y: 8px; width: parent.width - 63px; height: 18px; text: request.title; font-size: 13px; font-weight: 700; overflow: elide; }
+            Label { x: 52px; y: 26px; width: parent.width - 63px; height: 15px; text: request.what; font-size: 11px; color: Skin.dim; overflow: elide; }
+            if request.doubt != "": Label { x: 52px; y: 41px; width: parent.width - 63px; height: 15px; text: request.doubt; font-size: 11px; color: Skin.problem; overflow: elide; }
+            field := Rectangle {
+                x: 11px; y: parent.head; width: parent.width - 22px;
+                height: min(parent.most, whole.preferred-height + 14px);
+                border-radius: 4px; border-width: 1px; border-color: Skin.line; background: Skin.page;
+                clip: true;
+                flick := Flickable {
+                    x: 9px; y: 1px; width: parent.width - 24px; height: parent.height - 2px;
+                    content-width: self.width; content-height: whole.preferred-height + 12px;
+                    interactive: false;
+                    whole := Text { x: 0px; y: 6px; width: parent.width; text: request.text; font-size: 13px; color: Skin.text; wrap: word-wrap; }
+                }
+                ThinBar {
+                    x: parent.width - self.width - 2px; y: 3px; height: parent.height - 6px;
+                    content: flick.content-height; view: flick.height; offset: -flick.content-y;
+                    scroll-to(to) => { flick.content-y = -to; }
+                }
+            }
+            buttons := HorizontalLayout {
+                x: 11px; y: field.y + field.height + 10px; width: self.preferred-width; height: 26px;
+                spacing: 6px;
+                TextButton { label: request.action; on: self.enabled; enabled: Agents.can-answer && request.doubt == ""; clicked => { Agents.answer(request.id, true); } }
+                TextButton { label: "Decline"; enabled: Agents.can-answer; clicked => { Agents.answer(request.id, false); } }
+            }
+            // The rest of a long text must not go unnoticed.
+            if flick.content-height + flick.content-y > flick.height + 2px: Label {
+                x: buttons.x + buttons.width + 10px; y: buttons.y; height: 25px; width: parent.width - self.x - 11px;
+                text: "Scroll down for the rest"; font-size: 11px; color: Skin.dim; overflow: elide;
+            }
+        }
+    }
+}
+
+// Suggestion above the message box of its chat.
+export component Suggestion inherits Rectangle {
+    // Space the conversation can spare.
+    in property <length> room;
+    callback taken();
+    height: 38px + min(max(20px, root.room - 38px), min(66px, whole.preferred-height + 8px));
+    clip: true;
+    border-radius: 5px; border-width: 1px; border-color: Skin.dim.mix(Skin.line, 0.35); background: Skin.field;
+    accessible-role: groupbox;
+    accessible-label: "Draft from an agent";
+    Label {
+        x: 12px; y: 6px; height: 25px; width: tools.x - 20px; font-weight: 700; overflow: elide;
+        text: Talk.draft == "" ? "Draft from an agent" : "Draft from an agent. Empty the message box to use it.";
+    }
+    tools := HorizontalLayout {
+        x: parent.width - self.width - 6px; y: 6px; width: self.preferred-width; height: 26px; spacing: 6px;
+        TextButton { label: "Use"; on: self.enabled; enabled: Talk.draft == "" && Agents.can-use; clicked => { Agents.use(); root.taken(); } }
+        TextButton { label: "Discard"; clicked => { Agents.discard(); } }
+    }
+    flick := Flickable {
+        x: 12px; y: 36px; width: parent.width - 30px; height: parent.height - 40px;
+        content-width: self.width; content-height: whole.preferred-height + 2px;
+        interactive: false;
+        whole := Text { width: parent.width; text: Agents.draft; font-size: 13px; color: Skin.text; wrap: word-wrap; }
+    }
+    ThinBar {
+        x: parent.width - self.width - 3px; y: 36px; height: parent.height - 40px;
+        content: flick.content-height; view: flick.height; offset: -flick.content-y;
+        scroll-to(to) => { flick.content-y = -to; }
+    }
+}

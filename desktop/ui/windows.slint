@@ -2,15 +2,16 @@
 // Both windows consume the same chat and call models.
 import "../fonts/Scada-Regular.ttf";
 import "../fonts/Scada-Bold.ttf";
-import { About, Art, Bell, Call, CallItem, ChatItem, Clip, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, ShortcutItem, Shortcuts, Skin, Start, Talk, Tip, UnfinishedItem } from "shared.slint";
+import { About, AgentChat, AgentRequest, Agents, Art, Bell, Call, CallItem, ChatItem, Clip, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, ShortcutItem, Shortcuts, Skin, Start, Talk, Tip, UnfinishedItem } from "shared.slint";
 import { Band, Field, GlyphButton, Label, MenuLayer, Portrait, ThinBar } from "parts.slint";
 import { BellButton, BellLayer } from "bell.slint";
 import { EndButtons, IncomingCall, ScreenView, SoundButtons } from "call.slint";
+import { AgentPanel } from "agents.slint";
 import { Pane } from "chat.slint";
 import { PersonLayer } from "person.slint";
 import { Parts, StartPage } from "pages.slint";
 
-export { About, Art, Bell, Call, CallItem, ChatItem, Clip, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, ShortcutItem, Shortcuts, Skin, Start, Talk, Tip, UnfinishedItem }
+export { About, AgentChat, AgentRequest, Agents, Art, Bell, Call, CallItem, ChatItem, Clip, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, ShortcutItem, Shortcuts, Skin, Start, Talk, Tip, UnfinishedItem }
 
 component Pick inherits Rectangle {
     in property <ChatItem> item;
@@ -381,6 +382,7 @@ export component MainWindow inherits Window {
     }
     PersonLayer { }
     BellLayer { }
+    AgentPanel { alone: !root.joined; top: !root.joined ? 34px : root.layout == 2 ? 188px : 84px; }
     IncomingCall { alone: !root.joined; top: !root.joined ? 34px : root.layout == 2 ? 188px : 84px; }
     MenuLayer { }
     // Prevent new commands during shutdown.
@@ -433,6 +435,7 @@ export component ChatWindow inherits Window {
         }
     }
     PersonLayer { }
+    AgentPanel { top: 84px; }
     IncomingCall { top: 84px; }
     MenuLayer { }
 }

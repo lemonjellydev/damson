@@ -366,12 +366,13 @@ impl<P: RecordProtection> SqliteHistory<P> {
     }
 
     fn insert_entry(&mut self, entry: Entry) -> Result<Option<Content>, Error> {
-        self.insert_with(entry, |_, _, _| Ok(()))
+        self.insert_with(entry, true, |_, _, _| Ok(()))
     }
 
     fn insert_with(
         &mut self,
         entry: Entry,
+        consume_draft: bool,
         on_insert: impl FnOnce(&rusqlite::Transaction<'_>, &P, i64) -> Result<(), Error>,
     ) -> Result<Option<Content>, Error> {
         let key = entry.key;
@@ -419,9 +420,8 @@ impl<P: RecordProtection> SqliteHistory<P> {
         {
             return Err(Error::InvalidStore);
         }
-        // Only a new outgoing text consumes the draft. Incoming messages,
-        // retries, duplicate keys and rolled back inserts leave it alone.
-        if !file && matches!(key, Key::Outgoing(_)) && drafts_ready(&tx)? {
+        // Only a new outgoing text submitted from the composer consumes its draft.
+        if consume_draft && !file && matches!(key, Key::Outgoing(_)) && drafts_ready(&tx)? {
             tx.execute(
                 "DELETE FROM drafts WHERE peer=?1",
                 [protection.peer_tag(key.peer())?],

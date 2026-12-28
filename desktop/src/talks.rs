@@ -2,6 +2,7 @@
 //! Commands carry tickets so delayed worker responses can be matched to the
 //! original draft, search or request after the user switches conversations.
 
+use crate::agents::Agents;
 use crate::calls::Calls;
 use crate::clips::Clips;
 use crate::keys::Keys;
@@ -525,6 +526,7 @@ pub struct Talks {
     pub look: Setting<Appearance>,
     pub keys: Setting<Keys>,
     pub media: Setting<MediaSettings>,
+    pub agents: Agents,
     /// Shared with the rows, which read their pixels while they are drawn.
     pub previews: Rc<RefCell<Previews>>,
     pub status: Status,
@@ -567,6 +569,8 @@ pub struct Change {
     pub keys: bool,
     /// Download and playback settings or their save result changed.
     pub media: bool,
+    /// Agent session, permissions, request or draft changed.
+    pub agents: bool,
     /// The decoder answered, so the next picture can be requested.
     pub pictures: bool,
     /// The watched screen sent a picture, and whether it can be drawn.
@@ -1131,6 +1135,7 @@ impl Talks {
         }
         self.search = Search::default();
         self.status.saving = None;
+        self.agents.lose_core();
         self.clips.borrow_mut().close();
         (self.inviting, self.joining) = (Inviting::Idle, Joining::Idle);
         self.calls.lose();
@@ -1166,6 +1171,10 @@ impl Talks {
             }
             Tell::KeysSaved { ticket, result } => {
                 change.keys = self.keys.saved(ticket, result);
+            }
+            Tell::Agent(event) => {
+                self.agents.hear(event);
+                change.agents = true;
             }
             Tell::Media(value) => {
                 self.media = Setting::loaded(value);

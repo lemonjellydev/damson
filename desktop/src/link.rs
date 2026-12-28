@@ -649,9 +649,83 @@ pub enum ClipState {
     Failed(FileProblem),
 }
 
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub enum AgentAction {
+    Read,
+    Draft,
+    Send,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Debug, Default)]
+pub enum AgentPermission {
+    #[default]
+    Never,
+    Ask,
+    Always,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum AgentCommand {
+    Connect {
+        session: u64,
+    },
+    Disconnect {
+        session: u64,
+    },
+    Set {
+        session: u64,
+        chat: ChatId,
+        action: AgentAction,
+        permission: AgentPermission,
+    },
+    Answer {
+        session: u64,
+        request: u64,
+        allow: bool,
+    },
+}
+
+#[derive(Clone, Default, Eq, PartialEq)]
+pub struct AgentState {
+    pub session: u64,
+    pub code: String,
+    pub connected: bool,
+    pub grants: Vec<AgentGrant>,
+    pub pending: Option<AgentPrompt>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct AgentGrant {
+    pub chat: ChatId,
+    pub handle: String,
+    pub read: AgentPermission,
+    pub draft: AgentPermission,
+    pub send: AgentPermission,
+    pub limited: bool,
+    pub reads: u32,
+    pub drafts: u32,
+    pub sends: u32,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub struct AgentPrompt {
+    pub request: u64,
+    pub chat: ChatId,
+    pub action: AgentAction,
+    pub text: String,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+pub enum AgentEvent {
+    State(AgentState),
+    Draft { chat: ChatId, text: String },
+}
+
 /// Asynchronous UI commands. The worker reports outcomes through `Tell`.
 #[derive(Clone, Eq, PartialEq)]
 pub enum Ask {
+    Agent(AgentCommand),
+    Hub(crate::runtime::agenthub::Request),
     PlayClip {
         chat: ChatId,
         row: RowId,
@@ -817,6 +891,7 @@ pub enum Ask {
 /// Worker events consumed by the UI in delivery order.
 #[derive(Clone, Eq, PartialEq)]
 pub enum Tell {
+    Agent(AgentEvent),
     Clip {
         play: u64,
         state: ClipState,

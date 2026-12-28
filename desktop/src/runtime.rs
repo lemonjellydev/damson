@@ -1,5 +1,6 @@
 //! Serial ownership of the open profile and its connections. The window
 //! exchanges bounded commands and events without blocking on storage or I/O.
+pub(crate) mod agenthub;
 mod approval;
 mod audio;
 mod devices;
@@ -53,6 +54,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub struct Handle {
+    pub(crate) authority: agenthub::Authority,
     pub(crate) audio: Port,
     commands: SyncSender<Ask>,
     events: Receiver<Tell>,
@@ -60,7 +62,8 @@ pub struct Handle {
 
 impl Handle {
     pub fn send(&self, ask: Ask) -> Result<(), ()> {
-        self.audio.submit(&self.commands, ask)
+        self.authority
+            .submit(ask, |ask| self.audio.submit(&self.commands, ask))
     }
     pub fn try_recv(&self) -> Result<Tell, TryRecvError> {
         self.events.try_recv()
@@ -80,6 +83,15 @@ impl Output {
     }
 }
 
+fn profile_root() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    return win32::root();
+    #[cfg(target_os = "macos")]
+    return std::env::home_dir().map(|dir| dir.join("Library/Application Support/Damson"));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    None
+}
+
 pub fn start(wake: impl Fn() + Send + 'static, links: Option<routing::Links>) -> Handle {
     let handle = links.as_ref().map(|_| tokio::runtime::Handle::current());
     let (commands, rx) = mpsc::sync_channel(64);
@@ -93,12 +105,7 @@ pub fn start(wake: impl Fn() + Send + 'static, links: Option<routing::Links>) ->
             events: tx,
             wake: Box::new(wake),
         };
-        #[cfg(windows)]
-        let root = win32::root();
-        #[cfg(target_os = "macos")]
-        let root = std::env::home_dir().map(|dir| dir.join("Library/Application Support/Damson"));
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let root: Option<std::path::PathBuf> = None;
+        let root = profile_root();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run(root.as_deref(), rx, &output, links)
         }));
@@ -112,6 +119,7 @@ pub fn start(wake: impl Fn() + Send + 'static, links: Option<routing::Links>) ->
         }
     });
     Handle {
+        authority: Default::default(),
         commands,
         events,
         audio,
@@ -168,6 +176,9 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output, links: Option<routi
     worker.routes = links.map(routing::Routes::new);
     out.emit(Tell::Connection(Connection::Online));
     worker.chats();
+    if agenthub::managed() {
+        worker.agent_state();
+    }
     worker.incomplete(None);
     let mut delay = Duration::ZERO;
     loop {
@@ -206,7 +217,7 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output, links: Option<routi
         // A voice block that is ready goes out ahead of the next file chunk.
         let talking = worker.pump_audio();
         let disk = worker.poll_files();
-        delay = worker.poll();
+        delay = worker.poll().min(worker.expire_access());
         if worker.clips.poll(out) {
             delay = delay.min(Duration::from_millis(8));
         }
@@ -325,6 +336,7 @@ struct Worker<'a> {
     commits: approval::Commitments,
     routes: Option<routing::Routes>,
     root: &'a Path,
+    access: agenthub::Access,
     profile: Opened,
     media: Option<media::Media>,
     incoming_id: u64,
@@ -344,6 +356,7 @@ impl<'a> Worker<'a> {
     fn new(profile: Opened, root: &'a Path, out: &'a Output) -> Self {
         let mut worker = Self {
             clips: Default::default(),
+            access: Default::default(),
             profile,
             media: None,
             incoming_id: 0,
@@ -508,6 +521,7 @@ impl<'a> Worker<'a> {
                         .get(chat.0 as usize)
                         .is_some_and(|f| f.bond.is_some())
                 {
+                    self.revoke_agent(chat);
                     self.withdraw(chat);
                 }
                 let previous = self
@@ -628,6 +642,8 @@ impl<'a> Worker<'a> {
                 self.recheck(id);
                 self.page(id, false);
             }
+            Ask::Agent(command) => self.agent_command(command),
+            Ask::Hub(request) => self.agent_request(request),
             Ask::Older(id) => self.page(id, true),
             Ask::Seen { chat, through } => {
                 let talk = &mut self.talks[chat.0 as usize];

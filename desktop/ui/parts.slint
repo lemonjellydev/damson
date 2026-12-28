@@ -1,5 +1,5 @@
 // Shared Slint controls for both desktop windows.
-import { Art, Menu, Question, Skin, Tip } from "shared.slint";
+import { Agents, Art, Menu, Question, Skin, Tip } from "shared.slint";
 
 export component Label inherits Text {
     // At 12 px the bold face loses the dot above a lowercase i.
@@ -100,7 +100,7 @@ export component Band inherits Rectangle {
     }
     Label {
         x: root.logo ? 34px : 12px; y: 2px;
-        width: root.width - self.x - 80px;
+        width: (Agents.linked ? agents.x : root.width - 74px) - self.x - 6px;
         height: 24px;
         text: root.title;
         color: Skin.band-text;
@@ -108,7 +108,28 @@ export component Band inherits Rectangle {
         font-weight: 700;
         overflow: elide;
     }
-    HorizontalLayout {
+    // Visible on every page as long as agents have access.
+    agents := Rectangle {
+        visible: Agents.linked;
+        x: frame.x - self.width - 6px; y: 5px;
+        width: access.preferred-width + 14px; height: 18px;
+        border-radius: 4px; border-width: 1px; border-color: Skin.band-text.transparentize(0.5);
+        background: over.has-hover ? Skin.band-text.transparentize(0.8) : transparent;
+        accessible-role: button;
+        accessible-label: "Agent connected";
+        accessible-enabled: Agents.linked;
+        accessible-action-default => { over.clicked(); }
+        access := Label { width: parent.width; height: 17px; horizontal-alignment: center; text: root.width < 300px ? "Agent" : "Agent connected"; font-size: 11px; color: Skin.band-text; }
+        over := TouchArea {
+            enabled: Agents.linked;
+            clicked => { Menu.show("agents", root.absolute-position.x + parent.x, root.absolute-position.y + 26px, ["Agent Access", "-", "Disconnect"], ""); }
+        }
+    }
+    private property <int> times: Menu.times;
+    changed times => {
+        if Menu.from == "agents" { if Menu.picked == "Disconnect" { Agents.disconnect(); } else { Agents.settings(); } }
+    }
+    frame := HorizontalLayout {
         x: root.width - self.width - 6px;
         y: 5px;
         width: self.preferred-width;
@@ -500,11 +521,27 @@ export component MenuLayer inherits Rectangle {
         TouchArea { }
         Rectangle { background: #0a050c80; }
         box := Rectangle {
-            width: min(340px, root.width - 24px); height: asks.preferred-height + 100px;
+            width: min(340px, root.width - 24px);
+            height: min(root.height - 12px, asks.preferred-height + 100px);
             border-radius: 6px; border-width: 1px; border-color: #180f1a;
             background: Skin.page;
             Label { x: 18px; y: 16px; width: parent.width - 36px; height: 20px; text: Question.headline; font-size: 15px; font-weight: 700; overflow: elide; }
-            asks := Text { x: 18px; y: 42px; width: parent.width - 36px; text: Question.text; font-size: 12px; color: Skin.text; wrap: word-wrap; }
+            // Keep both actions in view when the explanation wraps.
+            details := Flickable {
+                x: 18px; y: 42px; width: parent.width - 36px;
+                height: parent.height - 100px;
+                content-width: self.width; content-height: asks.preferred-height;
+                interactive: false;
+                asks := Text {
+                    width: parent.width; text: Question.text;
+                    font-size: 12px; color: Skin.text; wrap: word-wrap;
+                }
+            }
+            ThinBar {
+                x: parent.width - 14px; y: details.y; height: details.height;
+                content: details.content-height; view: details.height;
+                offset: -details.content-y; scroll-to(to) => { details.content-y = -to; }
+            }
             HorizontalLayout {
                 x: parent.width - self.width - 18px; y: parent.height - 42px; width: self.preferred-width; height: 26px; spacing: 6px;
                 TextButton { label: Question.action == "" ? "OK" : "Cancel"; clicked => { Question.open = false; } }

@@ -403,7 +403,8 @@ export global Options {
     // 1 for the side list, 2 for the shelf on top
     in property <int> layout: 1;
     in property <int> zoom: 100;
-    // Index of the selected settings section in `names`.
+    // Index of the selected settings section in `names`, or 6 for Agent Access,
+    // which belongs to Privacy.
     in property <int> part;
     // Failure to persist the current appearance.
     in property <string> problem;
@@ -543,6 +544,72 @@ export global Tip {
     in-out property <length> x;
     in-out property <length> y;
     public function show(text: string, x: length, y: length) { self.text = text; self.x = x; self.y = y; }
+}
+
+// Access of agents to one friend's chat.
+export struct AgentChat {
+    id: string,
+    ambiguous: bool,
+    name: string,
+    initial: string,
+    // The permissions are visible.
+    open: bool,
+    // Stands for the chat in requests of agents. Empty without any access.
+    handle: string,
+    summary: string,
+    // 0 for never, 1 for ask every time, 2 for always
+    read: int,
+    draft: int,
+    send: int,
+    // How often each permission was used in this session, or empty
+    reads: string,
+    drafts: string,
+    sends: string,
+    // Sending went back to asking because agents sent too much.
+    limited: bool,
+}
+
+export struct AgentRequest {
+    id: string,
+    name: string,
+    initial: string,
+    title: string,
+    what: string,
+    // Another friend has the same name.
+    doubt: string,
+    text: string,
+    // Label of the button that allows the request
+    action: string,
+}
+
+// Access through AgentHub. All agents that use it share one session.
+export global Agents {
+    // AgentHub manages this copy of Damson. Nothing about agents is visible otherwise.
+    in property <bool> managed;
+    in property <bool> linked;
+    // Session that waits for a comparison of its code, or empty.
+    in property <string> session;
+    in property <string> code;
+    // False until a new code or request was visible for a moment.
+    in property <bool> can-connect;
+    in property <bool> can-answer;
+    in property <[AgentChat]> chats;
+    // At most one request, visible in the window with `here`.
+    in property <[AgentRequest]> requests;
+    in property <bool> here;
+    // Suggestion for the open chat. It stays apart from the message box.
+    in property <string> draft;
+    // False until a new suggestion was visible for a moment.
+    in property <bool> can-use;
+    callback connect(string);
+    callback disconnect();
+    // Chat, 0 to read, 1 to draft or 2 to send, and the new permission
+    callback set(string, int, int);
+    callback unfold(string);
+    callback answer(string, bool);
+    callback settings();
+    callback use();
+    callback discard();
 }
 
 // Confirmation dialog shared by contact changes and application shutdown.
