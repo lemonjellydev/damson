@@ -70,14 +70,17 @@ impl RelayStream for TestStream {
 
 fn ready(invite: &mut Invitation, opening: &mut Opening, until: Instant) -> io::Result<Waiting> {
     let mut id = None;
+    let mut waiting = None;
     loop {
         if id.is_none() {
             id = invite.poll_receive().transpose()?;
         }
-        if let Some(wait) = opening.poll() {
-            let wait = wait?;
-            assert!(id == Some(wait.id()));
-            return Ok(wait);
+        if waiting.is_none() {
+            waiting = opening.poll().transpose()?;
+        }
+        if let (Some(id), Some(wait)) = (id, &waiting) {
+            assert!(id == wait.id());
+            return Ok(waiting.unwrap());
         }
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(1));

@@ -6,7 +6,10 @@ use damson_core::{IncomingKey, MessageKey};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
-struct Store;
+#[derive(Default)]
+struct Store {
+    previous: Option<String>,
+}
 impl History for Store {
     type Error = ();
     type Cursor = ();
@@ -14,7 +17,7 @@ impl History for Store {
         Ok(true)
     }
     fn insert_incoming(&mut self, _: IncomingKey, _: &str) -> Result<Option<String>, ()> {
-        Ok(None)
+        Ok(self.previous.take())
     }
     fn save_confirmation(&mut self, _: MessageKey) -> Result<(), ()> {
         Ok(())
@@ -35,6 +38,7 @@ struct Line {
     /// Nothing can be written at all.
     full: AtomicBool,
     reading: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+    writer: Mutex<Option<std::thread::ThreadId>>,
     interrupted: AtomicUsize,
     dropped: AtomicUsize,
 }
@@ -52,6 +56,7 @@ impl RelayStream for Buffered {
         self.0.read_until(data, until)
     }
     fn write_until(&mut self, data: &[u8], until: Instant) -> io::Result<usize> {
+        *self.1.writer.lock().unwrap() = Some(std::thread::current().id());
         if self.1.full.load(SeqCst) {
             std::thread::sleep(until.saturating_duration_since(Instant::now()));
             return Err(timeout());
@@ -82,6 +87,47 @@ impl Drop for Buffered {
     }
 }
 
+#[test]
+fn ready_and_decline_write_off_the_invitation_owner() -> io::Result<()> {
+    let owner = std::thread::current().id();
+    let mut invite = Invitation::create_relayed(&profile("North"), PAIR)?;
+    let code = RelayCode::parse(&invite.code()?, |pair| pair == PAIR)?;
+    let line = Arc::new(Line::default());
+    let (a, b) = streams()?;
+    let until = Instant::now() + REQUEST_TIMEOUT;
+    invite.begin_relay_receive(Buffered(TestStream(a, PAIR[0]), line.clone()), until)?;
+    let mut opening = code.begin_request(&profile("South"), TestStream(b, PAIR[0]), until)?;
+    let request = ready(&mut invite, &mut opening, until)?;
+    assert_ne!(line.writer.lock().unwrap().take().unwrap(), owner);
+    invite.begin_decline(request.id(), until)?;
+    assert!(invite.pending().is_empty());
+    assert!(request.decision(until)?.is_none());
+    assert_ne!(line.writer.lock().unwrap().take().unwrap(), owner);
+    Ok(())
+}
+
+#[test]
+fn a_block_during_the_ready_write_prevents_publication() -> io::Result<()> {
+    let mut invite = Invitation::create_relayed(&profile("North"), PAIR)?;
+    let code = RelayCode::parse(&invite.code()?, |pair| pair == PAIR)?;
+    let (a, b) = streams()?;
+    let until = Instant::now() + REQUEST_TIMEOUT;
+    invite.begin_relay_receive(TestStream(a, PAIR[0]), until)?;
+    let _opening = code.begin_request(&profile("South"), TestStream(b, PAIR[0]), until)?;
+    let mut allowed = true;
+    loop {
+        if let Some(result) = invite.poll_receive_if(|_| std::mem::take(&mut allowed)) {
+            assert!(result.is_err());
+            assert!(!allowed);
+            assert!(invite.pending().is_empty());
+            assert_eq!(invite.0.as_ref().unwrap().remaining, MAX_ATTEMPTS - 1);
+            return Ok(());
+        }
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn soon() -> Instant {
     Instant::now() + Duration::from_secs(2)
 }
@@ -107,18 +153,23 @@ fn dropping_handles_after_each_handoff_preserves_both_chat_directions() -> io::R
     drop((host_ready, guest_ready));
 
     let exchange = |from: &mut Session, to: &mut Session, text: &str| {
-        let sent = from.send(text.into(), until, &mut Store).unwrap();
+        let sent = from
+            .send(text.into(), until, &mut Store::default())
+            .unwrap();
         assert!(matches!(
-            to.next_event(until, &mut Store),
+            to.next_event(until, &mut Store::default()),
             Ok(Event::Received {key, is_new: true}) if key.message == sent.message
         ));
         assert_eq!(
-            from.next_event(until, &mut Store),
+            from.next_event(until, &mut Store::default()),
             Ok(Event::Delivered(sent))
         );
     };
     assert!(a.sync_status("At lunch", until)?);
-    assert_eq!(b.next_event(until, &mut Store), Ok(Event::Status));
+    assert_eq!(
+        b.next_event(until, &mut Store::default()),
+        Ok(Event::Status)
+    );
     assert_eq!(b.peer_status(), "At lunch");
     assert_eq!(a.peer_status(), "");
     assert!(!a.sync_status("At lunch", until)?);
@@ -164,18 +215,20 @@ fn a_status_requires_agreement_before_sending_or_receiving() -> io::Result<()> {
         assert!(!s.sync_status("Away", until)?);
         assert!(s.peer_status().is_empty());
     }
-    let key = client.send("Hello".into(), until, &mut Store).unwrap();
+    let key = client
+        .send("Hello".into(), until, &mut Store::default())
+        .unwrap();
     assert!(matches!(
-        server.next_event(until, &mut Store),
+        server.next_event(until, &mut Store::default()),
         Ok(Event::Received { .. })
     ));
     assert_eq!(
-        client.next_event(until, &mut Store),
+        client.next_event(until, &mut Store::default()),
         Ok(Event::Delivered(key))
     );
     client.write(crate::Frame::Status("Hidden".into()), until)?;
     assert_eq!(
-        server.next_event(until, &mut Store),
+        server.next_event(until, &mut Store::default()),
         Err(ReceiveError::Closed(io::ErrorKind::InvalidData))
     );
     assert!(server.peer_status().is_empty());
@@ -261,15 +314,18 @@ fn expired_work_interrupts_an_idle_relay_but_normal_shutdown_does_not() {
         }),
         ("overdue, poll_event", 1, |s, _| {
             overdue(s);
-            assert!(s.poll_event(soon(), &mut Store).is_err());
+            assert!(s.poll_event(soon(), &mut Store::default()).is_err());
         }),
         ("overdue, next_event", 1, |s, _| {
             overdue(s);
-            assert!(s.next_event(soon(), &mut Store).is_err());
+            assert!(s.next_event(soon(), &mut Store::default()).is_err());
         }),
         ("overdue, send", 1, |s, _| {
             overdue(s);
-            assert!(s.send("next".into(), soon(), &mut Store).is_err());
+            assert!(
+                s.send("next".into(), soon(), &mut Store::default())
+                    .is_err()
+            );
         }),
         ("overdue, offer_file", 1, |s, _| {
             overdue(s);
@@ -281,7 +337,7 @@ fn expired_work_interrupts_an_idle_relay_but_normal_shutdown_does_not() {
         ("line full, send", 1, |s, l| {
             l.full.store(true, SeqCst);
             let until = Instant::now() + Duration::from_millis(50);
-            assert!(s.send("next".into(), until, &mut Store).is_err());
+            assert!(s.send("next".into(), until, &mut Store::default()).is_err());
         }),
         ("line full, offer_file", 1, |s, l| {
             l.full.store(true, SeqCst);
@@ -290,14 +346,14 @@ fn expired_work_interrupts_an_idle_relay_but_normal_shutdown_does_not() {
         }),
         ("quiet, next_event with its own limit", 0, |s, _| {
             let until = Instant::now() + Duration::from_millis(50);
-            assert!(s.next_event(until, &mut Store).is_err());
+            assert!(s.next_event(until, &mut Store::default()).is_err());
         }),
         ("line full, receipt", 1, |s, l| {
             l.full.store(true, SeqCst);
             let until = Instant::now() + Duration::from_millis(50);
             assert!(matches!(
-                s.next_event(until, &mut Store),
-                Err(ReceiveError::ReceiptLost(..))
+                s.next_event(until, &mut Store::default()),
+                Err(ReceiveError::ReceiptLost { .. })
             ));
         }),
         ("finish", 0, |_, _| {}),
@@ -305,7 +361,9 @@ fn expired_work_interrupts_an_idle_relay_but_normal_shutdown_does_not() {
     for (name, interrupted, step) in steps {
         let (mut mine, mut friend, line) = both();
         if name == "line full, receipt" {
-            friend.send("theirs".into(), soon(), &mut Store).unwrap();
+            friend
+                .send("theirs".into(), soon(), &mut Store::default())
+                .unwrap();
         }
         step(&mut mine, &line);
         let _ = mine.finish().count();
@@ -314,19 +372,42 @@ fn expired_work_interrupts_an_idle_relay_but_normal_shutdown_does_not() {
     }
 }
 
+#[test]
+fn a_lost_receipt_preserves_the_insert_result() {
+    for previous in [None, Some(String::from("theirs"))] {
+        let (mut mine, mut friend, line) = both();
+        let sent = friend
+            .send("theirs".into(), soon(), &mut Store::default())
+            .unwrap();
+        line.full.store(true, SeqCst);
+        let fresh = previous.is_none();
+        let until = Instant::now() + Duration::from_millis(100);
+        let Err(ReceiveError::ReceiptLost { key, is_new, .. }) =
+            mine.next_event(until, &mut Store { previous })
+        else {
+            panic!("expected an unconfirmed receipt");
+        };
+        assert_eq!(key.message, sent.message);
+        assert_eq!(is_new, fresh);
+        assert_eq!(friend.finish().collect::<Vec<_>>(), [sent]);
+    }
+}
+
 /// The incoming message was committed and its receipt written before a local send timed out.
 fn receipt_before(end: fn(&mut Session)) -> Result<Event, ReceiveError<()>> {
     let (mut mine, mut friend, line) = both();
-    let key = friend.send("theirs".into(), soon(), &mut Store).unwrap();
+    let key = friend
+        .send("theirs".into(), soon(), &mut Store::default())
+        .unwrap();
     line.hold.store(true, SeqCst);
     assert!(matches!(
-        mine.next_event(soon(), &mut Store),
+        mine.next_event(soon(), &mut Store::default()),
         Ok(Event::Received { .. })
     ));
     overdue(&mut mine);
     end(&mut mine);
     assert_eq!(mine.finish().map(|k| k.message).collect::<Vec<_>>(), [41]);
-    let seen = friend.next_event(soon(), &mut Store);
+    let seen = friend.next_event(soon(), &mut Store::default());
     let open: Vec<_> = friend.finish().collect();
     assert_eq!(
         open.contains(&key),
@@ -337,7 +418,12 @@ fn receipt_before(end: fn(&mut Session)) -> Result<Event, ReceiveError<()>> {
 
 #[test]
 fn a_text_stays_pending_until_its_receipt_was_read() {
-    let blocked = receipt_before(|s| assert!(s.send("next".into(), soon(), &mut Store).is_err()));
+    let blocked = receipt_before(|s| {
+        assert!(
+            s.send("next".into(), soon(), &mut Store::default())
+                .is_err()
+        )
+    });
     assert!(matches!(blocked, Ok(Event::Delivered(_))));
     let expired = receipt_before(|s| assert!(s.readable_now().is_err()));
     assert!(matches!(expired, Ok(Event::Delivered(_))));
@@ -350,7 +436,7 @@ fn a_text_stays_pending_until_its_receipt_was_read() {
 /// File publication and its receipt preceded the timeout of an unrelated outgoing text.
 fn file_before(end: fn(&mut Session)) -> Result<Event, ReceiveError<()>> {
     let (mut mine, mut friend, line) = both();
-    let next = |s: &mut Session| match s.next_event(soon(), &mut Store) {
+    let next = |s: &mut Session| match s.next_event(soon(), &mut Store::default()) {
         Ok(Event::File(e)) => e,
         other => panic!("{other:?}"),
     };
@@ -370,14 +456,14 @@ fn file_before(end: fn(&mut Session)) -> Result<Event, ReceiveError<()>> {
     overdue(&mut mine);
     end(&mut mine);
     assert_eq!(mine.finish().map(|k| k.message).collect::<Vec<_>>(), [41]);
-    friend.next_event(soon(), &mut Store)
+    friend.next_event(soon(), &mut Store::default())
 }
 
 #[test]
 fn a_recent_file_receipt_can_drain_but_a_lost_receipt_never_confirms() {
     let expired = file_before(|s| assert!(s.readable_now().is_err()));
     assert!(matches!(expired, Ok(Event::File(FileEvent::Saved(_)))));
-    let blocked = file_before(|s| assert!(s.next_event(soon(), &mut Store).is_err()));
+    let blocked = file_before(|s| assert!(s.next_event(soon(), &mut Store::default()).is_err()));
     assert!(matches!(blocked, Ok(Event::File(FileEvent::Saved(_)))));
     let stale = file_before(|s| {
         s.pending.last_receipt = Some(Instant::now() - crate::RECEIPT_DRAIN);
@@ -396,7 +482,9 @@ fn explicit_offline_retires_an_unconfirmed_attempt_only_once() {
     mine.disconnect_pending();
     assert!(mine.link.is_some());
     line.hold.store(true, SeqCst);
-    let key = mine.send("unconfirmed".into(), soon(), &mut Store).unwrap();
+    let key = mine
+        .send("unconfirmed".into(), soon(), &mut Store::default())
+        .unwrap();
     assert!(!line.waiting.lock().unwrap().is_empty());
     mine.disconnect_pending();
     mine.disconnect_pending();
@@ -405,7 +493,7 @@ fn explicit_offline_retires_an_unconfirmed_attempt_only_once() {
     assert_eq!(line.interrupted.load(SeqCst), 1);
     assert_eq!(line.dropped.load(SeqCst), 1);
     assert!(matches!(
-        friend.next_event(soon(), &mut Store),
+        friend.next_event(soon(), &mut Store::default()),
         Err(ReceiveError::Closed(_))
     ));
     assert_eq!(friend.finish().count(), 0);
@@ -459,7 +547,7 @@ fn screen_requires_a_live_viewer_and_does_not_consume_text_receipts() -> io::Res
         screen::{Screen::*, View},
     };
     let (mut a, mut b, _) = both();
-    let next = |s: &mut Session| s.next_event(soon(), &mut Store).unwrap();
+    let next = |s: &mut Session| s.next_event(soon(), &mut Store::default()).unwrap();
     let offer = || Offer {
         share: 1,
         audio: true,
@@ -497,7 +585,9 @@ fn screen_requires_a_live_viewer_and_does_not_consume_text_receipts() -> io::Res
     assert!(a.picture(mine, view, picture())?);
     assert!(a.picture(mine, view, picture()).is_err());
     a.advance_picture(mine, soon())?;
-    let key = a.send("Hello".into(), soon(), &mut Store).unwrap();
+    let key = a
+        .send("Hello".into(), soon(), &mut Store::default())
+        .unwrap();
     // The text overtakes the rest of the picture.
     assert!(next(&mut b) == Event::Call(CallEvent::Ignored));
     assert!(matches!(next(&mut b), Event::Received { .. }));
@@ -506,7 +596,7 @@ fn screen_requires_a_live_viewer_and_does_not_consume_text_receipts() -> io::Res
     while events.len() < 3 && Instant::now() < until {
         a.advance_picture(mine, soon())?;
         for s in [&mut a, &mut b] {
-            let event = s.poll_event(soon(), &mut Store).unwrap();
+            let event = s.poll_event(soon(), &mut Store::default()).unwrap();
             events.extend(event.filter(|e| *e != Event::Call(CallEvent::Ignored)));
         }
     }
@@ -547,7 +637,7 @@ fn a_file_and_a_picture_take_turns_during_a_call() -> io::Result<()> {
     use damson_core::file::CHUNK_BYTES;
     use damson_core::voice::screen::{Screen::*, View};
     let (mut a, mut b, _) = both();
-    let next = |s: &mut Session| s.next_event(soon(), &mut Store).unwrap();
+    let next = |s: &mut Session| s.next_event(soon(), &mut Store::default()).unwrap();
     let pause = || std::thread::sleep(Session::CALL_FILE_INTERVAL);
     let mine = a.ring(soon())?;
     let Event::Call(CallEvent::Incoming(theirs)) = next(&mut b) else {
@@ -622,12 +712,20 @@ fn older_sessions_keep_voice_without_screen_sharing() -> io::Result<()> {
         assert!(!s.supports_screen());
     }
     let mine = a.ring(soon())?;
-    let Event::Call(CallEvent::Incoming(theirs)) = b.next_event(soon(), &mut Store).unwrap() else {
+    let Event::Call(CallEvent::Incoming(theirs)) =
+        b.next_event(soon(), &mut Store::default()).unwrap()
+    else {
         panic!()
     };
     b.answer(theirs, soon())?;
-    assert!(a.next_event(soon(), &mut Store).unwrap() == Event::Call(CallEvent::Connected(mine)));
-    assert!(b.next_event(soon(), &mut Store).unwrap() == Event::Call(CallEvent::Connected(theirs)));
+    assert!(
+        a.next_event(soon(), &mut Store::default()).unwrap()
+            == Event::Call(CallEvent::Connected(mine))
+    );
+    assert!(
+        b.next_event(soon(), &mut Store::default()).unwrap()
+            == Event::Call(CallEvent::Connected(theirs))
+    );
     assert_eq!(
         a.screen(
             mine,
@@ -644,7 +742,7 @@ fn older_sessions_keep_voice_without_screen_sharing() -> io::Result<()> {
     let voice = || Box::new([24; damson_core::voice::SAMPLES]);
     assert!(a.voice(mine, voice(), soon())?);
     assert!(
-        b.next_event(soon(), &mut Store).unwrap()
+        b.next_event(soon(), &mut Store::default()).unwrap()
             == Event::Call(CallEvent::Playback(theirs, voice()))
     );
     assert_eq!(a.finish().count(), 0);

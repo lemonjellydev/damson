@@ -1902,13 +1902,21 @@ mod tests {
             let code = Code::parse(&code).unwrap();
             let mut opening = code.begin_request(profile, until).unwrap();
             let mut shown = Vec::new();
+            let mut waiting = None;
+            let previous = next;
             loop {
                 assert!(Instant::now() < until);
                 if offer.poll(&mut next, &[]) {
                     shown.push(offer.requests());
                 }
-                if let Some(waiting) = opening.poll() {
-                    return (waiting.unwrap(), shown);
+                // The requester can read READY before the listener polls its writer.
+                if waiting.is_none() {
+                    waiting = opening.poll().transpose().unwrap();
+                }
+                if next != previous
+                    && let Some(request) = waiting.take()
+                {
+                    return (request, shown);
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }

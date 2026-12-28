@@ -75,7 +75,11 @@ pub enum ReceiveError<E> {
     Closed(io::ErrorKind),
     Incoming(IncomingKey, MessageError<E>),
     /// The incoming message is already saved even if the receipt write failed.
-    ReceiptLost(IncomingKey, io::ErrorKind),
+    ReceiptLost {
+        key: IncomingKey,
+        is_new: bool,
+        error: io::ErrorKind,
+    },
     Confirmation(MessageKey, E),
 }
 
@@ -535,7 +539,11 @@ impl Session {
                 let saved = receive(sender, id, &text, |k, t| store.insert_incoming(k, t))
                     .map_err(|e| ReceiveError::Incoming(key, e))?;
                 if let Err(e) = self.write(Frame::Receipt { id: saved.receipt }, limit) {
-                    return Err(ReceiveError::ReceiptLost(key, e.kind()));
+                    return Err(ReceiveError::ReceiptLost {
+                        key,
+                        is_new: saved.is_new,
+                        error: e.kind(),
+                    });
                 }
                 Ok(Event::Received {
                     key,

@@ -305,7 +305,8 @@ impl Offer {
         // Remove the stale entry before publishing the refreshed list to the UI.
         let pending = self.invitation.pending();
         let count = self.requests.len();
-        self.requests.retain(|(_, id)| pending.contains(id));
+        self.requests
+            .retain(|(_, id)| pending.contains(id) || self.invitation.replacing(*id));
         changed || self.requests.len() != count
     }
     // An old button press must never approve a request whose identity
@@ -356,8 +357,11 @@ impl Offer {
             return Err(Answered::AlreadyConnected);
         }
         let (_, id) = self.requests.remove(i);
+        if self.invitation.replacing(id) {
+            return Err(Answered::Gone);
+        }
         if !accept {
-            let _ = self.invitation.decline(id, deadline());
+            let _ = self.invitation.begin_decline(id, deadline());
             return Err(Answered::Declined);
         }
         // The last slot may have filled while this request was on screen.
@@ -370,7 +374,7 @@ impl Offer {
             if !self.invitation.pending().contains(&id) {
                 return Err(Answered::Gone);
             }
-            let _ = self.invitation.decline(id, deadline());
+            let _ = self.invitation.begin_decline(id, deadline());
             return Err(Answered::ContactLimit);
         }
         if !self.invitation.pending().contains(&id) {

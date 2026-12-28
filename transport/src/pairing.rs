@@ -469,15 +469,30 @@ struct Pending {
 // is proving key possession. A canceled handshake cannot publish a request.
 struct Incoming {
     sequence: u64,
-    cancel: Option<Box<dyn FnOnce() + Send>>,
-    job: Option<std::thread::JoinHandle<io::Result<(Pending, RequestId)>>>,
+    task: Task<(Pending, RequestId)>,
+    acknowledging: Option<RequestId>,
+    replaces: Option<RequestId>,
     until: Instant,
 }
 
-impl Drop for Incoming {
+// Revoking an invitation interrupts the outstanding I/O before joining its worker.
+struct Task<T> {
+    cancel: Option<Box<dyn FnOnce() + Send>>,
+    job: Option<std::thread::JoinHandle<io::Result<T>>>,
+}
+
+impl<T> Task<T> {
+    fn finished(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| job.is_finished())
+    }
+}
+
+impl<T> Drop for Task<T> {
     fn drop(&mut self) {
         if let Some(job) = self.job.take() {
-            if let Some(interrupt) = self.cancel.take() {
+            if !job.is_finished()
+                && let Some(interrupt) = self.cancel.take()
+            {
                 interrupt();
             }
             let _ = job.join();
@@ -491,6 +506,7 @@ struct Active {
     latest: HashMap<Vec<u8>, u64>,
     sequence: u64,
     incoming: [Option<Incoming>; 2],
+    declines: Vec<Task<()>>,
     profile: Identity,
     key: InvitationKey,
     code: Code,
@@ -570,6 +586,7 @@ impl Invitation {
             latest: HashMap::new(),
             sequence: 0,
             incoming: [None, None],
+            declines: Vec::new(),
             profile: profile.clone(),
             key,
             code,
@@ -582,6 +599,7 @@ impl Invitation {
     fn active(&mut self) -> io::Result<(&mut Active, Instant)> {
         let now = Instant::now();
         let active = self.0.as_mut().ok_or_else(refused)?;
+        active.declines.retain(|task| !task.finished());
         active.pending.retain(|_, pending| pending.link.waiting());
         if active.remaining == 0
             && active.pending.is_empty()
@@ -622,7 +640,12 @@ impl Invitation {
     /// five seconds, or less if given an earlier deadline.
     pub fn receive(&mut self, stream: TcpStream, deadline: Instant) -> io::Result<RequestId> {
         self.begin_receive(stream, deadline)?;
-        self.finish_receive(0, |_| true)
+        // The synchronous API waits for both authentication and the ready byte.
+        loop {
+            if let Some(id) = self.finish_receive(0, |_| true)? {
+                return Ok(id);
+            }
+        }
     }
 
     /// Start at most one bounded handshake without blocking the invitation owner.
@@ -689,8 +712,12 @@ impl Invitation {
         })?;
         active.incoming[slot] = Some(Incoming {
             sequence: active.sequence,
-            cancel,
-            job: Some(job),
+            task: Task {
+                cancel,
+                job: Some(job),
+            },
+            acknowledging: None,
+            replaces: None,
             until,
         });
         Ok(())
@@ -715,27 +742,34 @@ impl Invitation {
             .iter()
             .enumerate()
             .filter_map(|(slot, entry)| Some((slot, entry.as_ref()?)))
-            .filter(|(_, entry)| entry.job.as_ref().is_some_and(|job| job.is_finished()))
+            .filter(|(_, entry)| entry.task.finished())
             .min_by_key(|(_, entry)| entry.sequence)?;
-        Some(self.finish_receive(slot, allow))
+        self.finish_receive(slot, allow).transpose()
     }
 
     fn finish_receive(
         &mut self,
         slot: usize,
         allow: impl FnOnce(&[u8]) -> bool,
-    ) -> io::Result<RequestId> {
+    ) -> io::Result<Option<RequestId>> {
         let active = self.0.as_mut().ok_or_else(refused)?;
         let incoming = active.incoming[slot].as_mut().ok_or_else(refused)?;
-        let sequence = incoming.sequence;
-        let result = incoming.job.take().ok_or_else(refused)?.join();
+        let result = incoming.task.job.take().ok_or_else(refused)?.join();
         let (active, expires) = self.active()?;
-        let until = active.incoming[slot]
-            .take()
-            .ok_or_else(refused)?
-            .until
-            .min(expires);
+        let mut incoming = active.incoming[slot].take().ok_or_else(refused)?;
+        let sequence = incoming.sequence;
+        let until = incoming.until.min(expires);
         let (mut pending, id) = result.map_err(|_| refused())??;
+        if incoming.acknowledging.is_some() {
+            // A newer retry or a local block can arrive while READY is in flight.
+            if active.latest.get(pending.proven.as_ref()) != Some(&sequence)
+                || !allow(&pending.proven)
+            {
+                return Err(refused());
+            }
+            active.pending.insert(id, pending);
+            return Ok(Some(id));
+        }
         // Connecting alone must not consume the invitation. Only a
         // proven requester presenting the correct code spends an attempt.
         active.remaining = active.remaining.checked_sub(1).ok_or_else(refused)?;
@@ -751,15 +785,43 @@ impl Invitation {
         }
         // Never carry an old decision over to the replacement connection.
         active.latest.insert(pending.proven.to_vec(), sequence);
-        active
+        incoming.replaces = active
             .pending
-            .retain(|_, other| other.proven != pending.proven);
-        if active.pending.len() >= MAX_PENDING {
+            .iter()
+            .find_map(|(&prior, other)| (other.proven == pending.proven).then_some(prior));
+        if let Some(prior) = incoming.replaces {
+            active.pending.remove(&prior);
+        }
+        let reserved = active
+            .incoming
+            .iter()
+            .flatten()
+            .filter_map(|i| i.acknowledging);
+        if reserved.clone().any(|other| other == id)
+            || active.pending.len() + reserved.count() >= MAX_PENDING
+        {
             return Err(refused());
         }
-        pending.link.write(&[READY], until)?;
-        active.pending.insert(id, pending);
-        Ok(id)
+        // Keep the same slot, interrupt handle and deadline through the write.
+        incoming.acknowledging = Some(id);
+        incoming.task.job = Some(std::thread::Builder::new().spawn(move || {
+            pending.link.write(&[READY], until)?;
+            Ok((pending, id))
+        })?);
+        active.incoming[slot] = Some(incoming);
+        Ok(None)
+    }
+
+    /// A retry has invalidated this ID but has yet to finish its reply.
+    /// The UI can replace the row in one update. No decision can use the old ID.
+    pub fn replacing(&self, id: RequestId) -> bool {
+        self.0.as_ref().is_some_and(|active| {
+            active
+                .incoming
+                .iter()
+                .flatten()
+                .any(|entry| entry.replaces == Some(id))
+        })
     }
 
     pub fn pending(&mut self) -> Vec<RequestId> {
@@ -801,6 +863,25 @@ impl Invitation {
             &[DECLINED],
             deadline.min(expires).min(Instant::now() + REQUEST_TIMEOUT),
         )
+    }
+
+    /// Remove the request immediately. A peer that stops reading must not delay
+    /// the invitation owner's other conversations. Notification is best effort.
+    pub fn begin_decline(&mut self, id: RequestId, deadline: Instant) -> io::Result<()> {
+        let (active, expires) = self.active()?;
+        let mut pending = active.pending.remove(&id).ok_or_else(refused)?;
+        if active.declines.len() >= MAX_PENDING {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let until = deadline.min(expires).min(Instant::now() + REQUEST_TIMEOUT);
+        let cancel = Some(pending.link.interrupter()?);
+        let job =
+            std::thread::Builder::new().spawn(move || pending.link.write(&[DECLINED], until))?;
+        active.declines.push(Task {
+            cancel,
+            job: Some(job),
+        });
+        Ok(())
     }
 
     /// Consume the selected request and retire the code before any disclosure.

@@ -535,9 +535,11 @@ impl Worker<'_> {
         let Some(session) = self.talks[i].session.as_mut() else {
             return false;
         };
-        match session.poll_event(limit, &mut self.profile.history) {
+        let event = session.poll_event(limit, &mut self.profile.history);
+        match event {
             Ok(None) => return false,
-            Ok(Some(Event::Received { key, is_new })) => {
+            Ok(Some(Event::Received { key, is_new }))
+            | Err(ReceiveError::ReceiptLost { key, is_new, .. }) => {
                 let key = Key::Incoming(key);
                 // Charge duplicates too. If the read fails after a successful
                 // insert, the size is unknown so reserve a full message.
@@ -547,6 +549,9 @@ impl Worker<'_> {
                     .charge(now, bytes.unwrap_or(damson_core::MAX_TEXT_BYTES));
                 if bytes.is_some() {
                     self.received_row(chat, key, is_new);
+                }
+                if event.is_err() {
+                    self.disconnect(i);
                 }
             }
             Ok(Some(Event::Delivered(key))) => {
@@ -560,13 +565,6 @@ impl Worker<'_> {
             Ok(Some(Event::File(event))) => self.file_event(chat, event),
             Ok(Some(Event::IgnoredReceipt)) => {}
             Err(ReceiveError::Closed(_)) => self.disconnect(i),
-            Err(ReceiveError::ReceiptLost(key, _)) => {
-                let bytes = self.refresh(chat, Key::Incoming(key), true);
-                self.talks[i]
-                    .incoming_text
-                    .charge(now, bytes.unwrap_or(damson_core::MAX_TEXT_BYTES));
-                self.disconnect(i);
-            }
             Err(ReceiveError::Incoming(key, error)) => {
                 self.talks[i]
                     .incoming_text
