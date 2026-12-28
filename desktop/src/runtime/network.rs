@@ -694,6 +694,7 @@ impl Reconnect {
                         &mut service,
                         connector,
                         &budget,
+                        &listeners,
                         background_retry,
                     ))
                     .await
@@ -773,11 +774,13 @@ async fn find_route(
     service: &mut record::Service,
     connector: std::sync::Arc<damson_relay::Connector>,
     budget: &schedule::Budget,
+    listeners: &schedule::ListenerQueue,
     mut background_retry: bool,
 ) -> Res<Candidate> {
     use directory::Error;
     let mut probes = ProbeBudget::default();
     let mut grace = true;
+    let mut waited = false;
     // Keep the initial polling cadence for explicit requests and unfinished pairings.
     let mut wait = if background_retry { 4000 } else { 180 };
     let mut probe = None;
@@ -822,6 +825,7 @@ async fn find_route(
             }
         };
         current = false;
+        let mut pause_from = None;
         match response {
             Ok((seq, routes, age, validity)) => {
                 if probes.sequence.is_some_and(|prior| seq < prior) {
@@ -845,8 +849,20 @@ async fn find_route(
                     // Retire a superseded echo even if the pool is full.
                     completed = None;
                     drop(probe.take());
+                    // Count a capacity wait toward the pause after a refusal.
+                    // A reserved dial gets its full echo interval.
+                    let start = tokio::time::Instant::now();
+                    let turn = listeners
+                        .dial_turn(budget, &mut waited, || {
+                            connector.available_slots() > 0 || validity.check().is_err()
+                        })
+                        .await;
                     let next =
                         probes.start(seq, || routing::probe_saved(&connector, routes, validity))?;
+                    drop(turn);
+                    if next.is_none() {
+                        pause_from = Some(start);
+                    }
                     probe = next.map(Box::pin);
                     // Repeated refusals on the same record keep the backoff.
                     if changed || probe.is_some() {
@@ -877,7 +893,9 @@ async fn find_route(
             }
             wait = 180;
         }
-        let delay = tokio::time::sleep(Duration::from_millis(wait));
+        let delay = tokio::time::sleep_until(
+            pause_from.unwrap_or_else(tokio::time::Instant::now) + Duration::from_millis(wait),
+        );
         if let Some(op) = probe.as_mut() {
             tokio::pin!(delay);
             tokio::select! {

@@ -40,6 +40,29 @@ impl ListenerQueue {
         self.background.try_lock().is_err() || self.requests.try_lock().is_err()
     }
 
+    /// A requested caller may wait once per lookup before trying to reserve
+    /// an endpoint. A full pool after the turn still requires a new read.
+    pub async fn dial_turn(
+        &self,
+        budget: &Budget,
+        waited: &mut bool,
+        ready: impl Fn() -> bool,
+    ) -> Option<MutexGuard<'_, ()>> {
+        if *waited || !budget.0.requested.load(Ordering::Acquire) || ready() {
+            return None;
+        }
+        *waited = true;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let turn = self.requests.lock().await;
+            while !ready() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            turn
+        })
+        .await
+        .ok()
+    }
+
     pub async fn reserve<T>(
         &self,
         budget: &Budget,
@@ -365,6 +388,97 @@ mod tests {
             assert!(later.as_mut().poll(&mut cx).is_pending());
             assert_eq!(first.await, Ok(1));
             assert_eq!(later.await, Ok(2));
+            assert!(!queue.waiting());
+        });
+    }
+
+    #[test]
+    fn only_a_manual_dial_gets_one_turn_before_background_listeners() {
+        use std::cell::Cell;
+        use std::task::{Context, Waker};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let queue = ListenerQueue::default();
+            let (mut retry, _) = ticket();
+            let budget = retry.budget();
+            let mut waited = false;
+            retry.message();
+            assert!(
+                queue
+                    .dial_turn(&budget, &mut waited, || false)
+                    .await
+                    .is_none()
+            );
+            retry.request();
+            assert!(
+                queue
+                    .dial_turn(&budget, &mut waited, || true)
+                    .await
+                    .is_none()
+            );
+            assert!(!waited);
+
+            let room = Cell::new(false);
+            let mut dial = Box::pin(queue.dial_turn(&budget, &mut waited, || room.get()));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(dial.as_mut().poll(&mut cx).is_pending());
+            let other = ticket().0.budget();
+            let mut listener = Box::pin(queue.reserve(&other, || Ok(())));
+            assert!(listener.as_mut().poll(&mut cx).is_pending());
+
+            retry.request();
+            room.set(true);
+            let turn = dial.await.unwrap();
+            assert!(queue.requests.try_lock().is_err());
+            drop(turn);
+            assert_eq!(listener.await, Ok(()));
+            assert!(waited);
+            let mut repeated = Box::pin(queue.dial_turn(&budget, &mut waited, || false));
+            assert!(matches!(
+                repeated.as_mut().poll(&mut cx),
+                std::task::Poll::Ready(None)
+            ));
+            assert!(!queue.waiting());
+        });
+    }
+
+    #[test]
+    fn canceling_or_timing_out_a_dial_releases_the_priority_queue() {
+        use std::task::{Context, Waker};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let queue = ListenerQueue::default();
+            let (mut retry, _) = ticket();
+            retry.request();
+            let budget = retry.budget();
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut first = false;
+            let mut head = Box::pin(queue.dial_turn(&budget, &mut first, || false));
+            assert!(head.as_mut().poll(&mut cx).is_pending());
+            let mut second = false;
+            let mut queued = Box::pin(queue.dial_turn(&budget, &mut second, || false));
+            assert!(queued.as_mut().poll(&mut cx).is_pending());
+            drop(queued);
+            assert!(queue.waiting());
+            drop(head);
+            assert!(!queue.waiting());
+
+            let mut waited = false;
+            assert!(
+                queue
+                    .dial_turn(&budget, &mut waited, || false)
+                    .await
+                    .is_none()
+            );
+            assert!(waited);
             assert!(!queue.waiting());
         });
     }
