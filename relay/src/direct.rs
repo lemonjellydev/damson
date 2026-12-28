@@ -507,6 +507,7 @@ impl Connector {
                 .await
         }?;
         tunnel.wait_for_paths().await?;
+        owner.end_relay_reports().await?;
         Ok(tunnel)
     }
 }

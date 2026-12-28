@@ -401,6 +401,19 @@ impl Managed {
         Ok(())
     }
 
+    /// Stop periodic latency checks after the direct and relay paths open.
+    /// This endpoint has one approved relay. Removing it from Iroh's map
+    /// leaves the existing QUIC path in use and clears home relay status.
+    /// Listeners still need that status to accept new connections.
+    pub(super) async fn end_relay_reports(&self) -> io::Result<()> {
+        self.0
+            .ep
+            .remove_relay(&self.0.url)
+            .await
+            .map(|_| ())
+            .ok_or_else(stopped)
+    }
+
     pub(super) async fn accept(&self, incoming: Incoming, route: RelayRoute) -> io::Result<Tunnel> {
         if route.endpoint != self.id() {
             return Err(denied());
