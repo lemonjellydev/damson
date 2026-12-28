@@ -772,16 +772,84 @@ impl ProbeBudget {
 const IDLE_READ_INTERVAL: Duration = Duration::from_secs(14);
 const _: () = assert!(IDLE_READ_INTERVAL.as_secs() + 8 <= routing::LISTEN_WINDOW.as_secs());
 
+// A known record may outlive its listener. Allow for the backup dial
+// after 1.5 seconds and its 6.7-second setup before checking again.
+const KNOWN_READ_INTERVAL: Duration = Duration::from_secs(10);
+
 fn next_read(
     requested: tokio::time::Instant,
     retry: tokio::time::Instant,
-    quiet: bool,
+    interval: Duration,
 ) -> tokio::time::Instant {
-    if quiet {
-        // Queue and lookup time count toward the interval between requests.
-        retry.max(requested + IDLE_READ_INTERVAL)
-    } else {
-        retry
+    // Queue and lookup time count toward the interval between requests.
+    retry.max(requested + interval)
+}
+
+fn read_interval(
+    background_retry: bool,
+    answer: Result<i64, directory::Error>,
+    prior: Option<i64>,
+    awaiting_route: bool,
+    dialing: bool,
+    can_retry: bool,
+) -> Duration {
+    use directory::Error;
+    if !background_retry {
+        return Duration::ZERO;
+    }
+    match answer {
+        Ok(seq) if (dialing || !can_retry) && prior == Some(seq) => KNOWN_READ_INTERVAL,
+        Err(Error::NotFound | Error::Expired) if awaiting_route => IDLE_READ_INTERVAL,
+        // A refused dial needs another read. An inconclusive reply also
+        // needs early confirmation if an echo arrives during the pause.
+        _ => Duration::ZERO,
+    }
+}
+
+enum ReadWake<T> {
+    Echo(T),
+    Requested,
+    Elapsed,
+}
+
+async fn wait_for_read<T>(
+    probe: &mut Option<impl Future<Output = Res<T>> + Unpin>,
+    completed: &mut Option<Res<T>>,
+    current: bool,
+    budget: &schedule::Budget,
+    background_retry: bool,
+    deadline: tokio::time::Instant,
+) -> ReadWake<T> {
+    let pause = async {
+        if background_retry {
+            tokio::select! {
+                biased;
+                _ = budget.requested() => ReadWake::Requested,
+                _ = tokio::time::sleep_until(deadline) => ReadWake::Elapsed,
+            }
+        } else {
+            tokio::time::sleep_until(deadline).await;
+            ReadWake::Elapsed
+        }
+    };
+    let Some(op) = probe.as_mut() else {
+        return pause.await;
+    };
+    tokio::pin!(pause);
+    tokio::select! {
+        biased;
+        result = op => {
+            *probe = None;
+            if current {
+                if let Ok(stream) = result {
+                    return ReadWake::Echo(stream);
+                }
+            } else {
+                *completed = Some(result);
+            }
+            pause.await
+        }
+        wake = &mut pause => wake,
     }
 }
 
@@ -844,9 +912,6 @@ async fn find_route(
         };
         current = false;
         let mut pause_from = None;
-        let quiet = background_retry
-            && awaiting_route
-            && matches!(response, Err(Error::NotFound | Error::Expired));
         match response {
             Ok((seq, routes, age, validity)) => {
                 if probes.sequence.is_some_and(|prior| seq < prior) {
@@ -916,31 +981,32 @@ async fn find_route(
         }
         let retry =
             pause_from.unwrap_or_else(tokio::time::Instant::now) + Duration::from_millis(wait);
-        let delay = tokio::time::sleep_until(next_read(read_at, retry, quiet));
-        if let Some(op) = probe.as_mut() {
-            tokio::pin!(delay);
-            tokio::select! {
-                result=op=>{
-                    probe=None;
-                    if current {
-                        if let Ok(stream)=result {return Ok(stream);}
-                    } else {
-                        completed=Some(result);
-                    }
-                    delay.await;
-                }
-                _=&mut delay=>{}
+        let interval = read_interval(
+            background_retry,
+            response.map(|(seq, ..)| seq),
+            service.prior,
+            awaiting_route,
+            probe.is_some(),
+            probes.can_retry(),
+        );
+        match wait_for_read(
+            &mut probe,
+            &mut completed,
+            current,
+            budget,
+            background_retry,
+            next_read(read_at, retry, interval),
+        )
+        .await
+        {
+            ReadWake::Echo(stream) => return Ok(stream),
+            ReadWake::Requested => {
+                // Keep the active echo while checking for a newer record.
+                background_retry = false;
+                wait = if probe.is_some() { 650 } else { 180 };
+                continue;
             }
-        } else {
-            tokio::select! {
-                biased;
-                _ = budget.requested(), if background_retry => {
-                    background_retry = false;
-                    wait = 180;
-                    continue;
-                }
-                _ = delay => {}
-            }
+            ReadWake::Elapsed => {}
         }
         // A successful echo can expire while awaiting a matching record.
         let idle = background_retry && probe.is_none() && completed.is_none();
@@ -951,16 +1017,152 @@ async fn find_route(
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, ProbeBudget, next_read};
+    use super::{
+        Duration, ProbeBudget, ReadWake, next_read, read_interval, schedule, wait_for_read,
+    };
+
+    #[test]
+    fn background_reads_distinguish_known_missing_and_unconfirmed_routes() {
+        use super::directory::Error;
+        let known = |seq, dialing, can_retry| {
+            read_interval(true, Ok(seq), Some(5), false, dialing, can_retry)
+        };
+        assert_eq!(known(5, true, true), Duration::from_secs(10));
+        assert_eq!(known(5, false, false), Duration::from_secs(10));
+        assert_eq!(known(5, false, true), Duration::ZERO);
+        assert_eq!(known(6, true, true), Duration::ZERO);
+        assert_eq!(known(6, false, false), Duration::ZERO);
+        assert_eq!(
+            read_interval(true, Ok(6), None, false, true, true),
+            Duration::ZERO
+        );
+        assert_eq!(
+            read_interval(false, Ok(5), Some(5), false, true, true),
+            Duration::ZERO
+        );
+        assert_eq!(
+            read_interval(false, Err(Error::NotFound), None, true, false, true),
+            Duration::ZERO
+        );
+        for error in [Error::NotFound, Error::Expired] {
+            assert_eq!(
+                read_interval(true, Err(error), None, true, false, true),
+                Duration::from_secs(14)
+            );
+            assert_eq!(
+                read_interval(true, Err(error), Some(5), false, true, true),
+                Duration::ZERO
+            );
+        }
+        assert_eq!(
+            read_interval(true, Err(Error::Timeout), None, true, false, true),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn an_active_or_failed_echo_allows_a_background_wakeup() {
+        use std::task::{Context, Poll, Waker};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut cx = Context::from_waker(Waker::noop());
+            let end = tokio::time::Instant::now() + Duration::from_secs(14);
+            for click in [false, true] {
+                for failed in [false, true] {
+                    let (mut retry, _ticket) = schedule::ticket();
+                    let budget = retry.budget();
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let mut probe = Some(Box::pin(async { rx.await.unwrap() }));
+                    let mut completed = None;
+                    if failed {
+                        tx.send(Err::<(), _>("unreachable")).unwrap();
+                    }
+                    {
+                        let pause =
+                            wait_for_read(&mut probe, &mut completed, true, &budget, true, end);
+                        tokio::pin!(pause);
+                        assert!(pause.as_mut().poll(&mut cx).is_pending());
+                        if click {
+                            retry.request();
+                        } else {
+                            retry.message();
+                        }
+                        assert!(matches!(
+                            pause.poll(&mut cx),
+                            Poll::Ready(ReadWake::Requested)
+                        ));
+                    }
+                    assert_eq!(probe.is_some(), !failed);
+                    assert!(completed.is_none());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn timed_reads_keep_the_echo_and_ignore_requests_already_in_progress() {
+        use std::task::{Context, Waker};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut cx = Context::from_waker(Waker::noop());
+            let (mut retry, _ticket) = schedule::ticket();
+            let budget = retry.budget();
+            let mut probe = Some(std::future::pending::<super::Res<()>>());
+            let mut completed = None;
+            let now = tokio::time::Instant::now();
+            let expired = wait_for_read(&mut probe, &mut completed, true, &budget, true, now).await;
+            assert!(matches!(expired, ReadWake::Elapsed));
+            assert!(probe.is_some());
+            retry.request();
+            let end = tokio::time::Instant::now() + Duration::from_secs(14);
+            let manual = wait_for_read(&mut probe, &mut completed, true, &budget, false, end);
+            tokio::pin!(manual);
+            assert!(manual.poll(&mut cx).is_pending());
+        });
+    }
+
+    #[test]
+    fn a_ready_echo_precedes_a_request_but_needs_a_current_record() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (mut retry, _ticket) = schedule::ticket();
+            let budget = retry.budget();
+            retry.request();
+            for current in [false, true] {
+                let mut probe = Some(std::future::ready(Ok(7)));
+                let mut completed = None;
+                let end = tokio::time::Instant::now() + Duration::from_secs(14);
+                let result =
+                    wait_for_read(&mut probe, &mut completed, current, &budget, true, end).await;
+                assert!(probe.is_none());
+                if current {
+                    assert!(matches!(result, ReadWake::Echo(7)));
+                    assert!(completed.is_none());
+                } else {
+                    assert!(matches!(result, ReadWake::Requested));
+                    assert_eq!(completed, Some(Ok(7)));
+                }
+            }
+        });
+    }
 
     #[test]
     fn idle_reads_include_lookup_time_and_keep_longer_backoffs() {
         let start = tokio::time::Instant::now();
         let at = |seconds| start + Duration::from_secs(seconds);
-        assert_eq!(next_read(start, at(4), true), at(14));
-        assert_eq!(next_read(start, at(11), true), at(14));
-        assert_eq!(next_read(start, at(17), true), at(17));
-        assert_eq!(next_read(start, at(4), false), at(4));
+        assert_eq!(next_read(start, at(4), super::IDLE_READ_INTERVAL), at(14));
+        assert_eq!(next_read(start, at(11), super::IDLE_READ_INTERVAL), at(14));
+        assert_eq!(next_read(start, at(17), super::IDLE_READ_INTERVAL), at(17));
+        assert_eq!(next_read(start, at(4), Duration::ZERO), at(4));
     }
 
     #[test]
