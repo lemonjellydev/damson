@@ -108,6 +108,26 @@ fn route(number: u8) -> RelayRoute {
 }
 
 #[test]
+fn canceling_an_unpolled_dial_returns_its_slot() {
+    let rt = runtime();
+    rt.block_on(async {
+        let connector = Connector::new(rt.handle().clone(), 1, [(1, url(1))]).unwrap();
+        let end = Instant::now() + Duration::from_secs(1);
+        let peer = route(1);
+        let first = connector.try_connect(peer, end).unwrap();
+        assert_eq!(connector.available_slots(), 0);
+        assert!(matches!(
+            connector.try_connect(peer, end),
+            Err(e) if e.kind() == ErrorKind::WouldBlock
+        ));
+        drop(first);
+        assert_eq!(connector.available_slots(), 1);
+        drop(connector.try_connect(peer, end).unwrap());
+        connector.close(end).await.unwrap();
+    });
+}
+
+#[test]
 fn validate_both_routes_before_dialing() {
     let rt = runtime();
     let [a, b] = [route(1), route(2)];

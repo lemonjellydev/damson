@@ -665,7 +665,7 @@ impl Reconnect {
         let budget = retry.budget();
         let job = Job::spawn(async move {
             let (session, _) = if server {
-                let offers = Offers::create(connector.clone()).await?;
+                let offers = Offers::for_reconnect(connector.clone()).await?;
                 // A publication can reach the directory before its acknowledgment
                 // times out. Keep the approved endpoints available for the usual
                 // listening window. Only successful peer authentication opens a chat.
@@ -722,6 +722,41 @@ fn directory_problem(error: directory::Error) -> &'static str {
     }
 }
 
+#[derive(Default)]
+struct ProbeBudget {
+    sequence: Option<i64>,
+    attempts: u8,
+    launches: u8,
+}
+
+impl ProbeBudget {
+    fn can_retry(&self) -> bool {
+        self.attempts < 2 && self.launches < 3
+    }
+
+    fn start<T>(
+        &mut self,
+        sequence: i64,
+        reserve: impl FnOnce() -> Res<Option<T>>,
+    ) -> Res<Option<T>> {
+        if self.sequence != Some(sequence) {
+            self.sequence = Some(sequence);
+            self.attempts = 0;
+        }
+        if !self.can_retry() {
+            return Err("route limit");
+        }
+        // A local refusal still advances the sequence used to reject
+        // older records. Only a reserved dial consumes an attempt.
+        let dial = reserve()?;
+        if dial.is_some() {
+            self.attempts += 1;
+            self.launches += 1;
+        }
+        Ok(dial)
+    }
+}
+
 // After first admission or manual retry, all reads and echoes share 26 seconds.
 // A fresh signed record can supersede an echo in progress, never a proof.
 async fn find_route(
@@ -731,10 +766,8 @@ async fn find_route(
     mut background_retry: bool,
 ) -> Res<Candidate> {
     use directory::Error;
-    let mut previous = None;
+    let mut probes = ProbeBudget::default();
     let mut grace = true;
-    let mut launches = 0;
-    let mut retried = false;
     // Keep the initial polling cadence for explicit requests and unfinished pairings.
     let mut wait = if background_retry { 4000 } else { 180 };
     let mut probe = None;
@@ -781,7 +814,7 @@ async fn find_route(
         current = false;
         match response {
             Ok((seq, routes, age, validity)) => {
-                if previous.is_some_and(|prior| seq < prior) {
+                if probes.sequence.is_some_and(|prior| seq < prior) {
                     return Err("lookup");
                 }
                 // A failed echo or one held through a long lookup gets one
@@ -789,12 +822,8 @@ async fn find_route(
                 if matches!(&completed, Some(Ok(t)) if !t.usable()) {
                     completed = None;
                 }
-                let retry = previous == Some(seq)
-                    && probe.is_none()
-                    && completed.is_none()
-                    && !retried
-                    && launches < 3;
-                if previous != Some(seq) || retry {
+                let changed = probes.sequence != Some(seq);
+                if changed || (probe.is_none() && completed.is_none() && probes.can_retry()) {
                     if grace
                         && (age >= routing::LISTEN_WINDOW.as_secs() || service.prior == Some(seq))
                     {
@@ -803,19 +832,16 @@ async fn find_route(
                         continue;
                     }
                     grace = false;
-                    if launches == 3 {
-                        return Err("route limit");
-                    }
-                    launches += 1;
-                    retried = retry;
-                    previous = Some(seq);
+                    // Retire a superseded echo even if the pool is full.
                     completed = None;
-                    probe = Some(Box::pin(routing::probe_saved(
-                        connector.clone(),
-                        routes,
-                        validity,
-                    )));
-                    wait = 650;
+                    drop(probe.take());
+                    let next =
+                        probes.start(seq, || routing::probe_saved(&connector, routes, validity))?;
+                    probe = next.map(Box::pin);
+                    // Repeated refusals on the same record keep the backoff.
+                    if changed || probe.is_some() {
+                        wait = 650;
+                    }
                 }
                 current = true;
             }
@@ -872,4 +898,31 @@ async fn find_route(
         wait = (wait * 2).min(if idle { 8000 } else { 2000 });
     }
     Err("no contact")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProbeBudget;
+
+    #[test]
+    fn only_admitted_dials_spend_the_retry_and_search_limits() {
+        let mut probes = ProbeBudget::default();
+        let full = || Ok(None::<()>);
+        let ready = || Ok(Some(()));
+        for _ in 0..3 {
+            assert_eq!(probes.start(7, full), Ok(None));
+            assert!(probes.can_retry());
+        }
+        assert_eq!(probes.start(7, ready), Ok(Some(())));
+        assert_eq!(probes.start(7, full), Ok(None));
+        assert_eq!(probes.start(7, ready), Ok(Some(())));
+        assert!(!probes.can_retry());
+        assert_eq!(probes.start::<()>(7, || panic!()), Err("route limit"));
+
+        assert_eq!(probes.start(8, full), Ok(None));
+        assert_eq!(probes.sequence, Some(8));
+        assert_eq!(probes.start(8, ready), Ok(Some(())));
+        assert!(!probes.can_retry());
+        assert_eq!(probes.start::<()>(9, || panic!()), Err("route limit"));
+    }
 }

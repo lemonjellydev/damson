@@ -278,9 +278,22 @@ impl Connector {
     /// On a failed probe, `NotConnected` indicates that the local endpoint
     /// lacked a relay connection. A missing friend alone does not establish this.
     pub async fn connect(&self, route: RelayRoute, end: Instant) -> io::Result<Tunnel> {
+        self.try_connect(route, end)?.await
+    }
+
+    /// Reserve one endpoint before starting a dial. A full pool returns
+    /// `WouldBlock` without contacting the operator. Dropping the unpolled
+    /// future releases the reservation.
+    pub fn try_connect(
+        &self,
+        route: RelayRoute,
+        end: Instant,
+    ) -> io::Result<impl Future<Output = io::Result<Tunnel>> + '_> {
         self.destination(route)?;
         let slot = self.pool.reserve(1)?.take()?;
-        self.connect_with(slot, route, end).await
+        // The connection future holds the endpoint setup state. Keep it
+        // off the caller's stack while racing the two operators.
+        Ok(Box::pin(self.connect_with(slot, route, end)))
     }
 
     async fn connect_with(

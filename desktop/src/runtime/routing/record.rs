@@ -682,6 +682,44 @@ mod tests {
         Current::new(&Secret::new([11; 32]), b"from", b"to", TIME).unwrap()
     }
     #[test]
+    fn a_full_pool_defers_the_same_saved_route_until_a_slot_returns() {
+        use super::super::probe_saved;
+        use std::time::{Duration, Instant};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let pair = routes();
+            let operators = pair.map(|route| {
+                let url = format!("http://127.0.0.1:{}/", route.number)
+                    .parse()
+                    .unwrap();
+                (route.number, url)
+            });
+            let connector =
+                damson_relay::Connector::new(rt.handle().clone(), 1, operators).unwrap();
+            let end = Instant::now() + Duration::from_secs(5);
+            let record = Validity {
+                earliest: 0,
+                ends: u64::MAX,
+                until: end,
+            };
+            let held = connector.try_connect(pair[0], end).unwrap();
+            for _ in 0..3 {
+                assert!(probe_saved(&connector, pair, record).unwrap().is_none());
+            }
+            drop(held);
+            let probe = probe_saved(&connector, pair, record).unwrap().unwrap();
+            assert_eq!(connector.available_slots(), 0);
+            drop(probe);
+            connector.close(end).await.unwrap();
+        });
+    }
+
+    #[test]
     fn only_a_matching_friend_can_read_a_current_record() {
         let own = link();
         let other = link();

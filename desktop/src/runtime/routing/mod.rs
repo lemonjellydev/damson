@@ -172,6 +172,22 @@ async fn admission_window(status: &[damson_relay::ListenerStatus; 2], extend: Op
 }
 
 impl Offers {
+    pub(crate) async fn for_reconnect(connector: Arc<Connector>) -> Res<Self> {
+        // A pair must reserve room for all candidates before contacting
+        // either operator. Wait briefly for earlier registrations to finish.
+        const SLOT_WAIT: Duration = Duration::from_millis(1600);
+        const SLOT_CHECK: Duration = Duration::from_millis(200);
+        let deadline = Instant::now() + SLOT_WAIT;
+        while connector.available_slots() < IDS.len() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            sleep(remaining.min(SLOT_CHECK)).await;
+        }
+        Self::create(connector).await
+    }
+
     pub(crate) async fn create(connector: Arc<Connector>) -> Res<Self> {
         let mut order = IDS;
         let random = step(crate::runtime::vault::random::<3>(), "select")?;
@@ -360,39 +376,51 @@ async fn first_reachable<T>(
     }
 }
 // Race only the reachability echo. Only the winner may begin a proof.
-async fn dial(connector: &Connector, route: RelayRoute, validity: record::Validity) -> Res<Tunnel> {
-    let end = validity.check()?;
-    let t = connector
-        .connect(route, end)
-        .await
-        .map_err(|_| "no-route")?;
+async fn dial(
+    connect: impl Future<Output = io::Result<Tunnel>>,
+    validity: record::Validity,
+) -> Res<Tunnel> {
+    validity.check()?;
+    let t = connect.await.map_err(|_| "no-route")?;
     validity.check()?;
     Ok(t)
 }
 
-pub(crate) async fn probe_saved(
-    connector: Arc<Connector>,
+pub(crate) fn probe_saved(
+    connector: &Connector,
     pair: Pair,
     validity: record::Validity,
-) -> Res<Candidate> {
+) -> Res<Option<impl Future<Output = Res<Candidate>> + '_>> {
     if !connector.approves(pair) {
         return Err("route");
     }
-    let until = validity.check()?;
-    let echo = first_reachable(
-        dial(&connector, pair[0], validity),
-        dial(&connector, pair[1], validity),
-        Duration::from_millis(1500),
-    );
-    let link = tokio::time::timeout_at(until.into(), echo)
-        .await
-        .map_err(|_| "expired")??;
-    validity.check()?;
-    Ok(Candidate {
-        link,
-        validity,
-        received: Instant::now(),
-    })
+    // Both operators share one pool. Only a refusal before the first
+    // dial leaves the attempt available for a later directory read.
+    let start = validity
+        .check()
+        .map(|until| (until, connector.try_connect(pair[0], until)));
+    if let Ok((_, Err(error))) = &start
+        && error.kind() == io::ErrorKind::WouldBlock
+    {
+        return Ok(None);
+    }
+    Ok(Some(async move {
+        let (until, primary) = start?;
+        let echo = first_reachable(
+            dial(async { primary?.await }, validity),
+            dial(connector.connect(pair[1], until), validity),
+            Duration::from_millis(1500),
+        );
+        let link = tokio::time::timeout_at(until.into(), echo)
+            .await
+            .map_err(|_| "expired")??;
+        validity.check()?;
+        Ok(Candidate {
+            link,
+            validity,
+            received: Instant::now(),
+        })
+    }))
 }
 
 #[cfg(test)]

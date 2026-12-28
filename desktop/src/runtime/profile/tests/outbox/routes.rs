@@ -441,6 +441,55 @@ fn a_deferred_friend_waits_while_other_registrations_start() {
 }
 
 #[test]
+fn a_waiting_registration_uses_returned_slots_unless_the_friend_was_removed() {
+    use crate::runtime::routing::{IDS, Offers};
+    use std::task::{Context, Waker};
+
+    for remove in [false, true] {
+        with_routes(listened_for(1), |pair, worker, _| {
+            let connector = worker.routes.as_ref().unwrap().links.saved.clone();
+            let peer = damson_transport::pairing::RelayRoute {
+                number: IDS[0],
+                endpoint: *iroh::SecretKey::generate().public().as_bytes(),
+            };
+            let capacity = connector.available_slots();
+            let end = until();
+            let held: Vec<_> = (0..capacity)
+                .map(|_| connector.try_connect(peer, end).unwrap())
+                .collect();
+            assert_eq!(connector.available_slots(), 0);
+
+            if remove {
+                worker.command(Ask::GoOnline);
+                worker.poll();
+                assert!(worker.talks[0].routed.is_some());
+                worker.command(Ask::Manage {
+                    chat: ChatId(0),
+                    ticket: Ticket(1),
+                    change: Management::Remove,
+                });
+                assert!(journals(pair).is_empty());
+                drop(held);
+                std::thread::sleep(Duration::from_millis(300));
+                worker.poll();
+                assert_eq!(connector.available_slots(), capacity);
+            } else {
+                // Poll once while full so the same future must resume.
+                let mut registration = Box::pin(Offers::for_reconnect(connector.clone()));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(registration.as_mut().poll(&mut cx).is_pending());
+                drop(held);
+                while connector.available_slots() == capacity {
+                    assert!(Instant::now() < end);
+                    assert!(registration.as_mut().poll(&mut cx).is_pending());
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+    }
+}
+
+#[test]
 fn a_request_that_cannot_register_ends_and_keeps_the_retry_delay() {
     use crate::runtime::routing::Offers;
     use std::task::{Context, Waker};
