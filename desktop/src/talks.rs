@@ -326,9 +326,10 @@ impl Joining {
 /// Action number that authorizes one retry. A running attempt has none.
 fn number(state: Resume) -> Option<u64> {
     match state {
-        Resume::Ready(number) | Resume::Failed(number) | Resume::Unavailable(number) => {
-            Some(number)
-        }
+        Resume::Ready(number)
+        | Resume::Failed(number)
+        | Resume::Unavailable(number)
+        | Resume::ClockBehind(number) => Some(number),
         Resume::Trying | Resume::Lost => None,
     }
 }
@@ -3330,6 +3331,7 @@ mod tests {
             Resume::Ready(70),
             Resume::Failed(70),
             Resume::Unavailable(70),
+            Resume::ClockBehind(70),
         ] {
             // An action number can equal the row ID of another contact.
             let people = [

@@ -747,6 +747,13 @@ pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) ->
             ADD_FRIEND,
         );
     }
+    if chat.route == Route::ClockBehind && connection == Connection::Online {
+        return say(
+            "Check your date and time",
+            "Damson will retry every minute.",
+            "",
+        );
+    }
     if chat.route == Route::Unavailable && connection == Connection::Online {
         return say(
             "Can't read or save the connection",
@@ -1174,6 +1181,7 @@ pub fn unfinished(talks: &Talks) -> Vec<UnfinishedItem> {
             Resume::Ready(_) | Resume::Trying => "",
             Resume::Failed(_) => "Couldn't connect.",
             Resume::Unavailable(_) => "Storage error.",
+            Resume::ClockBehind(_) => "Check date and time.",
             Resume::Lost => "Use a new code.",
         };
         let shared = if talks.chats.iter().any(|c| same(&c.name)) {
@@ -2290,6 +2298,12 @@ mod tests {
             }
         }
         friend.presence = Presence::Offline;
+        friend.route = Route::ClockBehind;
+        let (notice, writable) = shown(&mut talks, &friend, Connection::Online);
+        assert_eq!(notice.headline, "Check your date and time");
+        assert!(notice.action.is_empty() && writable && !read_only(&friend));
+        let (notice, _) = shown(&mut talks, &friend, Connection::Offline);
+        assert_eq!(notice.action, GO_ONLINE);
         friend.route = Route::Unavailable;
         let (notice, writable) = shown(&mut talks, &friend, Connection::Online);
         assert_eq!(notice.headline, "Can't read or save the connection");
@@ -2413,6 +2427,7 @@ mod tests {
             person(3, "Charlie", Resume::Failed(11)),
             person(4, "Delta", Resume::Unavailable(12)),
             person(5, "Echo", Resume::Lost),
+            person(6, "Foxtrot", Resume::ClockBehind(13)),
         ];
         talks.hear(Tell::Unfinished(None, people));
         let shown = |talks: &Talks| -> Vec<(String, bool)> {
@@ -2425,8 +2440,12 @@ mod tests {
         assert_eq!(before[2], ("Couldn't connect.".into(), false));
         assert_eq!(before[3], ("Storage error.".into(), false));
         assert_eq!(before[4], ("Use a new code.".into(), false));
+        assert_eq!(before[5], ("Check date and time.".into(), false));
         let lost = unfinished(&talks).into_iter().map(|p| p.lost);
-        assert_eq!(lost.collect::<Vec<_>>(), [false, false, false, false, true]);
+        assert_eq!(
+            lost.collect::<Vec<_>>(),
+            [false, false, false, false, true, false]
+        );
         assert!(talks.resume(5).is_none());
         // A new attempt hides the previous result.
         for id in [3, 4] {

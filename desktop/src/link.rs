@@ -405,6 +405,8 @@ pub enum Route {
     Damaged,
     /// A failed read or write will be retried automatically.
     Unavailable,
+    /// The local journal belongs to a later routing day.
+    ClockBehind,
 }
 
 impl Route {
@@ -625,6 +627,7 @@ pub enum Resume {
     Trying,
     Failed(u64),
     Unavailable(u64),
+    ClockBehind(u64),
     /// The route record is missing or damaged. Only a new code can help.
     Lost,
 }

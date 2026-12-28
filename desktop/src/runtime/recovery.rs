@@ -38,7 +38,10 @@ impl Recovery {
 
     fn accepts(&self, action: u64) -> bool {
         match self.state {
-            Resume::Ready(id) | Resume::Failed(id) | Resume::Unavailable(id) => id == action,
+            Resume::Ready(id)
+            | Resume::Failed(id)
+            | Resume::Unavailable(id)
+            | Resume::ClockBehind(id) => id == action,
             Resume::Trying | Resume::Lost => false,
         }
     }
@@ -243,12 +246,19 @@ impl Worker<'_> {
             {
                 Ok(job) => {
                     talk.routed = Some(job);
-                    if talk.route.needs_pairing() {
+                    if talk.route.needs_pairing() || talk.route == Route::ClockBehind {
                         self.set_route(i, Route::Ready);
                     }
                 }
                 Err(Error::Missing) => self.needs_pairing(i, Route::Missing),
                 Err(Error::Damaged) => self.needs_pairing(i, Route::Damaged),
+                Err(Error::Rollback) => {
+                    // Only the local journal has been read. A remote reply
+                    // cannot trigger this notice or replace the checkpoint.
+                    self.set_route(i, Route::ClockBehind);
+                    self.retry_failed(i, Resume::ClockBehind);
+                    self.talks[i].retry = Instant::now() + RECORD_CHECK;
+                }
                 Err(Error::Storage) => {
                     self.set_route(i, Route::Unavailable);
                     self.retry_failed(i, Resume::Unavailable);

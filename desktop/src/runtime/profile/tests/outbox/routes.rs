@@ -225,6 +225,74 @@ fn route(rx: &Receiver<Tell>) -> Option<Route> {
         .last()
 }
 
+fn future_journal(worker: &Worker<'_>) {
+    let profile = &worker.profile;
+    let friend = profile.friend(ChatId(0));
+    record::retire(profile, friend).unwrap();
+    let later = crate::runtime::network::now() as u64 + 2 * 86_400;
+    record::install_at(profile, friend, later);
+}
+
+#[test]
+fn a_later_routing_day_preserves_the_queue_and_reports_the_clock() {
+    with_routes(Vec::new(), |pair, worker, rx| {
+        accept(pair, worker);
+        worker.command(Ask::GoOffline);
+        worker.command(send(1, "queued"));
+        future_journal(worker);
+        let saved = contents(pair);
+        let friend = worker.profile.friend(ChatId(0)).clone();
+        let pending = |worker: &Worker<'_>| {
+            worker
+                .profile
+                .history
+                .pending(friend.peer, &friend.route)
+                .unwrap()
+        };
+        let queued = pending(worker);
+        assert_eq!(queued.len(), 1);
+        worker.command(Ask::GoOnline);
+        worker.poll();
+        assert_eq!(route(rx), Some(Route::ClockBehind));
+        assert!(worker.talks[0].routed.is_none());
+        assert!(worker.talks[0].retry > Instant::now() + Duration::from_secs(30));
+        worker.command(Ask::Reconnect(ChatId(0)));
+        worker.poll();
+        assert_eq!(worker.talks[0].route, Route::ClockBehind);
+        assert!(worker.talks[0].routed.is_none());
+        assert!(pending(worker) == queued && contents(pair) == saved);
+
+        // Model a successful local check before either relay responds.
+        record::retire(&worker.profile, &friend).unwrap();
+        record::install(&worker.profile, &friend);
+        worker.talks[0].retry = Instant::now();
+        worker.poll();
+        assert!(worker.talks[0].routed.is_some());
+        assert_eq!(route(rx), Some(Route::Ready));
+        assert!(pending(worker) == queued);
+    });
+}
+
+#[test]
+fn a_later_routing_day_leaves_an_unfinished_pairing_retryable() {
+    with_routes(Vec::new(), |pair, worker, rx| {
+        interrupt(pair, worker, CodeProblem::Pending);
+        future_journal(worker);
+        let saved = contents(pair);
+        worker.command(Ask::GoOnline);
+        let action = resume(worker, rx);
+        let Resume::ClockBehind(next) = state(rx) else {
+            panic!("expected a clock warning");
+        };
+        assert_ne!(next, action);
+        worker.command(Ask::ResumePairing(next));
+        worker.poll();
+        assert!(matches!(state(rx), Resume::ClockBehind(id) if id != next));
+        assert!(worker.talks[0].routed.is_none());
+        assert_eq!(contents(pair), saved);
+    });
+}
+
 #[test]
 fn a_pending_contact_without_a_usable_journal_needs_a_new_code() {
     for (lose, _) in LOSSES {

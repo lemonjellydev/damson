@@ -649,7 +649,11 @@ impl Service {
 /// Prepare a synthetic contact that never went through a pairing.
 #[cfg(test)]
 pub(in crate::runtime) fn install(p: &Opened, f: &Friend) {
-    let now = clock().unwrap().as_secs();
+    install_at(p, f, clock().unwrap().as_secs());
+}
+
+#[cfg(test)]
+pub(in crate::runtime) fn install_at(p: &Opened, f: &Friend, now: u64) {
     Prepared::create(
         p.directory(),
         p.identity.public_key(),
