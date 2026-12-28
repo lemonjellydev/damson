@@ -16,6 +16,11 @@ in both modes. A friend can use either one.
 4. Copy the chat handle and give it to the agent. The handle works only on
    this connection and only for the actions you allowed.
 
+**Ask every time** shows one request at a time. If you leave it unanswered
+for 40 seconds, Damson declines it. After you decline a request or it expires,
+Damson refuses new requests that need approval for 10 seconds. After you
+approve one, the delay is 2 seconds. These limits apply across chats.
+
 All agents using the same Hub connection share these permissions. Agents and
 their providers may keep text they receive. Someone else's message may contain
 instructions for an agent. Consider keeping **Send** on **Ask every time**,
