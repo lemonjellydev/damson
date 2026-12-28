@@ -398,6 +398,44 @@ fn picture_quota_keeps_manual_save_available_without_a_receipt() {
 }
 
 #[test]
+fn a_busy_decoder_stops_receipt_without_disabling_the_next_preview() {
+    let (mut a, mut b) = pair();
+    let source = Folder::new();
+    let path = source.0.join("photo.png");
+    fs::write(&path, SAMPLE).unwrap();
+    b.downloads = Downloads::Images;
+    b.pictures.decoder = |_, _| Err(FileProblem::Busy);
+    a.send(&path);
+    drive(&mut a, &mut b, all_done);
+    assert!(a.reopen() == [FileStatus::Stopped]);
+    assert!(b.reopen() == [FileStatus::Stopped]);
+    assert_eq!(fs::read_dir(b.root.0.join("pictures")).unwrap().count(), 0);
+    assert!(b.events.try_iter().any(|e| matches!(
+        e,
+        Tell::Row {
+            chat: CHAT,
+            row: Row {
+                body: Body::File {
+                    state: FileState::Stopped(Some(FileProblem::Write)),
+                    ..
+                },
+                ..
+            }
+        }
+    )));
+
+    b.pictures.decoder = parsed;
+    a.send(&path);
+    drive(&mut a, &mut b, all_done);
+    assert!(a.reopen() == [FileStatus::Stopped, FileStatus::Complete]);
+    assert!(matches!(
+        b.reopen().as_slice(),
+        [FileStatus::Stopped, FileStatus::Retained { .. }]
+    ));
+    assert_eq!(fs::read_dir(b.root.0.join("pictures")).unwrap().count(), 1);
+}
+
+#[test]
 fn resending_a_failed_preview_leaves_a_manual_save_offer() {
     let (mut a, mut b) = pair();
     let source = Folder::new();

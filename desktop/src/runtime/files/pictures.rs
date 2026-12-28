@@ -230,7 +230,12 @@ impl Receive {
         }
         #[cfg(target_os = "macos")]
         let started = Instant::now();
-        let picture = (self.decoder)(self.kind, &data)?;
+        // The transfer already owns its slot. Decoder contention here
+        // prevents saving this copy and leaves the next offer eligible.
+        let picture = (self.decoder)(self.kind, &data).map_err(|why| match why {
+            FileProblem::Busy => FileProblem::Write,
+            other => other,
+        })?;
         let extent = (picture.width, picture.height);
         drop(picture);
         let (path, binding) = self.storage.location(id, row, &self.name, self.size)?;
