@@ -768,6 +768,23 @@ impl ProbeBudget {
     }
 }
 
+// Leave eight seconds of the listener window for directory latency and the echo.
+const IDLE_READ_INTERVAL: Duration = Duration::from_secs(14);
+const _: () = assert!(IDLE_READ_INTERVAL.as_secs() + 8 <= routing::LISTEN_WINDOW.as_secs());
+
+fn next_read(
+    requested: tokio::time::Instant,
+    retry: tokio::time::Instant,
+    quiet: bool,
+) -> tokio::time::Instant {
+    if quiet {
+        // Queue and lookup time count toward the interval between requests.
+        retry.max(requested + IDLE_READ_INTERVAL)
+    } else {
+        retry
+    }
+}
+
 // After first admission or manual retry, all reads and echoes share 26 seconds.
 // A fresh signed record can supersede an echo in progress, never a proof.
 async fn find_route(
@@ -779,7 +796,7 @@ async fn find_route(
 ) -> Res<Candidate> {
     use directory::Error;
     let mut probes = ProbeBudget::default();
-    let mut grace = true;
+    let mut awaiting_route = true;
     let mut waited = false;
     // Keep the initial polling cadence for explicit requests and unfinished pairings.
     let mut wait = if background_retry { 4000 } else { 180 };
@@ -792,6 +809,7 @@ async fn find_route(
         if matches!(completed, Some(Err(_))) {
             completed = None;
         }
+        let read_at = tokio::time::Instant::now();
         let response = {
             let started = std::sync::atomic::AtomicBool::new(false);
             let query = service.find(&IDS, &started);
@@ -826,6 +844,9 @@ async fn find_route(
         };
         current = false;
         let mut pause_from = None;
+        let quiet = background_retry
+            && awaiting_route
+            && matches!(response, Err(Error::NotFound | Error::Expired));
         match response {
             Ok((seq, routes, age, validity)) => {
                 if probes.sequence.is_some_and(|prior| seq < prior) {
@@ -838,14 +859,14 @@ async fn find_route(
                 }
                 let changed = probes.sequence != Some(seq);
                 if changed || (probe.is_none() && completed.is_none() && probes.can_retry()) {
-                    if grace
+                    if awaiting_route
                         && (age >= routing::LISTEN_WINDOW.as_secs() || service.prior == Some(seq))
                     {
-                        grace = false;
+                        awaiting_route = false;
                         tokio::time::sleep(Duration::from_millis(500)).await;
                         continue;
                     }
-                    grace = false;
+                    awaiting_route = false;
                     // Retire a superseded echo even if the pool is full.
                     completed = None;
                     drop(probe.take());
@@ -893,9 +914,9 @@ async fn find_route(
             }
             wait = 180;
         }
-        let delay = tokio::time::sleep_until(
-            pause_from.unwrap_or_else(tokio::time::Instant::now) + Duration::from_millis(wait),
-        );
+        let retry =
+            pause_from.unwrap_or_else(tokio::time::Instant::now) + Duration::from_millis(wait);
+        let delay = tokio::time::sleep_until(next_read(read_at, retry, quiet));
         if let Some(op) = probe.as_mut() {
             tokio::pin!(delay);
             tokio::select! {
@@ -930,7 +951,17 @@ async fn find_route(
 
 #[cfg(test)]
 mod tests {
-    use super::ProbeBudget;
+    use super::{Duration, ProbeBudget, next_read};
+
+    #[test]
+    fn idle_reads_include_lookup_time_and_keep_longer_backoffs() {
+        let start = tokio::time::Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert_eq!(next_read(start, at(4), true), at(14));
+        assert_eq!(next_read(start, at(11), true), at(14));
+        assert_eq!(next_read(start, at(17), true), at(17));
+        assert_eq!(next_read(start, at(4), false), at(4));
+    }
 
     #[test]
     fn only_admitted_dials_spend_the_retry_and_search_limits() {
