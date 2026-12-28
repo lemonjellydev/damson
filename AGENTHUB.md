@@ -44,7 +44,7 @@ message already queued.
 
 ## Native integration
 
-The [manifest](../agenthub.json) declares native archives for Apple silicon
+The [manifest](agenthub.json) declares native archives for Apple silicon
 and Windows x64. AgentHub runs the desktop executable in the foreground with
 `--agenthub-start`. The independent `--agenthub-mcp` process speaks MCP on
 standard input and output. It does not open a profile or start the desktop.
