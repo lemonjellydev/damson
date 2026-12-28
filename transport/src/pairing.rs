@@ -785,18 +785,28 @@ impl Invitation {
             return Err(refused());
         }
         // Never carry an old decision over to the replacement connection.
-        active.latest.insert(pending.proven.to_vec(), sequence);
+        let previous = active.latest.insert(pending.proven.to_vec(), sequence);
         incoming.replaces = active
             .pending
             .iter()
             .find_map(|(&prior, other)| (other.proven == pending.proven).then_some(prior));
         if let Some(prior) = incoming.replaces {
             active.pending.remove(&prior);
+        } else if let Some(earlier) = active
+            .incoming
+            .iter_mut()
+            .flatten()
+            .find(|other| Some(other.sequence) == previous)
+        {
+            // A retry can overtake a READY write on the other relay. Only the
+            // newest attempt keeps the original row visible until publication.
+            incoming.replaces = earlier.replaces.take();
         }
         let reserved = active
             .incoming
             .iter()
             .flatten()
+            .filter(|i| active.latest.values().any(|&n| n == i.sequence))
             .filter_map(|i| i.acknowledging);
         if reserved.clone().any(|other| other == id)
             || active.pending.len() + reserved.count() >= MAX_PENDING

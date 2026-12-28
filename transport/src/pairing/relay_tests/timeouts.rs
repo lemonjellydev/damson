@@ -124,6 +124,63 @@ fn the_last_decline_finishes_without_blocking_the_invitation_owner() -> io::Resu
     Ok(())
 }
 
+fn retry_while_reply_is_pending(others: usize) -> io::Result<()> {
+    let until = Instant::now() + REQUEST_TIMEOUT;
+    let mut invite = Invitation::create_relayed(&profile("North"), PAIR)?;
+    let person = profile("South");
+    let original = send(&mut invite, &person, 0, until)?;
+    let mut unrelated = Vec::new();
+    for _ in 0..others {
+        unrelated.push(send(&mut invite, &profile("West"), 1, until)?);
+    }
+
+    let code = RelayCode::parse(&invite.code()?, |pair| pair == PAIR)?;
+    let line = Arc::new(Line::default());
+    let (a, b) = streams()?;
+    invite.begin_relay_receive(Buffered(TestStream(a, PAIR[0]), line.clone()), until)?;
+    let _opening = code.begin_request(&person, TestStream(b, PAIR[0]), until)?;
+    let (release, resume) = std::sync::mpsc::channel();
+    // Hold READY after the handshake so the other relay can finish first.
+    let mut hold = Some(resume);
+    while !invite.replacing(original.id()) {
+        assert!(Instant::now() < until);
+        let event = invite.poll_receive_if(|_| {
+            *line.resume.lock().unwrap() = hold.take();
+            true
+        });
+        assert!(event.is_none());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(invite.interrupter(original.id()).is_err());
+    let result = send(&mut invite, &person, 1, until);
+    release.send(()).unwrap();
+    let latest = result?;
+    assert!(!invite.replacing(original.id()));
+    loop {
+        if let Some(stale) = invite.poll_receive() {
+            assert!(stale.is_err());
+            break;
+        }
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let pending = invite.pending();
+    assert_eq!(pending.len(), others + 1);
+    assert!(pending.contains(&latest.id()));
+    assert!(unrelated.iter().all(|other| pending.contains(&other.id())));
+    Ok(())
+}
+
+#[test]
+fn retry_keeps_one_row_while_the_first_reply_is_pending() -> io::Result<()> {
+    retry_while_reply_is_pending(0)
+}
+
+#[test]
+fn retry_reuses_the_last_slot_while_the_first_reply_is_pending() -> io::Result<()> {
+    retry_while_reply_is_pending(MAX_PENDING - 1)
+}
+
 #[test]
 fn a_block_during_the_ready_write_prevents_publication() -> io::Result<()> {
     let mut invite = Invitation::create_relayed(&profile("North"), PAIR)?;
