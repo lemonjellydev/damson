@@ -40,6 +40,70 @@ fn admitted_paths_keep_capacity_when_every_listener_slot_is_in_use() {
 }
 
 #[test]
+fn revoked_observation_releases_its_place_before_lookup() {
+    let rt = runtime();
+    rt.block_on(async {
+        let c = Connector::with_path_slots(rt.handle().clone(), 1, 1, [(1, url(65535))]).unwrap();
+        let pool = &c.pool;
+        let ordinary = pool.reserve(1).unwrap();
+        let path = pool.path_slot().unwrap();
+        let end = Instant::now() + Duration::from_secs(2);
+        let active = AtomicBool::new(true);
+        let wanted = || active.load(Ordering::Acquire);
+        let waiting = pool.pending(pool.observation_slot(end, &wanted));
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("a full pool cannot grant an observation"),
+            _ = tokio::task::yield_now() => {}
+        }
+        active.store(false, Ordering::Release);
+        drop(path);
+        assert_eq!(kind(waiting.await), ErrorKind::ConnectionAborted);
+        assert_eq!(pool.slots.available_permits(), 1);
+        assert!(pool.path_slot().is_ok());
+        drop(ordinary);
+        c.close(end).await.unwrap();
+    });
+}
+
+#[test]
+fn observation_waits_for_local_capacity_within_the_original_deadline() {
+    let rt = runtime();
+    rt.block_on(async {
+        let c = Connector::with_path_slots(rt.handle().clone(), 1, 1, [(1, url(65535))]).unwrap();
+        let pool = &c.pool;
+        let held = pool.reserve(1).unwrap();
+        let path = pool.path_slot().unwrap();
+        let active = || true;
+        let short = Instant::now() + Duration::from_millis(40);
+        let expired = pool.pending(pool.observation_slot(short, &active)).await;
+        assert_eq!(kind(expired), ErrorKind::TimedOut);
+        assert_eq!(pool.slots.available_permits(), 0);
+
+        let end = Instant::now() + Duration::from_secs(2);
+        let first = pool.pending(pool.observation_slot(end, &active));
+        let second = pool.pending(pool.observation_slot(end, &active));
+        tokio::pin!(first, second);
+        tokio::select! {
+            biased;
+            _ = &mut first => panic!("first waiter has no slot"),
+            _ = &mut second => panic!("second waiter has no slot"),
+            _ = tokio::task::yield_now() => {}
+        }
+        drop(path);
+        let acquired = first.await.unwrap();
+        assert_eq!(pool.slots.available_permits(), 0);
+        let shutdown = c.close(Instant::now() + Duration::from_millis(40));
+        let (canceled, closing) = tokio::join!(second, shutdown);
+        assert_eq!(kind(canceled), ErrorKind::ConnectionAborted);
+        assert_eq!(kind(closing), ErrorKind::TimedOut);
+        drop((held, acquired));
+        c.close(end).await.unwrap();
+    });
+}
+
+#[test]
 fn concurrent_listener_reservations_leave_the_path_allowance_available() {
     let rt = runtime();
     let connector =

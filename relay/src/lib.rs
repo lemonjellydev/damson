@@ -115,6 +115,35 @@ impl Pool {
         self.acquire(1, 0)?.take()
     }
 
+    // Poll under the same lock as ordinary reservations. Otherwise taking
+    // a path slot could race their check for spare capacity.
+    async fn observation_slot(
+        &self,
+        end: Instant,
+        active: &impl Fn() -> bool,
+    ) -> io::Result<OwnedSemaphorePermit> {
+        self.check()?;
+        if !active() {
+            return Err(stopped());
+        }
+        let end = end.min(Instant::now() + Duration::from_secs(1));
+        let next = self.slots.clone().acquire_owned();
+        tokio::pin!(next);
+        let acquire = std::future::poll_fn(|cx| {
+            let _guard = self.admission.lock().map_err(|_| stopped())?;
+            next.as_mut().poll(cx).map_err(|_| stopped())
+        });
+        let slot = until(end, acquire).await?;
+        self.check()?;
+        if !active() {
+            return Err(stopped());
+        }
+        if Instant::now() >= end {
+            return Err(expired());
+        }
+        Ok(slot)
+    }
+
     // Reserve the entire set atomically so concurrent listener rotations
     // cannot consume capacity needed to replace a working connection.
     fn acquire(&self, count: usize, spare: u32) -> io::Result<Reservation> {

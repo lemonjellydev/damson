@@ -141,21 +141,23 @@ impl super::Connector {
     /// one fresh IPv4 socket. The observation endpoint has no application ALPN,
     /// peer lookup, port mapping or peer dialer. It must release its socket
     /// before the address can be offered on the existing encrypted stream.
+    /// Check the caller's authorization again after waiting for capacity.
     pub fn observe(
         &self,
         number: u8,
         end: std::time::Instant,
         public: fn(std::net::Ipv4Addr) -> bool,
+        active: impl Fn() -> bool,
     ) -> io::Result<super::direct::Candidate> {
         let url = self
             .operators
             .get(&number)
             .filter(|url| url.scheme() == "https")
             .ok_or_else(denied)?;
-        self.pool.runtime.block_on(
-            self.pool
-                .pending(super::until(end, self.pool.observation(url, public))),
-        )
+        self.pool.runtime.block_on(self.pool.pending(super::until(
+            end,
+            self.pool.observation(url, public, active, end),
+        )))
     }
 }
 
@@ -164,9 +166,11 @@ impl Pool {
         self: &Arc<Self>,
         url: &RelayUrl,
         public: fn(std::net::Ipv4Addr) -> bool,
+        active: impl Fn() -> bool,
+        end: std::time::Instant,
     ) -> io::Result<super::direct::Candidate> {
         use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-        let permit = self.path_slot()?;
+        let permit = self.observation_slot(end, &active).await?;
         let host = url.host_str().ok_or_else(denied)?;
         let ip = self
             .names
@@ -178,6 +182,9 @@ impl Pool {
                 _ => None,
             })
             .ok_or_else(denied)?;
+        if !active() {
+            return Err(stopped());
+        }
         let port = iroh::RelayConfig::from(url.clone())
             .quic
             .ok_or_else(denied)?

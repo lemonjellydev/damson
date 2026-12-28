@@ -149,6 +149,7 @@ impl Policy {
                         control.operator(),
                         limit.min(Instant::now() + OBSERVE),
                         directory::is_public,
+                        || lease.active(),
                     )
                     .ok()
             })
