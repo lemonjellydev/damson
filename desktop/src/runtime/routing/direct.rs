@@ -17,21 +17,24 @@ pub(super) const BURST: usize = 8;
 const OBSERVE: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
-struct Attempts(VecDeque<(PeerId, Instant)>);
+struct Attempts {
+    starts: VecDeque<(PeerId, Instant)>,
+    waiting: VecDeque<PeerId>,
+}
 
 impl Attempts {
     // A canceled check still consumes an allowance. Two listeners for
     // the same friend cannot both reserve a probe in the same interval.
     fn admit(&mut self, peer: PeerId, now: Instant) -> Admission {
         while self
-            .0
+            .starts
             .front()
             .is_some_and(|(_, at)| now.saturating_duration_since(*at) >= WINDOW)
         {
-            self.0.pop_front();
+            self.starts.pop_front();
         }
-        let mut recent = self.0.iter().rev().filter(|(id, _)| *id == peer);
-        if self.0.len() >= PER_PROFILE
+        let mut recent = self.starts.iter().rev().filter(|(id, _)| *id == peer);
+        if self.starts.len() >= PER_PROFILE
             || recent
                 .next()
                 .is_some_and(|(_, at)| now.saturating_duration_since(*at) < COOLDOWN)
@@ -39,12 +42,23 @@ impl Attempts {
         {
             return Admission::Deny;
         }
-        if let Some((_, at)) = self.0.iter().rev().nth(BURST - 1)
-            && now.saturating_duration_since(*at) < Duration::from_secs(1)
-        {
-            return Admission::Retry(*at + Duration::from_secs(1));
+        let mut free = BURST;
+        for &(_, at) in self.starts.iter().rev() {
+            if now.saturating_duration_since(at) >= Duration::from_secs(1) {
+                break;
+            }
+            free -= 1;
+            if free == 0 {
+                return Admission::Retry(at + Duration::from_secs(1));
+            }
         }
-        self.0.push_back((peer, now));
+        // Each earlier waiter has first claim on one opening. Charge only
+        // actual starts, since delayed workers may wake in the same interval.
+        let ahead = self.waiting.iter().take_while(|&&id| id != peer).count();
+        if ahead >= free {
+            return Admission::Wait;
+        }
+        self.starts.push_back((peer, now));
         Admission::Allow
     }
 }
@@ -53,6 +67,7 @@ impl Attempts {
 enum Admission {
     Allow,
     Retry(Instant),
+    Wait,
     Deny,
 }
 
@@ -68,34 +83,51 @@ fn allowed(addr: SocketAddrV4, seeds: &[SocketAddrV4]) -> bool {
         && !seeds.iter().any(|seed| seed.ip() == addr.ip())
 }
 
+// The setup worker holds the authenticated relay until both peers
+// finish negotiation. Messages can flow only after it returns.
+fn reserve(queue: &Mutex<Attempts>, peer: PeerId, lease: &Lease, limit: Instant) -> bool {
+    let until = limit.min(Instant::now() + Duration::from_secs(2));
+    let Ok(mut attempts) = queue.lock() else {
+        return false;
+    };
+    if attempts.waiting.contains(&peer) {
+        return false;
+    }
+    attempts.waiting.push_back(peer);
+    let admitted = loop {
+        if !lease.active() {
+            break false;
+        }
+        let now = Instant::now();
+        if now >= until {
+            break false;
+        }
+        let wake = match attempts.admit(peer, now) {
+            Admission::Allow => break true,
+            Admission::Retry(at) if at < until => at,
+            Admission::Wait => until,
+            _ => break false,
+        };
+        drop(attempts);
+        std::thread::sleep(
+            wake.saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(50)),
+        );
+        let Ok(next) = queue.lock() else {
+            return false;
+        };
+        attempts = next;
+    };
+    attempts.waiting.retain(|&id| id != peer);
+    admitted
+}
+
 impl Policy {
     pub(super) fn new(links: Links) -> Self {
         Self {
             links,
             attempts: Arc::default(),
         }
-    }
-
-    // Only the blocking setup worker waits for a slot. The original
-    // stream stays authenticated and available if the burst continues.
-    fn reserve(&self, peer: PeerId, lease: &Lease, limit: Instant) -> bool {
-        let until = limit.min(Instant::now() + Duration::from_secs(2));
-        while lease.active() && Instant::now() < until {
-            let admission = self
-                .attempts
-                .lock()
-                .map(|mut a| a.admit(peer, Instant::now()))
-                .unwrap_or(Admission::Deny);
-            match admission {
-                Admission::Allow => return true,
-                Admission::Retry(at) if at < until => std::thread::sleep(
-                    at.saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(50)),
-                ),
-                _ => return false,
-            }
-        }
-        false
     }
 
     pub(in crate::runtime) fn prepare(
@@ -110,8 +142,7 @@ impl Policy {
             return Ok(None);
         }
         let connector = &self.links.saved;
-        let local = self
-            .reserve(peer, lease, limit)
+        let local = reserve(&self.attempts, peer, lease, limit)
             .then(|| {
                 connector
                     .observe(
@@ -143,6 +174,94 @@ impl Policy {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn later_arrivals_leave_the_next_opening_for_a_waiting_friend() {
+        let mut attempts = Attempts::default();
+        let start = Instant::now();
+        for index in 0..BURST {
+            let at = start + Duration::from_millis(index as u64);
+            assert_eq!(attempts.admit(PeerId(index as u128), at), Admission::Allow);
+        }
+        let first = PeerId(10);
+        let second = PeerId(11);
+        let next = start + Duration::from_secs(1);
+        attempts.waiting.extend([first, second]);
+        assert_eq!(
+            attempts.admit(first, start + Duration::from_millis(100)),
+            Admission::Retry(next)
+        );
+        assert_eq!(attempts.admit(second, next), Admission::Wait);
+        assert_eq!(attempts.admit(first, next), Admission::Allow);
+        attempts.waiting.pop_front();
+        let later = next + Duration::from_millis(1);
+        assert_eq!(attempts.admit(PeerId(12), later), Admission::Wait);
+        assert_eq!(attempts.admit(second, later), Admission::Allow);
+    }
+
+    #[test]
+    fn cancellation_and_duplicate_workers_do_not_remove_another_waiter() {
+        let queue = Mutex::new(Attempts::default());
+        let waiting = PeerId(1);
+        queue.lock().unwrap().waiting.push_back(waiting);
+        let limit = Instant::now() + Duration::from_secs(2);
+        let canceled = Lease::default();
+        canceled.retire();
+        assert!(!reserve(&queue, PeerId(2), &canceled, limit));
+        let active = Lease::default();
+        assert!(!reserve(&queue, waiting, &active, limit));
+        assert!(!reserve(&queue, PeerId(2), &active, Instant::now()));
+        assert!(reserve(&queue, PeerId(2), &active, limit));
+        let attempts = queue.lock().unwrap();
+        assert_eq!(attempts.waiting, [waiting]);
+        assert_eq!(attempts.starts.len(), 1);
+    }
+
+    #[test]
+    fn canceling_a_waiter_gives_the_next_friend_the_first_opening() {
+        let queue = Mutex::new(Attempts::default());
+        let start = Instant::now();
+        for id in 0..BURST {
+            queue
+                .lock()
+                .unwrap()
+                .starts
+                .push_back((PeerId(id as u128), start));
+        }
+        let limit = start + Duration::from_secs(2);
+        let wait_for = |expected: &[PeerId]| {
+            while !queue.lock().unwrap().waiting.iter().eq(expected) {
+                assert!(Instant::now() < limit);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let first = Lease::default();
+        let second = Lease::default();
+        let third = Lease::default();
+        let [a, b, c] = [PeerId(10), PeerId(11), PeerId(12)];
+        std::thread::scope(|scope| {
+            let one = scope.spawn(|| reserve(&queue, a, &first, limit));
+            wait_for(&[a]);
+            let two = scope.spawn(|| reserve(&queue, b, &second, limit));
+            wait_for(&[a, b]);
+            let three = scope.spawn(|| reserve(&queue, c, &third, limit));
+            wait_for(&[a, b, c]);
+
+            first.retire();
+            assert!(!one.join().unwrap());
+            wait_for(&[b, c]);
+
+            // Release one opening at a time while the other starts remain recent.
+            queue.lock().unwrap().starts.pop_front();
+            assert!(two.join().unwrap());
+            wait_for(&[c]);
+            queue.lock().unwrap().starts.pop_front();
+            assert!(three.join().unwrap());
+        });
+        let attempts = queue.lock().unwrap();
+        assert!(attempts.waiting.is_empty());
+        assert_eq!(attempts.starts.len(), BURST);
+    }
 
     #[test]
     fn simultaneous_attempts_and_restarts_share_a_bounded_allowance() {
