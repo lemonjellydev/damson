@@ -23,7 +23,7 @@ use tokio::{
 };
 
 const ALPN: &[u8] = b"damson-relay/1";
-const CLOSE_LIMIT: Duration = Duration::from_secs(6);
+const DIRECT_DRAIN: Duration = Duration::from_secs(6);
 const WINDOW: u32 = 262144;
 
 // Sending an ACK for relay traffic over the direct path can delay its
@@ -66,32 +66,59 @@ struct Guard {
     close: Option<(OwnedSemaphorePermit, JoinHandle<()>)>,
 }
 
-impl Drop for Guard {
-    fn drop(&mut self) {
+impl Guard {
+    fn retire(&mut self) -> Option<JoinHandle<bool>> {
+        let (permit, task) = self.close.take()?;
         let path = self.path.take();
-        let Some((permit, task)) = self.close.take() else {
-            return;
-        };
-        let pool = self.pool.clone();
         let ep = self.ep.clone();
-        self.pool.runtime.spawn(async move {
-            let _slot = permit;
-            let abort = task.abort_handle();
-            let done = timeout(CLOSE_LIMIT, async {
+        Some(self.pool.drain(
+            permit,
+            DIRECT_DRAIN,
+            async move {
                 ep.close().await;
                 task.await.is_ok() && ep.is_closed()
-            })
-            .await;
-            // Normal close drains the final stream data before relinquishing UDP.
-            // Cancellation revokes immediately through Tunnel::interrupt.
-            if let Some(path) = path {
-                path.direct.revoke();
-            }
-            if !matches!(done, Ok(true)) {
-                abort.abort();
+            },
+            move || {
+                if let Some(path) = path {
+                    path.direct.revoke();
+                }
+            },
+        ))
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        drop(self.retire());
+    }
+}
+
+impl Pool {
+    // Iroh marks an endpoint as closing before waiting for QUIC to drain.
+    // A second close can return immediately, so the first future must survive
+    // both the direct path deadline and cancellation of the caller.
+    pub(super) fn drain(
+        self: &Arc<Self>,
+        permit: OwnedSemaphorePermit,
+        grace: Duration,
+        shutdown: impl Future<Output = bool> + Send + 'static,
+        revoke: impl FnOnce() + Send + 'static,
+    ) -> JoinHandle<bool> {
+        let pool = self.clone();
+        self.runtime.spawn(async move {
+            let _slot = permit;
+            let mut shutdown = std::pin::pin!(shutdown);
+            let result = timeout(grace, &mut shutdown).await;
+            revoke();
+            let closed = match result {
+                Ok(closed) => closed,
+                Err(_) => shutdown.await,
+            };
+            if !closed {
                 pool.close_failed.store(true, Ordering::Release);
             }
-        });
+            closed
+        })
     }
 }
 
@@ -192,15 +219,11 @@ impl Pool {
             .global_v4
             .filter(|_| report.udp_v4 && report.mapping_varies_by_dest_ipv4 != Some(true))
             .ok_or_else(denied)?;
-        guard.ep.close().await;
-        let (_, task) = guard.close.as_mut().ok_or_else(stopped)?;
-        let joined = task.await;
-        let _slot = guard.close.take();
-        if joined.is_err() || !guard.ep.is_closed() {
-            self.close_failed.store(true, Ordering::Release);
+        let closing = guard.retire().ok_or_else(stopped)?;
+        drop(guard);
+        if !closing.await.map_err(|_| stopped())? {
             return Err(stopped());
         }
-        drop(guard);
         let socket = tokio::net::UdpSocket::bind(*bound).await?;
         super::direct::Candidate::new(socket, observed, route)
     }

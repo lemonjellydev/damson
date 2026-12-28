@@ -337,3 +337,54 @@ fn canceling_a_pair_returns_its_unused_slots_at_once() {
         assert_eq!(free(), 5);
     });
 }
+
+#[test]
+fn a_draining_endpoint_retains_its_slot_after_direct_access_ends() {
+    let rt = runtime();
+    rt.block_on(async {
+        let c = Connector::new(rt.handle().clone(), 1, []).unwrap();
+        let slot = c.pool.reserve(1).unwrap().take().unwrap();
+        let (release, stalled) = tokio::sync::oneshot::channel();
+        let (revoke, revoked) = tokio::sync::oneshot::channel();
+        let closing = c.pool.drain(
+            slot,
+            Duration::from_millis(5),
+            async move { stalled.await.is_ok() },
+            move || revoke.send(()).unwrap(),
+        );
+        // A canceled observation drops its join handle before shutdown finishes.
+        drop(closing);
+        timeout(Duration::from_secs(2), revoked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.available_slots(), 0);
+        assert!(matches!(c.pool.reserve(1), Err(e) if e.kind() == ErrorKind::WouldBlock));
+        let short = Instant::now() + Duration::from_millis(5);
+        assert_eq!(
+            c.close(short).await.unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+        release.send(()).unwrap();
+        c.close(Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_completed_shutdown_error_remains_visible() {
+    let rt = runtime();
+    rt.block_on(async {
+        let c = Connector::new(rt.handle().clone(), 1, []).unwrap();
+        let slot = c.pool.reserve(1).unwrap().take().unwrap();
+        let job = c
+            .pool
+            .drain(slot, Duration::from_secs(1), async { false }, || {});
+        assert!(!job.await.unwrap());
+        for _ in 0..2 {
+            let end = Instant::now() + Duration::from_secs(1);
+            assert_eq!(c.close(end).await.unwrap_err().kind(), ErrorKind::Other);
+        }
+    });
+}
