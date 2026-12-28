@@ -2,6 +2,9 @@
 #![forbid(unsafe_code)]
 use std::{env, error::Error, path::Path, process::Command};
 
+/// Same version as in `desktop/build.rs` and `desktop/macos/Info.plist`.
+const MACOS: &str = "14.4";
+
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=src/service.m");
     println!("cargo:rerun-if-changed=src/clip.m");
@@ -15,6 +18,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "x86_64" => "x86_64",
         _ => return Err("unsupported macOS architecture".into()),
     };
+    println!("cargo:rustc-env=MACOSX_DEPLOYMENT_TARGET={MACOS}");
     for name in ["service", "clip"] {
         let object = Path::new(&env::var("OUT_DIR")?).join(format!("{name}.o"));
         let source = format!("src/{name}.m");
@@ -22,6 +26,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .args(["-fobjc-arc", "-Wall", "-Wextra", "-Werror", "-arch", arch])
             .args(["-O2", "-c", &source, "-o"])
             .arg(&object)
+            .arg(format!("-mmacosx-version-min={MACOS}"))
             .status()?
             .success()
         {

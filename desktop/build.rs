@@ -1,5 +1,10 @@
 use std::{env, error::Error, fs, path::Path};
 
+/// Oldest supported macOS version, also in `desktop/macos/Info.plist`. The check of
+/// the decoder services needs an XPC function from 14.4. Without a target, clang
+/// assumes the version of the SDK and removes the checks for newer functions.
+const MACOS: &str = "14.4";
+
 fn main() -> Result<(), Box<dyn Error>> {
     if env::var_os("CARGO_CFG_TARGET_OS").as_deref() == Some("macos".as_ref()) {
         let arch = match env::var("CARGO_CFG_TARGET_ARCH")?.as_str() {
@@ -7,6 +12,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "x86_64" => "x86_64",
             _ => return Err("unsupported macOS architecture".into()),
         };
+        println!("cargo:rustc-env=MACOSX_DEPLOYMENT_TARGET={MACOS}");
         let out = env::var("OUT_DIR")?;
         for (source, object, flag) in [
             ("src/runtime/keychain.c", "keychain.o", "-std=c11"),
@@ -26,6 +32,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     flag, "-Wall", "-Wextra", "-Werror", "-arch", arch, "-O2", "-c", source, "-o",
                 ])
                 .arg(&object)
+                .arg(format!("-mmacosx-version-min={MACOS}"))
                 .status()?;
             if !status.success() {
                 return Err(format!("cannot compile {source}").into());

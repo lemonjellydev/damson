@@ -29,7 +29,6 @@ use rusqlite::limits::Limit;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 pub type Tag = [u8; 32];
 
@@ -254,7 +253,12 @@ impl<P: RecordProtection> SqliteHistory<P> {
             flags |= OpenFlags::SQLITE_OPEN_CREATE;
         }
         let mut db = Connection::open_with_flags(directory.join("history.sqlite"), flags)?;
-        db.busy_timeout(Duration::from_secs(2))?;
+        // This fresh connection has no custom busy handler to release. Setting
+        // the timeout in SQL avoids a dependency on sqlite3_set_clientdata.
+        let timeout: i64 = db.query_one("PRAGMA busy_timeout=2000", [], |row| row.get(0))?;
+        if timeout != 2000 {
+            return Err(Error::InvalidStore);
+        }
         db.set_limit(Limit::SQLITE_LIMIT_LENGTH, 128 * 1024)?;
         db.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
         for (setting, wanted) in [

@@ -22,12 +22,16 @@ case "$lower" in
 esac
 main=$2
 helper=$3
+minimum=$(plutil -extract LSMinimumSystemVersion raw -expect string -o - desktop/macos/Info.plist)
 for binary in "$main" "$helper"; do
     case "$binary" in
         /*) ;;
         *) fail "Supply absolute executable paths" ;;
     esac
     [ -f "$binary" ] && [ -x "$binary" ] || fail "Missing executable"
+    # Finder checks only the property list, so it has to match the code.
+    target=$(otool -l "$binary" | awk '$1 == "minos" { print $2 }' | sort -u)
+    [ "$target" = "$minimum" ] || fail "Build both executables for macOS $minimum"
 done
 case "$4" in
     /*) ;;

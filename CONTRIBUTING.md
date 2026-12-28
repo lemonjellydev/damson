@@ -109,8 +109,10 @@ sh desktop/macos/bundle.sh org.example.Damson \
 The script adds the microphone permission description and packages the
 same helper as three XPC services. It checks each service's App Sandbox
 entitlement and verifies the ad hoc signature before placing `Damson.app`
-in the output directory. An existing app stays intact. Use this build
-only for local testing.
+in the output directory. Both executables have to target the version of
+macOS in `desktop/macos/Info.plist`. To change it, also update the two
+`build.rs` files and rebuild both. An existing app stays intact. Use
+this build only for local testing.
 
 Verify that an incoming MP4 shows a still frame until Play is selected.
 Check pause, seek, mute and replay. Verify that an incoming call pauses
