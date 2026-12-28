@@ -39,6 +39,7 @@ struct Line {
     full: AtomicBool,
     reading: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
     writer: Mutex<Option<std::thread::ThreadId>>,
+    resume: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     interrupted: AtomicUsize,
     dropped: AtomicUsize,
 }
@@ -57,6 +58,11 @@ impl RelayStream for Buffered {
     }
     fn write_until(&mut self, data: &[u8], until: Instant) -> io::Result<usize> {
         *self.1.writer.lock().unwrap() = Some(std::thread::current().id());
+        if let Some(resume) = self.1.resume.lock().unwrap().take() {
+            resume
+                .recv_timeout(until.saturating_duration_since(Instant::now()))
+                .map_err(|_| timeout())?;
+        }
         if self.1.full.load(SeqCst) {
             std::thread::sleep(until.saturating_duration_since(Instant::now()));
             return Err(timeout());
@@ -88,9 +94,10 @@ impl Drop for Buffered {
 }
 
 #[test]
-fn ready_and_decline_write_off_the_invitation_owner() -> io::Result<()> {
+fn the_last_decline_finishes_without_blocking_the_invitation_owner() -> io::Result<()> {
     let owner = std::thread::current().id();
     let mut invite = Invitation::create_relayed(&profile("North"), PAIR)?;
+    invite.0.as_mut().unwrap().remaining = 1;
     let code = RelayCode::parse(&invite.code()?, |pair| pair == PAIR)?;
     let line = Arc::new(Line::default());
     let (a, b) = streams()?;
@@ -99,9 +106,20 @@ fn ready_and_decline_write_off_the_invitation_owner() -> io::Result<()> {
     let mut opening = code.begin_request(&profile("South"), TestStream(b, PAIR[0]), until)?;
     let request = ready(&mut invite, &mut opening, until)?;
     assert_ne!(line.writer.lock().unwrap().take().unwrap(), owner);
+    // Poll while the final reply is still in flight. Exhaustion must deny new
+    // attempts without closing the connection carrying that reply.
+    let (release, resume) = std::sync::mpsc::channel();
+    *line.resume.lock().unwrap() = Some(resume);
     invite.begin_decline(request.id(), until)?;
     assert!(invite.pending().is_empty());
+    assert!(invite.code().is_err());
+    assert!(invite.is_active());
+    release.send(()).unwrap();
     assert!(request.decision(until)?.is_none());
+    while invite.is_active() {
+        assert!(Instant::now() < until);
+        std::thread::yield_now();
+    }
     assert_ne!(line.writer.lock().unwrap().take().unwrap(), owner);
     Ok(())
 }

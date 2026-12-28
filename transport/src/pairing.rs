@@ -603,6 +603,7 @@ impl Invitation {
         active.pending.retain(|_, pending| pending.link.waiting());
         if active.remaining == 0
             && active.pending.is_empty()
+            && active.declines.is_empty()
             && active.incoming.iter().all(Option::is_none)
         {
             self.revoke();
