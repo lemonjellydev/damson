@@ -3,6 +3,7 @@
 //! original draft, search or request after the user switches conversations.
 
 use crate::calls::Calls;
+use crate::clips::Clips;
 use crate::keys::Keys;
 use crate::link::{
     Answered, Appearance, Ask, Bond, CallId, Chat, ChatId, CodeProblem, Connection, FileAnswer,
@@ -549,6 +550,8 @@ pub struct Talks {
     pub calls: Calls,
     /// Shared with the windows, which read the pixels while they draw.
     pub screen: Rc<RefCell<Screen>>,
+    /// Shared with the rows, which read the frames while they draw.
+    pub clips: Rc<RefCell<Clips>>,
     tickets: u64,
 }
 
@@ -567,6 +570,8 @@ pub struct Change {
     pub pictures: bool,
     /// The watched screen sent a picture, and whether it can be drawn.
     pub screen: Option<bool>,
+    /// State, position or frame of the open clip.
+    pub clip: bool,
     /// The profile bio or its save result changed.
     pub status: bool,
     pub chats: bool,
@@ -1125,6 +1130,7 @@ impl Talks {
         }
         self.search = Search::default();
         self.status.saving = None;
+        self.clips.borrow_mut().close();
         (self.inviting, self.joining) = (Inviting::Idle, Joining::Idle);
         self.calls.lose();
     }
@@ -1172,6 +1178,26 @@ impl Talks {
                 if self.previews.borrow_mut().hear(chat, row, result) {
                     change.talk = Some(chat);
                 }
+            }
+            Tell::ClipFormat {
+                play,
+                length_ms,
+                sound,
+            } => {
+                let mut clips = self.clips.borrow_mut();
+                change.clip = clips.hear_format(play, length_ms, sound);
+            }
+            Tell::Clip { play, state } => {
+                change.clip = self.clips.borrow_mut().hear(play, state);
+            }
+            Tell::ClipFrame {
+                play,
+                frame,
+                at_ms,
+                picture,
+            } => {
+                let mut clips = self.clips.borrow_mut();
+                change.clip = clips.hear_frame(play, frame, at_ms, picture);
             }
             Tell::Exported { chat, row, result } => {
                 self.previews.borrow_mut().exported(chat, row, result);

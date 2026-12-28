@@ -2,7 +2,7 @@
 //! incoming history row before it can request pixels or an export.
 use super::{io, save::Saving};
 use crate::link::*;
-use crate::picture::{Kind, Picture};
+use crate::picture::Picture;
 use crate::runtime::{
     Worker,
     vault::{self, Secret},
@@ -30,7 +30,7 @@ const MAX_MANUAL_RETRIES: usize = 64;
 const WINDOW_BYTES: u64 = 24 * 1024 * 1024;
 
 type Result<T> = std::result::Result<T, FileProblem>;
-type Decode = fn(Kind, &[u8]) -> Result<Picture>;
+type Decode = fn(MediaKind, &[u8]) -> Result<Picture>;
 
 pub(in crate::runtime) struct Pictures {
     store: Storage,
@@ -68,7 +68,7 @@ pub(super) struct Receive {
     active: Arc<AtomicBool>,
     admission: Arc<Admission>,
     decoder: Decode,
-    kind: Kind,
+    kind: MediaKind,
     name: FileName,
     pub(super) size: u64,
 }
@@ -87,7 +87,7 @@ impl Pictures {
                 key,
             },
             receiving: Arc::default(),
-            decoder: super::decoder::decode,
+            decoder: super::decoder::preview,
             recent: VecDeque::new(),
             preview: None,
             export: None,
@@ -349,7 +349,7 @@ impl Storage {
         name: &FileName,
         size: u64,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        picture_kind(name, size).ok_or(FileProblem::Preview)?;
+        media_kind(name, size).ok_or(FileProblem::Preview)?;
         let (path, binding) = self.location(id, row, name, size)?;
         let data = vault::read(&path, &self.key, &binding, size as usize + vault::OVERHEAD)
             .map_err(|_| FileProblem::Read)?;
@@ -391,6 +391,48 @@ fn failure(chat: ChatId, row: RowId, exporting: bool, why: FileProblem) -> Tell 
 }
 
 impl Worker<'_> {
+    pub(in crate::runtime) fn play_clip(
+        &mut self,
+        chat: ChatId,
+        row: RowId,
+        play: u64,
+        muted: bool,
+    ) {
+        self.clips.clear();
+        let refuse = |why| {
+            self.out.emit(Tell::Clip {
+                play,
+                state: ClipState::Failed(why),
+            })
+        };
+        let Some(peer) = self
+            .profile
+            .friends()
+            .get(chat.0 as usize)
+            .filter(|f| f.bond.is_some())
+            .map(|f| f.peer)
+        else {
+            return refuse(FileProblem::History);
+        };
+        let Ok((id, file)) = self.profile.history.retained_file(peer, row.0) else {
+            return refuse(FileProblem::History);
+        };
+        if preview_kind(&file.name, file.size) != Some(MediaKind::Clip) {
+            return refuse(FileProblem::Preview);
+        }
+        let storage = self.profile.pictures.store.clone();
+        self.clips.open(
+            chat,
+            play,
+            muted,
+            Box::new(move || storage.load(id, row, &file.name, file.size)),
+        );
+        self.out.emit(Tell::Clip {
+            play,
+            state: ClipState::Opening,
+        });
+    }
+
     pub(in crate::runtime) fn read_picture(
         &mut self,
         chat: ChatId,
@@ -414,7 +456,7 @@ impl Worker<'_> {
         let Ok((id, file)) = self.profile.history.retained_file(peer, row.0) else {
             return refuse(FileProblem::History);
         };
-        let Some(kind) = picture_kind(&file.name, file.size) else {
+        let Some(kind) = media_kind(&file.name, file.size) else {
             return refuse(FileProblem::Preview);
         };
         let store = self.profile.pictures.store.clone();
@@ -450,7 +492,7 @@ mod tests {
     use crate::picture::Frame;
     use damson_core::PeerId;
 
-    fn decode(_: Kind, data: &[u8]) -> Result<Picture> {
+    fn decode(_: MediaKind, data: &[u8]) -> Result<Picture> {
         assert_eq!(data, b"private");
         Ok(Picture {
             width: 1,

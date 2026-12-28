@@ -153,7 +153,7 @@ pub struct App {
     /// Commands awaiting worker capacity, in submission order.
     asks: VecDeque<Ask>,
     /// The worker exited unexpectedly. Disable actions that require persistence or delivery.
-    broken: bool,
+    pub broken: bool,
     /// Latest permitted exit time once shutdown has started.
     ending: Option<Instant>,
     /// Quit is waiting for outstanding draft saves.
@@ -376,6 +376,7 @@ impl App {
         self.show_me();
         self.show_status();
         self.show_talk();
+        self.show_clip();
         self.show_call();
         self.show_invite();
         self.show_found();
@@ -513,6 +514,9 @@ impl App {
             Some(true) => return self.show_picture(),
             Some(false) => return self.refuse_picture(),
             None => {}
+        }
+        if change.clip {
+            return self.show_clip();
         }
         if change.look {
             let ask = self.talks.next_look();
@@ -931,6 +935,7 @@ impl App {
     }
 
     pub fn show_talk(&mut self) {
+        self.leave_clip();
         self.show_selected();
         self.show_call_window();
         let chat = self.current.and_then(|id| self.talks.chat(id)).cloned();
@@ -1036,7 +1041,9 @@ impl App {
         let talk = self.talks.talk(chat);
         let mut new = view::lines(&talk.rows, clock::now(), &chrono::Local);
         new.extend(talk.offer.as_ref().map(view::offered));
-        view::kept(&mut new, chat, &self.talks.previews.borrow());
+        let (previews, clips) = (self.talks.previews.borrow(), self.talks.clips.borrow());
+        view::kept(&mut new, chat, &previews, &clips);
+        drop((previews, clips));
         let compact = self.talks.look.now.compact;
         view::roll(&mut new, self.my_name(), &friend, compact);
         if self.listed != Some(chat) {
@@ -1355,6 +1362,7 @@ impl App {
 
     fn export_to(&mut self, chat: ChatId, row: RowId, folder: PathBuf) {
         let start = self.talks.previews.borrow_mut().export(chat, row);
+        self.talks.clips.borrow_mut().forget(chat, row);
         self.ask(start.then_some(Ask::Export { chat, row, folder }));
         self.show_lines(false);
     }

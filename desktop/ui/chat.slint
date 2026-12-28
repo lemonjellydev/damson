@@ -1,9 +1,10 @@
 // Renders conversation history, transfer actions and the draft editor.
 // Scroll and focus state belong to the window hosting the conversation.
 import { ListView } from "std-widgets.slint";
-import { Art, Bell, Call, Line, Lookup, Menu, Mine, Person, Question, Shortcuts, Shown, Skin, Talk, Tip } from "shared.slint";
+import { Art, Bell, Call, Clip, Line, Lookup, Menu, Mine, Person, Question, Shortcuts, Shown, Skin, Talk, Tip } from "shared.slint";
 import { Glyph, GlyphButton, Label, Portrait, TextButton, ThinBar } from "parts.slint";
 import { CallPanel } from "call.slint";
+import { Player, PlayMark } from "player.slint";
 import { Head, Well } from "head.slint";
 import { AddPage, RequestPage, SearchPage, SettingsPage } from "pages.slint";
 
@@ -113,15 +114,21 @@ component Shot inherits Rectangle {
         accessible-label: root.runs ? "Stop" : "Play";
         accessible-action-default => { root.play(!root.runs); }
         TouchArea { mouse-cursor: pointer; clicked => { root.play(!root.runs); } }
-        if !root.runs: Rectangle {
-            width: min(44px, parent.width); height: self.width; border-radius: self.width / 2;
-            background: #1a1020b0; border-width: 1px; border-color: #ffffff90;
-            Path {
-                x: parent.width * 0.38; y: parent.height * 0.3; width: parent.width * 0.32; height: parent.height * 0.4;
-                viewbox-width: 8; viewbox-height: 10; commands: "M0 0L8 5L0 10Z"; fill: white;
-            }
+        if !root.runs: PlayMark { width: min(36px, parent.width); }
+    }
+    if line.clip && Clip.row != root.id && root.now.image.width > 0: Rectangle {
+        accessible-role: button;
+        accessible-label: "Play video, " + Clip.time(max(1000, root.now.length));
+        accessible-action-default => { Clip.open(Talk.id, root.id); }
+        TouchArea { mouse-cursor: pointer; clicked => { Clip.open(Talk.id, root.id); } }
+        PlayMark { }
+        Rectangle {
+            x: 7px; y: parent.height - 25px; width: long.preferred-width + 12px; height: 18px; border-radius: 3px;
+            background: #1a1020b0;
+            long := Label { width: parent.width; height: 17px; horizontal-alignment: center; text: Clip.time(max(1000, root.now.length)); color: white; }
         }
     }
+    if line.clip && Clip.row == root.id: Player { }
 }
 
 // Only the first message in a run shows sender and time. Compact mode

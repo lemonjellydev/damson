@@ -3,13 +3,14 @@
 //! and an unknown outcome, even after a connection closes.
 
 use crate::calls::{Call, Stage};
+use crate::clips::Clips;
 use crate::clock::Moment;
 use crate::keys::{Action, Chord, Refusal};
 use crate::link::{
     Answered, Body, Bond, CallEnd, CallId, CallPhase, Casting, Chat, ChatId, CodeProblem,
     Connection, Delivery, Device, Downloads, FileName, FileProblem, FileState, ManageProblem,
-    Management, Presence, Problem, ProfileProblem, Request, RequestMatch, Resume, Route, Row,
-    RowId, StatusProblem, Unfinished, Voice, match_start, previewable, same_name,
+    Management, MediaKind, Presence, Problem, ProfileProblem, Request, RequestMatch, Resume, Route,
+    Row, RowId, StatusProblem, Unfinished, Voice, match_start, media_kind, previewable, same_name,
 };
 use crate::media::{Export, Previews};
 use crate::picture::{MAX_HEIGHT, MAX_WIDTH};
@@ -248,7 +249,8 @@ fn file(mine: bool, name: &FileName, size: u64, state: &FileState) -> Line {
         part.min(1.0) as f32
     };
     let (mut detail, mut note, mut moving, mut part) = (whole.clone(), String::new(), false, 0.0);
-    let mut preview = None;
+    let (mut preview, mut clip) = (None, false);
+    let video = media_kind(name, size) == Some(MediaKind::Clip);
     match state {
         FileState::Waiting => {
             moving = true;
@@ -271,11 +273,12 @@ fn file(mine: bool, name: &FileName, size: u64, state: &FileState) -> Line {
         FileState::Retained { width, height } => {
             detail = format!("{whole}, stored in chat");
             preview = Some((*width, *height));
+            clip = video;
         }
         FileState::Stopped(None) => detail = format!("{whole}, stopped"),
         FileState::Stopped(Some(why)) => {
             detail = format!("{whole}, stopped");
-            note = transfer_outcome(*why).into();
+            note = transfer_outcome(*why, video).into();
         }
         FileState::Unconfirmed(why) => {
             note = if mine {
@@ -284,14 +287,18 @@ fn file(mine: bool, name: &FileName, size: u64, state: &FileState) -> Line {
                 "Not confirmed. It may be in your folder.".into()
             };
             if let Some(why) = why {
-                note = format!("Not confirmed. {}", transfer_outcome(*why));
+                note = format!("Not confirmed. {}", transfer_outcome(*why, video));
             }
         }
     }
     let (start, end) = name.shown();
-    let (wide, high) = preview.map_or((0.0, 0.0), |(w, h)| preview_size(w, h));
+    let (mut wide, mut high) = preview.map_or((0.0, 0.0), |(w, h)| preview_size(w, h));
+    if clip {
+        (wide, high) = (wide.max(PLAYER.0), high.max(PLAYER.1));
+    }
     Line {
         kind: if preview.is_some() { "picture" } else { "file" }.into(),
+        clip,
         wide,
         high,
         label: name.as_str().into(),
@@ -333,6 +340,9 @@ const PREVIEW: (f32, f32) = (MAX_WIDTH as f32 / 2.0, MAX_HEIGHT as f32 / 2.0);
 /// Keep a flat or narrow picture large enough to point at.
 const LEAST: f32 = 24.0;
 
+/// Least room for a clip with its controls.
+const PLAYER: (f32, f32) = (136.0, 80.0);
+
 /// Reserve the space of a retained picture before its pixels arrive, so the
 /// conversation doesn't move.
 fn preview_size(width: u32, height: u32) -> (f32, f32) {
@@ -344,15 +354,19 @@ fn preview_size(width: u32, height: u32) -> (f32, f32) {
 
 /// Add what this session knows about retained files: a picture that can't be
 /// shown becomes a file again, and a copy reports its outcome.
-pub fn kept(lines: &mut [Line], chat: ChatId, previews: &Previews) {
+pub fn kept(lines: &mut [Line], chat: ChatId, previews: &Previews, clips: &Clips) {
     for line in lines.iter_mut().filter(|l| l.kind == "picture") {
         let Ok(row) = line.id.parse().map(RowId) else {
             continue;
         };
         line.kept = true;
-        if previews.failed(row) {
+        if previews.failed(row) && !clips.plays(chat, row) {
             line.kind = "file".into();
-            line.note = file_problem(FileProblem::Preview).into();
+            line.note = if line.clip {
+                "The video can't be shown.".into()
+            } else {
+                file_problem(FileProblem::Preview).into()
+            };
         }
         match previews.exporting(chat, row) {
             Some(Export::Running) => line.answered = true,
@@ -366,6 +380,16 @@ pub fn kept(lines: &mut [Line], chat: ChatId, previews: &Previews) {
             }
             None => {}
         }
+        if let Some(why) = clips.failed(chat, row) {
+            (line.note, line.calm) = (unplayed(why).into(), false);
+        }
+    }
+}
+
+fn unplayed(why: FileProblem) -> &'static str {
+    match why {
+        FileProblem::Preview => "This video can't be played. You can still save it.",
+        why => file_problem(why),
     }
 }
 
@@ -384,11 +408,16 @@ pub fn shown(previews: &Previews, id: &str, at: i32) -> Shown {
     let at = usize::try_from(at).ok().filter(|at| *at < count);
     let at = at.unwrap_or_default();
     let frame = &kept.frames[at];
-    let delay = if count > 1 { frame.delay_ms } else { 0 };
+    let (delay, still) = if count > 1 {
+        (frame.delay_ms, 0)
+    } else {
+        (0, frame.delay_ms)
+    };
     Shown {
         image: frame.image.clone(),
         moves: kept.moves,
         delay: delay as i32,
+        length: i32::try_from(still).unwrap_or(i32::MAX),
         next: ((at + 1) % count) as i32,
     }
 }
@@ -445,10 +474,13 @@ fn bytes(size: u64, whole: u64) -> String {
 }
 
 // Describe the interrupted transfer independently of the current connection state.
-fn transfer_outcome(problem: FileProblem) -> &'static str {
+fn transfer_outcome(problem: FileProblem, video: bool) -> &'static str {
     match problem {
         FileProblem::NotConnected => "The connection ended.",
         // Nothing was kept, so the friend has to offer the file again.
+        FileProblem::Preview if video => {
+            "The video can't be shown. If it's sent again, you can save it."
+        }
         FileProblem::Preview => "The picture can't be shown. If it's sent again, you can save it.",
         other => file_problem(other),
     }
@@ -465,7 +497,7 @@ fn file_problem(problem: FileProblem) -> &'static str {
         FileProblem::Read => "The file can't be read, or it has changed.",
         FileProblem::Folder => "It can't be saved in this folder.",
         FileProblem::Full => "The disk is full.",
-        FileProblem::PictureStorage => "Picture storage is full. You can still save this file.",
+        FileProblem::PictureStorage => "Media storage is full. You can still save this file.",
         FileProblem::Write => "The file couldn't be saved.",
         FileProblem::Leftover => "An unfinished file is still in your folder.",
         FileProblem::History => "The chat couldn't be saved.",
@@ -1409,6 +1441,109 @@ mod tests {
         }
     }
 
+    fn video(width: u32, height: u32) -> Line {
+        let name = FileName::new("coast.MP4").unwrap();
+        let state = FileState::Retained { width, height };
+        let mut line = file(false, &name, 1_400_000, &state);
+        line.id = "7".into();
+        line
+    }
+
+    #[test]
+    fn a_video_has_room_for_its_controls() {
+        assert!(!retained(640, 480)[0].clip);
+        for (decoded, shown) in [
+            ((640, 360), (320.0, 180.0)),
+            ((270, 480), (136.0, 240.0)),
+            ((640, 8), (320.0, 80.0)),
+            ((2, 2), PLAYER),
+        ] {
+            let line = video(decoded.0, decoded.1);
+            assert!(line.clip && line.kind == "picture");
+            assert_eq!((line.wide, line.high), shown, "{decoded:?}");
+        }
+        // Only a stored copy plays.
+        let name = FileName::new("coast.mp4").unwrap();
+        assert!(!file(false, &name, 9, &FileState::Saved(None)).clip);
+    }
+
+    #[test]
+    fn a_video_that_cannot_play_can_still_be_saved() {
+        let (chat, row) = (ChatId(1), RowId(7));
+        let mut previews = Previews::default();
+        previews.open(Some(chat));
+        let line = |previews: &Previews, clips: &Clips| {
+            let mut lines = vec![video(64, 64)];
+            kept(&mut lines, chat, previews, clips);
+            lines.remove(0)
+        };
+        for (why, note) in [
+            (
+                FileProblem::Preview,
+                "This video can't be played. You can still save it.",
+            ),
+            (
+                FileProblem::Read,
+                "The file can't be read, or it has changed.",
+            ),
+        ] {
+            let failed = line(&previews, &Clips::failing(chat, row, why));
+            assert!(failed.kind == "picture" && failed.kept && !failed.calm);
+            assert_eq!(failed.note, note);
+        }
+        assert_eq!(line(&previews, &Clips::default()).note, "");
+        // Without a first frame there is nothing to click.
+        previews.want(chat, row, NEED, std::time::Instant::now());
+        previews.next(std::time::Instant::now());
+        previews.hear(chat, row, Err(FileProblem::Preview));
+        for other in [Clips::default(), Clips::playing(chat, RowId(8))] {
+            let hidden = line(&previews, &other);
+            assert_eq!(hidden.kind, "file");
+            assert_eq!(hidden.note, "The video can't be shown.");
+        }
+        let playing = line(&previews, &Clips::playing(chat, row));
+        assert_eq!(
+            (playing.kind.as_str(), playing.note.as_str()),
+            ("picture", "")
+        );
+    }
+
+    #[test]
+    fn a_received_file_that_cannot_be_shown_is_named_by_its_type() {
+        for (name, note) in [
+            (
+                "coast.mp4",
+                "The video can't be shown. If it's sent again, you can save it.",
+            ),
+            (
+                "COAST.MP4",
+                "The video can't be shown. If it's sent again, you can save it.",
+            ),
+            (
+                "coast.jpg",
+                "The picture can't be shown. If it's sent again, you can save it.",
+            ),
+            (
+                "coast.gif",
+                "The picture can't be shown. If it's sent again, you can save it.",
+            ),
+        ] {
+            let row = Row {
+                id: RowId(7),
+                at: None,
+                body: Body::File {
+                    mine: false,
+                    name: FileName::new(name).unwrap(),
+                    size: 2_000_000,
+                    state: FileState::Stopped(Some(FileProblem::Preview)),
+                },
+            };
+            let line = lines(&[row], NOW, &chrono::Utc).remove(0);
+            assert_eq!((line.kind.as_str(), line.note.as_str()), ("file", note));
+            assert!(!line.clip, "nothing was kept to play");
+        }
+    }
+
     #[test]
     fn a_picture_that_fails_stays_a_file_that_can_be_saved() {
         let (chat, row) = (ChatId(1), RowId(7));
@@ -1416,7 +1551,7 @@ mod tests {
         previews.open(Some(chat));
         let line = |previews: &Previews| {
             let mut lines = retained(64, 64);
-            kept(&mut lines, chat, previews);
+            kept(&mut lines, chat, previews, &Clips::default());
             lines.remove(0)
         };
         assert!(line(&previews).kind == "picture" && line(&previews).kept);

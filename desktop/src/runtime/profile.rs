@@ -1112,6 +1112,7 @@ mod tests {
             wake: Box::new(|| {}),
         };
         let mut worker = Worker {
+            clips: Default::default(),
             media: None,
             incoming_id: 0,
             device_fault: false,
@@ -1420,6 +1421,7 @@ mod tests {
             wake: Box::new(|| {}),
         };
         let mut worker = Worker {
+            clips: Default::default(),
             media: None,
             incoming_id: 0,
             device_fault: false,
@@ -1563,6 +1565,7 @@ mod tests {
             wake: Box::new(|| {}),
         };
         let mut worker = Worker {
+            clips: Default::default(),
             media: None,
             incoming_id: 0,
             device_fault: false,
@@ -1740,6 +1743,7 @@ mod tests {
             wake: Box::new(|| {}),
         };
         let mut worker = Worker {
+            clips: Default::default(),
             media: None,
             incoming_id: 0,
             device_fault: false,
@@ -2010,6 +2014,7 @@ mod tests {
                     wake: Box::new(|| {}),
                 };
                 let mut worker = Worker {
+                    clips: Default::default(),
                     media: None,
                     incoming_id: 0,
                     device_fault: false,
@@ -2135,6 +2140,7 @@ mod tests {
             wake: Box::new(|| {}),
         };
         let mut worker = Worker {
+            clips: Default::default(),
             media: None,
             incoming_id: 0,
             device_fault: false,

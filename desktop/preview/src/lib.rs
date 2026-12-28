@@ -3,6 +3,8 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 
+pub mod playing;
+
 pub const MAX_INPUT: usize = 12 * 1024 * 1024;
 pub const MAX_WIDTH: u32 = 640;
 pub const MAX_HEIGHT: u32 = 480;

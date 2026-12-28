@@ -5,6 +5,7 @@ mod app;
 mod art;
 mod calls;
 mod choose;
+mod clips;
 mod clock;
 mod dock;
 mod hotkeys;
@@ -51,8 +52,24 @@ fn previews_supported() -> bool {
     unsafe { damson_preview_supported() }
 }
 
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "Query the two bundled video services")]
+fn clips_supported() -> bool {
+    unsafe extern "C" {
+        fn damson_clips_supported() -> bool;
+    }
+    // SAFETY: The bundled service check takes no arguments or resources.
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| unsafe { damson_clips_supported() })
+}
+
 #[cfg(windows)]
-use runtime::previews_supported;
+use runtime::{clips_supported, previews_supported};
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn clips_supported() -> bool {
+    false
+}
 
 #[cfg(not(any(windows, target_os = "macos")))]
 fn previews_supported() -> bool {
@@ -277,6 +294,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     for talk in app.talks() {
         let previews = Rc::clone(&app.talks.previews);
         talk.on_picture(move |id, at, _| view::shown(&previews.borrow(), &id, at));
+    }
+    for player in app.players() {
+        player.on_time(|ms| clips::time(ms).into());
+        player.on_open(|chat, row| soon(move |app| app.open_clip(&chat, &row)));
+        player.on_run(|on| soon(move |app| app.run_clip(on)));
+        player.on_seek(|to_ms| soon(move |app| app.seek_clip(to_ms)));
+        player.on_silence(|on| soon(move |app| app.mute_clip(on)));
+        let clips = Rc::clone(&app.talks.clips);
+        player.on_picture(move |_, width, height| {
+            // Only a window that draws the clip evaluates this.
+            soon(App::clip_drawn);
+            let side = |pixels| usize::try_from(pixels).unwrap_or(0);
+            clips.borrow().draw(side(width), side(height))
+        });
     }
     for call in app.phones() {
         call.set_now(ModelRc::from(Rc::clone(&app.calls)));

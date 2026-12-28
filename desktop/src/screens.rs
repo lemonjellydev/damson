@@ -48,15 +48,64 @@ impl View {
     }
 }
 
-/// The newest picture of the watched screen.
+/// The newest picture of a stream. The worker sends the next one after a window
+/// has drawn it.
 #[derive(Default)]
-pub struct Screen {
-    /// Call and offer that the user watches.
-    of: Option<(CallId, u32)>,
+pub struct Canvas {
     size: (usize, usize),
     rgba: Vec<u8>,
     /// Number of a picture that no window has drawn yet.
     waiting: Option<u64>,
+}
+
+impl Canvas {
+    /// Returns whether the picture can be drawn. The pixels come from a decoder
+    /// that handles data of the friend.
+    pub fn hear(&mut self, frame: u64, picture: Picture) -> bool {
+        let (width, height) = (picture.width as usize, picture.height as usize);
+        let bytes = width.checked_mul(height).and_then(|n| n.checked_mul(4));
+        let mut frames = picture.frames.into_iter();
+        let (Some(only), None) = (frames.next(), frames.next()) else {
+            return false;
+        };
+        if only.rgba.is_empty() || bytes != Some(only.rgba.len()) {
+            return false;
+        }
+        (self.size, self.rgba) = ((width, height), only.rgba);
+        self.waiting = Some(frame);
+        true
+    }
+
+    /// The picture for a width in physical pixels.
+    pub fn draw(&self, width: usize) -> Image {
+        if self.rgba.is_empty() {
+            return Image::default();
+        }
+        if width > self.size.0 {
+            media::enlarged(&self.rgba, self.size, width)
+        } else {
+            media::scaled(&self.rgba, self.size, width)
+        }
+    }
+
+    /// The number to acknowledge, once for each picture that was drawn.
+    pub fn drawn(&mut self) -> Option<u64> {
+        self.waiting.take()
+    }
+
+    /// Width for a height of 1, or zero before the first picture.
+    pub fn shape(&self) -> f32 {
+        let (width, height) = self.size;
+        width as f32 / height.max(1) as f32
+    }
+}
+
+/// The watched screen.
+#[derive(Default)]
+pub struct Screen {
+    /// Call and offer that the user watches.
+    of: Option<(CallId, u32)>,
+    canvas: Canvas,
 }
 
 impl Screen {
@@ -76,43 +125,23 @@ impl Screen {
     /// that offer anymore.
     pub fn hear(&mut self, of: (CallId, u32), frame: u64, picture: Picture) -> Option<bool> {
         self.of.filter(|now| *now == of)?;
-        let (width, height) = (picture.width as usize, picture.height as usize);
-        let bytes = width.checked_mul(height).and_then(|n| n.checked_mul(4));
-        let mut frames = picture.frames.into_iter();
-        // The pixels come from a decoder that handles data of the friend.
-        let (Some(only), None) = (frames.next(), frames.next()) else {
-            return Some(false);
-        };
-        if only.rgba.is_empty() || bytes != Some(only.rgba.len()) {
-            return Some(false);
-        }
-        (self.size, self.rgba) = ((width, height), only.rgba);
-        self.waiting = Some(frame);
-        Some(true)
+        Some(self.canvas.hear(frame, picture))
     }
 
     /// The picture for a width in physical pixels.
     pub fn draw(&self, width: usize) -> Image {
-        if self.rgba.is_empty() {
-            return Image::default();
-        }
-        if width > self.size.0 {
-            media::enlarged(&self.rgba, self.size, width)
-        } else {
-            media::scaled(&self.rgba, self.size, width)
-        }
+        self.canvas.draw(width)
     }
 
     /// Request the next picture, once for each one that was drawn.
     pub fn drawn(&mut self) -> Option<Ask> {
-        let ((call, share), frame) = (self.of?, self.waiting.take()?);
+        let ((call, share), frame) = (self.of?, self.canvas.drawn()?);
         Some(Ask::ScreenShown { call, share, frame })
     }
 
     /// Width for a height of 1, or zero before the first picture.
     pub fn shape(&self) -> f32 {
-        let (width, height) = self.size;
-        width as f32 / height.max(1) as f32
+        self.canvas.shape()
     }
 }
 
@@ -214,6 +243,7 @@ impl App {
         }
         if !away {
             self.show_picture();
+            self.show_clip();
         }
     }
 }
@@ -283,7 +313,7 @@ mod tests {
             assert!(screen.follow(next));
             assert!((screen.shape(), screen.drawn()) == (0.0, None));
             assert_eq!(screen.draw(64).size().width, 0);
-            assert!(screen.rgba.capacity() == 0, "the pixels are gone");
+            assert!(screen.canvas.rgba.capacity() == 0, "the pixels are gone");
         }
     }
 

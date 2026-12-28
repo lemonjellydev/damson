@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <time.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -31,20 +32,25 @@ static bool limit(int resource, rlim_t maximum) {
 
 // Requests share a process and run serially. Limit CPU time relative to
 // the start of this request, without spending another request's budget.
-static bool cpu_budget(void) {
+static bool cpu_budget(rlim_t seconds) {
     struct rlimit max;
     struct timespec used;
     if (getrlimit(RLIMIT_CPU, &max) ||
         clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &used)) return false;
-    rlim_t deadline = (rlim_t)used.tv_sec + 5;
+    rlim_t deadline = (rlim_t)used.tv_sec + seconds;
     max.rlim_cur = deadline < max.rlim_max ? deadline : max.rlim_max;
     return setrlimit(RLIMIT_CPU, &max) == 0;
 }
 
 static dispatch_queue_t requests;
-// One automatic receipt, one stored preview and one watched screen.
 static dispatch_semaphore_t slots;
+static rlim_t cpu_seconds;
 static void (*decode)(int);
+
+// Exit unless the current work ends within six seconds.
+void damson_preview_busy(bool working) {
+    alarm(working ? 6 : 0);
+}
 
 static void accept_client(xpc_connection_t peer) {
     // XPC serializes events on one connection. Accept exactly one channel.
@@ -73,7 +79,7 @@ static void accept_client(xpc_connection_t peer) {
         xpc_transaction_begin();
         xpc_connection_send_message(peer, reply);
         dispatch_async(requests, ^{
-            if (!cpu_budget()) _exit(EXIT_FAILURE);
+            if (!cpu_budget(cpu_seconds)) _exit(EXIT_FAILURE);
             // Account for native allocations in addition to the Rust heap bound.
             dispatch_source_t memory = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,
                 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
@@ -85,9 +91,9 @@ static void accept_client(xpc_connection_t peer) {
                     _exit(EXIT_FAILURE);
             });
             dispatch_activate(memory);
-            alarm(6);
+            damson_preview_busy(true);
             decode(channel);
-            alarm(0);
+            damson_preview_busy(false);
             dispatch_source_cancel(memory);
             xpc_connection_cancel(peer);
             dispatch_semaphore_signal(slots);
@@ -97,13 +103,23 @@ static void accept_client(xpc_connection_t peer) {
     xpc_connection_activate(peer);
 }
 
-_Noreturn void damson_preview_service(void (*run)(int)) {
+// The same program serves several bundles. Each one is a process with its own
+// queue and limits.
+bool damson_preview_named(const char *wanted) {
+    CFStringRef name = CFBundleGetIdentifier(CFBundleGetMainBundle());
+    char text[64];
+    return name && CFStringGetCString(name, text, sizeof text, kCFStringEncodingUTF8)
+        && strcmp(text, wanted) == 0;
+}
+
+_Noreturn void damson_preview_service(void (*run)(int), uint32_t seconds, uint32_t requests_at_once) {
     if (!sandboxed() || !limit(RLIMIT_CORE, 0) || !limit(RLIMIT_FSIZE, 0) ||
         !limit(RLIMIT_NPROC, 0))
         _exit(EXIT_FAILURE);
     signal(SIGALRM, SIG_DFL);
     requests = dispatch_queue_create("org.damson.PictureDecoder", DISPATCH_QUEUE_SERIAL);
-    slots = dispatch_semaphore_create(3);
+    slots = dispatch_semaphore_create(requests_at_once);
+    cpu_seconds = seconds;
     if (!requests || !slots) _exit(EXIT_FAILURE);
     decode = run;
     xpc_main(accept_client);

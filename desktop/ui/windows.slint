@@ -2,7 +2,7 @@
 // Both windows consume the same chat and call models.
 import "../fonts/Scada-Regular.ttf";
 import "../fonts/Scada-Bold.ttf";
-import { About, Art, Bell, Call, CallItem, ChatItem, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, ShortcutItem, Shortcuts, Skin, Start, Talk, Tip, UnfinishedItem } from "shared.slint";
+import { About, Art, Bell, Call, CallItem, ChatItem, Clip, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, ShortcutItem, Shortcuts, Skin, Start, Talk, Tip, UnfinishedItem } from "shared.slint";
 import { Band, Field, GlyphButton, Label, MenuLayer, Portrait, ThinBar } from "parts.slint";
 import { BellButton, BellLayer } from "bell.slint";
 import { EndButtons, IncomingCall, ScreenView, SoundButtons } from "call.slint";
@@ -10,7 +10,7 @@ import { Pane } from "chat.slint";
 import { PersonLayer } from "person.slint";
 import { Parts, StartPage } from "pages.slint";
 
-export { About, Art, Bell, Call, CallItem, ChatItem, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, ShortcutItem, Shortcuts, Skin, Start, Talk, Tip, UnfinishedItem }
+export { About, Art, Bell, Call, CallItem, ChatItem, Clip, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, ShortcutItem, Shortcuts, Skin, Start, Talk, Tip, UnfinishedItem }
 
 component Pick inherits Rectangle {
     in property <ChatItem> item;

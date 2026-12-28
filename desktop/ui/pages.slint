@@ -401,7 +401,7 @@ component Messages inherits VerticalLayout {
             Radio { label: name; on: Options.downloads == i; clicked => { Options.media("downloads", i); } }
         }
     }
-    if Talk.unviewable == "": Paragraph { text: "Images are PNG and JPEG files. All supported media adds GIFs. Larger files and everything else wait for your answer."; }
+    if Talk.unviewable == "": Paragraph { text: "Images are PNG and JPEG files. All supported media adds GIFs and MP4 videos. Other files wait for your approval."; }
     if Talk.unviewable == "": Rectangle { height: 5px; }
     if Talk.unviewable == "": HorizontalLayout { alignment: start; Tick { label: "Autoplay GIFs"; on: Talk.autoplay; clicked => { Options.media("autoplay", Talk.autoplay ? 0 : 1); } } }
 }

@@ -2,14 +2,34 @@
 // bounded bytes directly so an image never enters an XPC dictionary.
 #include <dispatch/dispatch.h>
 #include <xpc/xpc.h>
+#import <Foundation/Foundation.h>
 
 bool damson_preview_supported(void) {
     if (__builtin_available(macOS 14.4, *)) return true;
     return false;
 }
 
-void *damson_preview_open(int socket) {
-    xpc_connection_t peer = xpc_connection_create("org.damson.PictureDecoder", NULL);
+bool damson_clips_supported(void) {
+    if (!damson_preview_supported()) return false;
+    @autoreleasepool {
+        NSURL *root = [NSBundle.mainBundle.bundleURL URLByAppendingPathComponent:@"Contents/XPCServices"];
+        for (NSString *name in @[@"org.damson.ClipPreview.xpc", @"org.damson.ClipPlayer.xpc"]) {
+            NSURL *url = [root URLByAppendingPathComponent:name];
+            if (![NSBundle bundleWithURL:url].executableURL) return false;
+        }
+        return true;
+    }
+}
+
+void *damson_preview_open(int socket, uint32_t role) {
+    const char *service;
+    switch (role) {
+        case 0: service = "org.damson.PictureDecoder"; break;
+        case 1: service = "org.damson.ClipPreview"; break;
+        case 2: service = "org.damson.ClipPlayer"; break;
+        default: return NULL;
+    }
+    xpc_connection_t peer = xpc_connection_create(service, NULL);
     if (!peer) return NULL;
     if (__builtin_available(macOS 14.4, *)) {
         int failure = xpc_connection_set_peer_entitlement_matches_value_requirement(

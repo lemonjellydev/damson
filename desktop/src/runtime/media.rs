@@ -88,6 +88,7 @@ impl Worker<'_> {
             voice: Voice::default(),
         };
         self.out.audio.open(id, chat);
+        self.clips.ringing();
         self.media = Some(Media {
             state,
             token,
@@ -195,6 +196,7 @@ impl Worker<'_> {
         control.deafen(false);
         control.mute(next.muted);
         control.deafen(next.deaf);
+        self.clips.deafen(next.deaf);
         m.state.voice = next;
         self.out.emit(Tell::Call(m.state));
     }
@@ -240,6 +242,7 @@ impl Worker<'_> {
     }
     fn finish_devices(&mut self, m: Media, why: CallEnd, until: Instant) {
         let call = m.state.id;
+        self.clips.deafen(false);
         drop(m.screens);
         let Some(mut devices) = m.devices else {
             self.out.emit(Tell::CallEnded { call, why });

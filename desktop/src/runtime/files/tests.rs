@@ -215,8 +215,8 @@ fn all_done(a: &Side, b: &Side) -> bool {
 
 const SAMPLE: &[u8] = b"private picture transfer";
 
-fn parsed(kind: crate::picture::Kind, data: &[u8]) -> Result<Picture, FileProblem> {
-    if kind != crate::picture::Kind::Png || data != SAMPLE {
+fn parsed(kind: MediaKind, data: &[u8]) -> Result<Picture, FileProblem> {
+    if kind != MediaKind::Picture(crate::picture::Kind::Png) || data != SAMPLE {
         return Err(FileProblem::Preview);
     }
     Ok(Picture {
@@ -468,6 +468,43 @@ fn resending_a_failed_preview_leaves_a_manual_save_offer() {
     assert!(matches!(
         b.reopen().last(),
         Some(FileStatus::Retained { .. })
+    ));
+}
+
+#[test]
+fn videos_wait_for_acceptance_unless_all_media_are_enabled() {
+    let (mut a, mut b) = pair();
+    let source = Folder::new();
+    let path = source.0.join("sample.MP4");
+    fs::write(&path, SAMPLE).unwrap();
+    let settings = MediaSettings::default();
+    assert_eq!(settings.downloads, Downloads::Never);
+    for downloads in [settings.downloads, Downloads::Images] {
+        b.downloads = downloads;
+        a.send(&path);
+        drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+        assert!(b.files.incoming.as_ref().unwrap().preparing.is_none());
+        let offer = b.ask();
+        b.run(|f, c| f.answer(c, offer, FileAnswer::Decline));
+        drive(&mut a, &mut b, all_done);
+    }
+    assert!(a.reopen() == [FileStatus::Stopped; 2]);
+    assert!(b.reopen().is_empty());
+    assert!(!b.root.0.join("pictures").try_exists().unwrap());
+    let movie = FileName::new("sample.MP4").unwrap();
+    assert_eq!(
+        automatic(Downloads::All, &movie, 1),
+        crate::clips_supported()
+    );
+    assert!(!automatic(
+        Downloads::All,
+        &movie,
+        crate::picture::MAX_INPUT as u64 + 1
+    ));
+    assert!(!automatic(
+        Downloads::All,
+        &FileName::new("sample.mp4.exe").unwrap(),
+        1
     ));
 }
 

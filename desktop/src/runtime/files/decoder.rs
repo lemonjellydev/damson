@@ -1,11 +1,18 @@
 //! Launch the restricted decoder outside the profile worker. The deadline
 //! covers startup and both directions of the exchange, including EOF.
+mod clip;
+mod clock;
+mod controller;
+mod drive;
+mod output;
+pub(in crate::runtime) use controller::Clips;
+mod deadline;
 use crate::link::{FileProblem, Picture};
 use crate::picture::Kind;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
 #[cfg(windows)]
-pub(crate) use windows::{finish_previews, prepare_previews, previews_supported};
+pub(crate) use windows::{clips_supported, finish_previews, prepare_previews, previews_supported};
 
 type Frame = (Vec<u8>, SyncSender<Option<Picture>>);
 
@@ -59,9 +66,26 @@ mod mac;
 #[cfg(target_os = "windows")]
 mod windows;
 
+pub(in crate::runtime) fn preview(
+    kind: crate::link::MediaKind,
+    data: &[u8],
+) -> Result<Picture, FileProblem> {
+    match kind {
+        crate::link::MediaKind::Picture(kind) => decode(kind, data),
+        crate::link::MediaKind::Clip => {
+            #[cfg(target_os = "macos")]
+            return mac::thumbnail(data).map_err(mac::problem);
+            #[cfg(target_os = "windows")]
+            return windows::thumbnail(data).map_err(|_| FileProblem::Preview);
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            Err(FileProblem::Preview)
+        }
+    }
+}
+
 pub(in crate::runtime) fn decode(kind: Kind, data: &[u8]) -> Result<Picture, FileProblem> {
     #[cfg(target_os = "macos")]
-    return mac::decode(kind, data).map_err(|_| FileProblem::Preview);
+    return mac::decode(kind, data).map_err(mac::problem);
     #[cfg(target_os = "windows")]
     return windows::decode(kind, data).map_err(|_| FileProblem::Preview);
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

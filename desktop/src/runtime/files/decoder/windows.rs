@@ -1,12 +1,13 @@
 //! Run one decoder in a capability-free AppContainer. Only the two pipe
-//! ends are inheritable. Each picture or watched view owns a temporary profile.
+//! ends are inheritable. Each decoding session owns its AppContainer profile.
 #![expect(
     unsafe_code,
     reason = "Configure and verify the child before sending any bytes"
 )]
 
+use super::{clip, deadline};
 use crate::picture::{Kind, Picture, request};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::mem::{size_of, size_of_val};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -67,20 +68,34 @@ pub(crate) fn prepare_previews() {
     unsafe { SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS) };
 }
 
-fn helper_name(native: u16) -> Option<&'static str> {
-    const AMD64: u16 = 0x8664;
-    const ARM64: u16 = 0xaa64;
-    match native {
-        AMD64 => Some("damson-preview.exe"),
-        ARM64 => Some("damson-preview-arm64.exe"),
-        _ => None,
-    }
+#[derive(Clone, Copy)]
+enum Role {
+    Picture,
+    Thumbnail,
+    Playback,
 }
 
-fn executable() -> Option<&'static Path> {
-    static HELPER: OnceLock<Option<PathBuf>> = OnceLock::new();
-    HELPER
-        .get_or_init(|| {
+impl Role {
+    fn name(self, native: u16) -> Option<&'static str> {
+        const AMD64: u16 = 0x8664;
+        const ARM64: u16 = 0xaa64;
+        match (self, native) {
+            (Self::Picture, AMD64) => Some("damson-preview.exe"),
+            (Self::Picture, ARM64) => Some("damson-preview-arm64.exe"),
+            (_, AMD64) => Some("damson-clip.exe"),
+            (_, ARM64) => Some("damson-clip-arm64.exe"),
+            _ => None,
+        }
+    }
+
+    fn executable(self) -> Option<&'static Path> {
+        static PICTURE: OnceLock<Option<PathBuf>> = OnceLock::new();
+        static CLIP: OnceLock<Option<PathBuf>> = OnceLock::new();
+        let path = match self {
+            Self::Picture => &PICTURE,
+            Self::Thumbnail | Self::Playback => &CLIP,
+        };
+        path.get_or_init(|| {
             let (mut process, mut native) = (0, 0);
             // SAFETY: Both USHORT outputs are valid for this process query.
             if unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, &mut native) } == 0 {
@@ -88,14 +103,27 @@ fn executable() -> Option<&'static Path> {
             }
             let path = std::env::current_exe()
                 .ok()?
-                .with_file_name(helper_name(native)?);
+                .with_file_name(self.name(native)?);
             path.is_file().then_some(path)
         })
         .as_deref()
+    }
+
+    fn budget(self) -> (i64, usize) {
+        match self {
+            Self::Picture => (4, 288),
+            Self::Thumbnail => (5, 384),
+            Self::Playback => (120, 384),
+        }
+    }
 }
 
 pub(crate) fn previews_supported() -> bool {
-    executable().is_some()
+    Role::Picture.executable().is_some()
+}
+
+pub(crate) fn clips_supported() -> bool {
+    Role::Thumbnail.executable().is_some()
 }
 
 // The last view may still be releasing its child after the worker stops.
@@ -246,7 +274,8 @@ fn environment_block(local: &Path, system: &Path) -> io::Result<Vec<u16>> {
     Ok(block)
 }
 
-fn job() -> io::Result<OwnedHandle> {
+fn job(role: Role) -> io::Result<OwnedHandle> {
+    let (seconds, memory_mib) = role.budget();
     let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
         BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
             LimitFlags: JOB_OBJECT_LIMIT_ACTIVE_PROCESS
@@ -254,10 +283,10 @@ fn job() -> io::Result<OwnedHandle> {
                 | JOB_OBJECT_LIMIT_PROCESS_MEMORY
                 | JOB_OBJECT_LIMIT_PROCESS_TIME,
             ActiveProcessLimit: 1,
-            PerProcessUserTimeLimit: 4 * 10_000_000, // 100 ns units
+            PerProcessUserTimeLimit: seconds * 10_000_000, // 100 ns units
             ..Default::default()
         },
-        ProcessMemoryLimit: 288 * 1024 * 1024,
+        ProcessMemoryLimit: memory_mib * 1024 * 1024,
         ..Default::default()
     };
     // SAFETY: Request a new anonymous, non-inheritable job with default security.
@@ -356,11 +385,12 @@ fn verify_container(process: &OwnedHandle) -> io::Result<()> {
 
 fn start(
     container: &Container,
+    role: Role,
     job: &OwnedHandle,
     input: io::PipeReader,
     output: io::PipeWriter,
 ) -> io::Result<OwnedHandle> {
-    let executable = executable().ok_or(ErrorKind::NotFound)?;
+    let executable = role.executable().ok_or(ErrorKind::NotFound)?;
     let working = executable.parent().ok_or(ErrorKind::InvalidInput)?;
     let directory: Vec<_> = working.as_os_str().encode_wide().chain([0]).collect();
     let path: Vec<_> = executable.as_os_str().encode_wide().chain([0]).collect();
@@ -445,51 +475,97 @@ pub(super) fn open_view() -> Option<impl FnMut(&[u8]) -> Option<Picture>> {
     })
 }
 
-pub(super) fn decode(kind: Kind, data: &[u8]) -> io::Result<Picture> {
+fn isolated<T>(run: impl FnOnce(&Container, Instant) -> io::Result<T>) -> io::Result<T> {
     let until = Instant::now() + Duration::from_secs(5);
     let mut container = Container::create()?;
-    let result = exchange(&container, kind, data, until);
+    let result = run(&container, until);
     let cleanup = container.remove();
-    let picture = result?;
+    let value = result?;
     cleanup?;
-    Ok(picture)
+    Ok(value)
+}
+
+pub(super) fn decode(kind: Kind, data: &[u8]) -> io::Result<Picture> {
+    isolated(|container, until| exchange(container, kind, data, until))
 }
 
 fn exchange(container: &Container, kind: Kind, data: &[u8], until: Instant) -> io::Result<Picture> {
-    let (input, writer) = io::pipe()?;
-    let (reader, output) = io::pipe()?;
-    let job = job()?;
-    // Both child pipe ends must close before a different launch can proceed.
-    let process = crate::launch_child(|| start(container, &job, input, output))?;
-    // Closing the only job handle terminates the child and releases both pipes,
-    // including when it stops reading input or never closes the reply.
-    let (done, wait) = std::sync::mpsc::channel::<()>();
-    let timer = std::thread::Builder::new().spawn(move || {
-        let _ = wait.recv_timeout(until.saturating_duration_since(Instant::now()));
-        drop(job);
-    })?;
-    let result = (|| {
+    child(container, Role::Picture, until, |reader, writer, _| {
         request(writer, kind, data)?;
-        let picture = Picture::read(reader, kind)?;
-        let remaining = until.saturating_duration_since(Instant::now());
-        // SAFETY: This handle is owned until after the exit code is checked.
-        if unsafe { WaitForSingleObject(process.as_raw_handle(), remaining.as_millis() as u32) }
-            != WAIT_OBJECT_0
-        {
-            return Err(ErrorKind::TimedOut.into());
-        }
-        let mut code = 0;
-        // SAFETY: The process has exited. The code is written to a valid DWORD.
-        checked(unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) })?;
-        if code != 0 || Instant::now() >= until {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        Ok(picture)
-    })();
-    drop(done);
-    timer
-        .join()
-        .map_err(|_| io::Error::from(ErrorKind::Other))?;
+        Picture::read(reader, kind)
+    })
+}
+
+pub(super) fn thumbnail(data: &[u8]) -> io::Result<Picture> {
+    isolated(|container, until| {
+        child(
+            container,
+            Role::Thumbnail,
+            until,
+            |reader, writer, timer| clip::thumbnail(reader, writer, timer, data),
+        )
+    })
+}
+
+pub(super) fn play<T>(
+    data: &[u8],
+    run: impl FnOnce(&mut dyn clip::Playback) -> io::Result<T>,
+) -> io::Result<T> {
+    isolated(|container, until| {
+        child(container, Role::Playback, until, |reader, writer, timer| {
+            clip::play(reader, writer, timer, data, run)
+        })
+    })
+}
+
+fn child<T>(
+    container: &Container,
+    role: Role,
+    until: Instant,
+    run: impl FnOnce(&mut io::PipeReader, io::PipeWriter, &mut deadline::Deadline) -> io::Result<T>,
+) -> io::Result<T> {
+    let (input, writer) = io::pipe()?;
+    let (mut reader, output) = io::pipe()?;
+    let job = job(role)?;
+    // Both child pipe ends must close before a different launch can proceed.
+    let process = crate::launch_child(|| start(container, role, &job, input, output))?;
+    // The timer owns the only job handle. Closing it terminates the child
+    // and releases both pipes, even if the decoder has stopped reading.
+    let result = deadline::bounded(
+        until,
+        move || drop(job),
+        |timer| {
+            let value = run(&mut reader, writer, timer)?;
+            if matches!(role, Role::Playback) {
+                // The caller can close a player with up to four frames in flight.
+                // Closing the read end releases a decoder blocked on those frames.
+                drop(reader);
+                return Ok(value);
+            }
+            if matches!(role, Role::Thumbnail) && reader.read(&mut [0])? != 0 {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            // SAFETY: The timer closes the job on expiry, which ends the wait.
+            // The process handle remains valid through the exit code check.
+            let mut code = 0;
+            unsafe {
+                if WaitForSingleObject(process.as_raw_handle(), 5000) != WAIT_OBJECT_0 {
+                    return Err(ErrorKind::TimedOut.into());
+                }
+                checked(GetExitCodeProcess(process.as_raw_handle(), &mut code))?;
+            }
+            if code != 0 {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            Ok(value)
+        },
+    );
+    // Termination on job close is asynchronous. Wait for the process to
+    // release its profile before attempting removal.
+    // SAFETY: The handle is owned until this function returns.
+    if unsafe { WaitForSingleObject(process.as_raw_handle(), 1000) } != WAIT_OBJECT_0 {
+        return Err(ErrorKind::TimedOut.into());
+    }
     result
 }
 
@@ -499,10 +575,16 @@ mod tests {
 
     #[test]
     fn decoder_matches_the_host_instead_of_the_launcher() {
-        assert_eq!(helper_name(0x8664), Some("damson-preview.exe"));
-        assert_eq!(helper_name(0xaa64), Some("damson-preview-arm64.exe"));
-        assert_eq!(helper_name(0), None);
-        assert_eq!(helper_name(0x14c), None);
+        assert_eq!(Role::Picture.name(0x8664), Some("damson-preview.exe"));
+        assert_eq!(Role::Picture.name(0xaa64), Some("damson-preview-arm64.exe"));
+        assert_eq!(Role::Picture.name(0), None);
+        assert_eq!(Role::Thumbnail.name(0x8664), Some("damson-clip.exe"));
+        assert_eq!(Role::Playback.name(0xaa64), Some("damson-clip-arm64.exe"));
+        assert_eq!(Role::Playback.name(0), None);
+        assert_eq!(Role::Thumbnail.budget(), (5, 384));
+        assert_eq!(Role::Playback.budget(), (120, 384));
+        assert_eq!(Role::Picture.budget(), (4, 288));
+        assert_eq!(Role::Picture.name(0x14c), None);
     }
 
     #[test]

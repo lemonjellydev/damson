@@ -215,8 +215,11 @@ fn automatic(downloads: Downloads, name: &FileName, size: u64) -> bool {
         (downloads, preview_kind(name, size)),
         (
             Downloads::Images | Downloads::All,
-            Some(Kind::Png | Kind::Jpeg)
-        ) | (Downloads::All, Some(Kind::Gif))
+            Some(MediaKind::Picture(Kind::Png | Kind::Jpeg))
+        ) | (
+            Downloads::All,
+            Some(MediaKind::Picture(Kind::Gif) | MediaKind::Clip)
+        )
     )
 }
 

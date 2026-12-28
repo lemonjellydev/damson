@@ -52,6 +52,8 @@ export struct Line {
     view: bool,
     // An encrypted copy is stored in the profile. Saving exports it.
     kept: bool,
+    // The retained picture is the first frame of a video.
+    clip: bool,
     // Space for a retained picture at 100% scale.
     wide: length,
     high: length,
@@ -64,6 +66,8 @@ export struct Shown {
     // Milliseconds until the next frame. Zero if only one frame is held.
     delay: int,
     next: int,
+    // Milliseconds that a video lasts, held by its only frame.
+    length: int,
 }
 
 export struct Hit {
@@ -278,6 +282,29 @@ export global Talk {
     callback grab();
     callback do(string);
     out property <string> title: page == "add" ? "Add Friend" : page == "settings" ? "Settings" : page == "search" ? "Search" : name;
+}
+
+// The one video that is open. Closing it returns the row to its first frame.
+export global Clip {
+    // Row ID in the selected conversation, or empty.
+    in property <string> row;
+    // Opening counts as playing.
+    in property <bool> playing;
+    // Position and length in milliseconds.
+    in property <int> at;
+    in property <int> length;
+    in property <bool> sound;
+    in property <bool> quiet;
+    // Generation of the frames and size in physical pixels. Evaluating it counts
+    // as drawing the frame and requests the next one.
+    in property <int> picture-number;
+    pure callback picture(int, int, int) -> image;
+    pure callback time(int) -> string;
+    // Chat and row ID.
+    callback open(string, string);
+    callback run(bool);
+    callback seek(int);
+    callback silence(bool);
 }
 
 // Search state for the selected conversation.

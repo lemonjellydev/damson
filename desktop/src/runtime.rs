@@ -16,7 +16,9 @@ mod keychain;
 #[cfg(windows)]
 mod win32;
 #[cfg(windows)]
-pub(crate) use files::decoder::{finish_previews, prepare_previews, previews_supported};
+pub(crate) use files::decoder::{
+    clips_supported, finish_previews, prepare_previews, previews_supported,
+};
 #[cfg(windows)]
 use win32::keys as keychain;
 #[cfg(windows)]
@@ -171,6 +173,7 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output, links: Option<routi
     loop {
         match rx.recv_timeout(delay) {
             final_command @ (Ok(Ask::Shutdown) | Err(RecvTimeoutError::Disconnected)) => {
+                worker.clips.clear();
                 worker.leave_call();
                 let retired = worker.stop_pairing();
                 worker.end_retries();
@@ -204,6 +207,9 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output, links: Option<routi
         let talking = worker.pump_audio();
         let disk = worker.poll_files();
         delay = worker.poll();
+        if worker.clips.poll(out) {
+            delay = delay.min(Duration::from_millis(8));
+        }
         if talking || disk {
             delay = delay.min(Duration::from_millis(2));
         }
@@ -315,6 +321,7 @@ impl Talk {
 const REPAIR_BUDGET: Duration = Duration::from_millis(100);
 
 struct Worker<'a> {
+    clips: files::decoder::Clips,
     commits: approval::Commitments,
     routes: Option<routing::Routes>,
     root: &'a Path,
@@ -336,6 +343,7 @@ struct Worker<'a> {
 impl<'a> Worker<'a> {
     fn new(profile: Opened, root: &'a Path, out: &'a Output) -> Self {
         let mut worker = Self {
+            clips: Default::default(),
             profile,
             media: None,
             incoming_id: 0,
@@ -551,6 +559,20 @@ impl<'a> Worker<'a> {
                 let result = self.profile.set_media(value);
                 self.out.emit(Tell::MediaSaved { ticket, result });
             }
+            Ask::PlayClip {
+                chat,
+                row,
+                play,
+                muted,
+            } => self.play_clip(chat, row, play, muted),
+            Ask::SetClip {
+                play,
+                paused,
+                muted,
+            } => self.clips.set(play, paused, muted),
+            Ask::SeekClip { play, to_ms } => self.clips.seek(play, to_ms),
+            Ask::ClipShown { play, frame } => self.clips.shown(play, frame),
+            Ask::CloseClip(play) => self.clips.close(play),
             Ask::Preview { chat, row } => self.read_picture(chat, row, None),
             Ask::Export { chat, row, folder } => self.read_picture(chat, row, Some(folder)),
             Ask::SetKeys { ticket, value } => {
@@ -600,6 +622,7 @@ impl<'a> Worker<'a> {
                 self.chats();
             }
             Ask::Open(id) => {
+                self.clips.open_chat(id);
                 self.talks[id.0 as usize].viewed();
                 self.reload_queue(id.0 as usize);
                 self.recheck(id);

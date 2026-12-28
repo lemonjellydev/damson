@@ -53,6 +53,12 @@ impl Default for MediaSettings {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MediaKind {
+    Picture(crate::picture::Kind),
+    Clip,
+}
+
 /// Files matching this filter still require a successful isolated decode.
 pub fn previewable(name: &FileName, size: u64) -> bool {
     preview_kind(name, size).is_some()
@@ -60,25 +66,28 @@ pub fn previewable(name: &FileName, size: u64) -> bool {
 
 /// An unavailable decoder must leave the offer open for manual Save.
 /// Files already kept on this device can still be exported.
-pub(crate) fn preview_kind(name: &FileName, size: u64) -> Option<crate::picture::Kind> {
-    if !crate::previews_supported() {
-        return None;
-    }
-    picture_kind(name, size)
+pub(crate) fn preview_kind(name: &FileName, size: u64) -> Option<MediaKind> {
+    let kind = media_kind(name, size)?;
+    let available = match kind {
+        MediaKind::Picture(_) => crate::previews_supported(),
+        MediaKind::Clip => crate::clips_supported(),
+    };
+    available.then_some(kind)
 }
 
-pub(crate) fn picture_kind(name: &FileName, size: u64) -> Option<crate::picture::Kind> {
+pub(crate) fn media_kind(name: &FileName, size: u64) -> Option<MediaKind> {
     use crate::picture::{Kind, MAX_INPUT};
     if !(1..=MAX_INPUT as u64).contains(&size) {
         return None;
     }
     let (_, extension) = name.as_str().rsplit_once('.')?;
-    match extension.to_ascii_lowercase().as_str() {
-        "jpg" | "jpeg" => Some(Kind::Jpeg),
-        "png" => Some(Kind::Png),
-        "gif" => Some(Kind::Gif),
-        _ => None,
-    }
+    Some(match extension.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => MediaKind::Picture(Kind::Jpeg),
+        "png" => MediaKind::Picture(Kind::Png),
+        "gif" => MediaKind::Picture(Kind::Gif),
+        "mp4" => MediaKind::Clip,
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -628,9 +637,38 @@ pub struct Sending {
     pub rest: String,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq, Debug)]
+pub enum ClipState {
+    Opening,
+    Playing { at_ms: u32, waiting: bool },
+    Paused { at_ms: u32 },
+    Ended,
+    Failed(FileProblem),
+}
+
 /// Asynchronous UI commands. The worker reports outcomes through `Tell`.
 #[derive(Clone, Eq, PartialEq)]
 pub enum Ask {
+    PlayClip {
+        chat: ChatId,
+        row: RowId,
+        play: u64,
+        muted: bool,
+    },
+    SetClip {
+        play: u64,
+        paused: bool,
+        muted: bool,
+    },
+    SeekClip {
+        play: u64,
+        to_ms: u32,
+    },
+    ClipShown {
+        play: u64,
+        frame: u64,
+    },
+    CloseClip(u64),
     /// Consume the action number for one incomplete introduction.
     ResumePairing(u64),
     /// Create and open a profile. The trimmed name must contain 1 to 32
@@ -776,6 +814,21 @@ pub enum Ask {
 /// Worker events consumed by the UI in delivery order.
 #[derive(Clone, Eq, PartialEq)]
 pub enum Tell {
+    Clip {
+        play: u64,
+        state: ClipState,
+    },
+    ClipFormat {
+        play: u64,
+        length_ms: u32,
+        sound: bool,
+    },
+    ClipFrame {
+        play: u64,
+        frame: u64,
+        at_ms: u32,
+        picture: Picture,
+    },
     /// The optional action number identifies the retry handled by this update.
     Unfinished(Option<u64>, Vec<Unfinished>),
     /// Initial profile list and subsequent changes.

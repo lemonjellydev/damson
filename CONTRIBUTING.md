@@ -60,10 +60,10 @@ cargo clippy --locked --manifest-path desktop/Cargo.toml --all-targets -- -D war
 cargo build --locked --release --manifest-path desktop/Cargo.toml
 ```
 
-### Picture previews
+### Media previews
 
-The desktop runs picture decoders in a separate process. Check the
-helper independently and test previews in the packaged application.
+The desktop runs image and video decoders in separate processes. Check the
+helpers independently and test previews in the packaged application.
 
 ```sh
 cargo fmt --manifest-path desktop/preview/Cargo.toml --check
@@ -71,28 +71,51 @@ cargo test --locked --manifest-path desktop/preview/Cargo.toml --all-features
 cargo clippy --locked --manifest-path desktop/preview/Cargo.toml --all-features --all-targets -- -D warnings
 ```
 
-Use a decoder built for the Windows host architecture, including when
-the desktop runs under emulation. Place the x64 decoder beside `damson.exe`
-as `damson-preview.exe` and the Arm64 decoder as `damson-preview-arm64.exe`.
-A package can include both. Without a matching decoder, users can still
-save files. Place the matching decoder beside the test executable when
-running the desktop tests on Windows.
+On Windows, build both helpers for the host architecture, including when
+the desktop runs under emulation.
 
 ```sh
 cargo build --locked --release --manifest-path desktop/preview/Cargo.toml --bin damson-preview
+cargo build --locked --release --manifest-path desktop/preview/Cargo.toml --features clip --bin damson-clip
 ```
 
-On macOS, build the XPC service.
+Place the matching pair beside `damson.exe` and beside the desktop test
+executable. A package can include both architectures.
+
+| Windows host | Images and shared screens | MP4 thumbnails and playback |
+| --- | --- | --- |
+| x64 | `damson-preview.exe` | `damson-clip.exe` |
+| Arm64 | `damson-preview-arm64.exe` | `damson-clip-arm64.exe` |
+
+On macOS, build the XPC executable once.
 
 ```sh
 cargo build --locked --release --manifest-path desktop/preview/Cargo.toml --features xpc --bin damson-picture-service
 ```
 
-Create `Contents/XPCServices/org.damson.PictureDecoder.xpc/Contents`
-in the application bundle. Copy `desktop/preview/Info.plist` into that
-directory and place `damson-picture-service` in its `MacOS` subdirectory.
-Sign the XPC service with `desktop/preview/preview.entitlements` before
-signing the application. Keep the service sandboxed.
+### Local macOS app
+
+Build the desktop and XPC executable as shown above. From the repository
+root, supply a reverse DNS identifier, the two executable paths and an
+existing output directory. These paths assume Cargo's default target directories.
+
+```sh
+sh desktop/macos/bundle.sh org.example.Damson \
+    "$PWD/desktop/target/release/damson" \
+    "$PWD/desktop/preview/target/release/damson-picture-service" \
+    "$PWD/desktop/target"
+```
+
+The script adds the microphone permission description and packages the
+same helper as three XPC services. It checks each service's App Sandbox
+entitlement and verifies the ad hoc signature before placing `Damson.app`
+in the output directory. An existing app stays intact. Use this build
+only for local testing.
+
+Verify that an incoming MP4 shows a still frame until Play is selected.
+Check pause, seek, mute and replay. Verify that an incoming call pauses
+playback and that ending the call leaves the video paused. If a decoder
+is unavailable, the recipient can still save the file.
 
 ## Desktop routing
 

@@ -1,0 +1,118 @@
+// Plays a received video in its row. The worker owns the clock and the sound,
+// so this only shows its last frame and position.
+import { Art, Clip, Skin } from "shared.slint";
+import { GlyphButton, Label } from "parts.slint";
+
+// Marks a still picture that can move.
+export component PlayMark inherits Rectangle {
+    width: 36px; height: self.width; border-radius: self.width / 2;
+    background: #1a1020b0; border-width: 1px; border-color: #ffffff90;
+    Path {
+        x: parent.width * 0.38; y: parent.height * 0.3; width: parent.width * 0.32; height: parent.height * 0.4;
+        viewbox-width: 8; viewbox-height: 10; commands: "M0 0L8 5L0 10Z"; fill: white;
+    }
+}
+
+// Dragging moves the knob, and releasing it seeks once.
+component Position inherits Rectangle {
+    // Where a drag points in milliseconds, or -1.
+    in-out property <int> aim: -1;
+    in property <int> at;
+    // The keyboard reached or moved the knob.
+    callback used();
+    private property <length> lane: max(1px, root.width - 10px);
+    private property <float> part: min(1, root.at / max(1, Clip.length));
+    function pointed() -> int { return min(1, max(0, (area.mouse-x - 5px) / root.lane)) * Clip.length; }
+    // A resized row can replace this in the middle of a drag.
+    init => { root.aim = -1; }
+    height: 22px;
+    accessible-role: slider;
+    accessible-label: "Position";
+    accessible-value: Clip.time(root.at) + " of " + Clip.time(max(1000, Clip.length));
+    accessible-action-increment => { Clip.seek(Clip.at + 5000); }
+    accessible-action-decrement => { Clip.seek(Clip.at - 5000); }
+    Rectangle { x: 5px; y: 9px; width: root.lane; height: 4px; border-radius: 2px; background: Skin.line; }
+    Rectangle { x: 5px; y: 9px; width: root.lane * root.part; height: 4px; border-radius: 2px; background: Skin.pick; }
+    Rectangle {
+        x: round(root.lane * root.part / 1px) * 1px; y: 6px; width: 10px; height: 10px; border-radius: 5px;
+        background: Skin.button; border-width: 1px; border-color: scope.has-focus ? Skin.accent : area.has-hover ? Skin.text : Skin.dim;
+    }
+    area := TouchArea {
+        mouse-cursor: pointer;
+        moved => { if root.aim >= 0 { root.aim = root.pointed(); } }
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down { root.aim = root.pointed(); }
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.up && root.aim >= 0 { Clip.seek(root.aim); root.aim = -1; }
+            if event.kind == PointerEventKind.cancel { root.aim = -1; }
+        }
+    }
+    scope := FocusScope {
+        focus-on-click: false;
+        changed has-focus => { root.used(); }
+        key-pressed(event) => {
+            if event.text == Key.LeftArrow { Clip.seek(Clip.at - 5000); root.used(); return accept; }
+            if event.text == Key.RightArrow { Clip.seek(Clip.at + 5000); root.used(); return accept; }
+            reject
+        }
+    }
+}
+
+// Smaller than the bar of a shared screen, since most videos are shown smaller.
+// A narrow one leaves out the length and then gives the position a row of its own.
+component PlayerBar inherits Rectangle {
+    private property <bool> narrow: root.width < 160px;
+    private property <bool> brief: root.width < 250px;
+    // The pointer is on the controls or drags the position.
+    out property <bool> held: over.has-hover || root.aim >= 0;
+    private property <int> aim: -1;
+    private property <int> at: root.aim >= 0 ? root.aim : Clip.at;
+    // The keyboard reached a control.
+    callback used();
+    height: root.narrow ? 46px : 26px;
+    border-width: 1px; border-color: Skin.dim; border-radius: 5px;
+    background: Skin.page;
+    // Also keeps clicks between the buttons away from the picture.
+    over := TouchArea {
+        if root.narrow: Position { x: 3px; y: 2px; width: parent.width - 6px; at: root.at; aim <=> root.aim; used => { root.used(); } }
+        HorizontalLayout {
+            x: 2px; y: parent.height - 24px; width: parent.width - 4px; height: 22px;
+            GlyphButton { glyph: Clip.playing ? "pause" : "play"; small: true; above: true; label: Clip.playing ? "Pause" : "Play"; clicked => { Clip.run(!Clip.playing); } changed focused => { root.used(); } }
+            if !root.narrow: Position { horizontal-stretch: 1; at: root.at; aim <=> root.aim; used => { root.used(); } }
+            Label {
+                horizontal-stretch: root.narrow ? 1 : 0;
+                width: root.narrow ? self.preferred-width : root.brief ? 40px : 78px;
+                text: Clip.time(root.at) + (root.brief ? "" : " / " + Clip.time(max(1000, Clip.length)));
+                color: Skin.dim; font-size: 11px; vertical-alignment: center; horizontal-alignment: center;
+            }
+            if root.narrow: Rectangle { horizontal-stretch: 1; }
+            if Clip.sound: GlyphButton { glyph: "speaker"; small: true; above: true; struck: Clip.quiet; label: Clip.quiet ? "Unmute Video" : "Mute Video"; clicked => { Clip.silence(!Clip.quiet); } changed focused => { root.used(); } }
+        }
+    }
+}
+
+// The controls disappear while the video plays and the pointer rests.
+export component Player inherits Rectangle {
+    private property <bool> awake;
+    function wake() { if root.awake { rest.restart(); } root.awake = true; }
+    accessible-role: button;
+    accessible-label: Clip.playing ? "Pause video" : "Play video";
+    accessible-action-default => { Clip.run(!Clip.playing); }
+    rest := Timer { interval: 2.5s; running: root.awake; triggered => { root.awake = false; } }
+    area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { Clip.run(!Clip.playing); }
+        pointer-event(event) => { if event.kind == PointerEventKind.move { root.wake(); } }
+        changed has-hover => { if !self.has-hover { root.awake = false; } }
+        Image {
+            width: parent.width; height: parent.height;
+            source: Clip.picture(Clip.picture-number, round(self.width / 1px * Art.scale), round(self.height / 1px * Art.scale));
+            image-fit: contain;
+        }
+        Rectangle { border-width: 1px; border-color: Skin.line; }
+        PlayerBar {
+            x: 6px; y: parent.height - self.height - 6px; width: parent.width - 12px;
+            opacity: root.awake || self.held || !Clip.playing ? 1 : 0;
+            used => { root.wake(); }
+        }
+    }
+}
