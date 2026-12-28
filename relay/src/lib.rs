@@ -4,6 +4,7 @@
 //! invitation supplies only an operator number and a temporary endpoint.
 //! Authenticate the contact separately with damson-transport.
 
+mod backup;
 pub mod direct;
 mod endpoint;
 mod names;

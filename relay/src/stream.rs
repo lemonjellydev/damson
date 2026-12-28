@@ -50,6 +50,17 @@ fn bounded<T>(
     })
 }
 impl Tunnel {
+    #[cfg(test)]
+    pub(super) async fn request_backup(&self, url: &iroh::RelayUrl) -> bool {
+        self.owner.request_backup(&self.connection, url).await
+    }
+    pub(super) fn keep_backup(
+        &self,
+        relay: Arc<iroh::RelayConfig>,
+        requests: tokio::sync::mpsc::Receiver<iroh::endpoint::Incoming>,
+    ) {
+        self.owner.keep_backup(&self.connection, relay, requests);
+    }
     // The relay can win the initial race. Retain the original session unless
     // this connection can send directly and already has a relay for recovery.
     pub(super) async fn wait_for_paths(&self) -> io::Result<()> {

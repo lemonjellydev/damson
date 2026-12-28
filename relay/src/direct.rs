@@ -3,6 +3,7 @@
 //! The transport addresses select slots. They never contain IP addresses.
 //! Only the owner of the socket can supply its fixed, approved destination.
 
+use iroh::endpoint::WeakConnectionHandle;
 use iroh::endpoint::transports::{
     Addr, CustomEndpoint, CustomSender, CustomTransport, PathSelection, PathSelectionContext,
     PathSelector, RecvInfo, Transmit,
@@ -10,11 +11,11 @@ use iroh::endpoint::transports::{
 use iroh_base::CustomAddr;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, ready};
 use tokio::{io::ReadBuf, net::UdpSocket};
 
-use super::{Connector, Tunnel, denied, reset, stopped, until};
+use super::{Connector, Tunnel, backup, denied, reset, stopped, until};
 use damson_transport::{Rendezvous, Role, pairing::RelayRoute};
 use iroh::{EndpointId, SecretKey};
 use std::future::poll_fn;
@@ -39,6 +40,17 @@ fn transient(e: &io::Error) -> bool {
             | TimedOut
     ) || cfg!(windows) && matches!(e.raw_os_error(), Some(10040 | 10052 | 10055))
         || cfg!(target_os = "macos") && e.raw_os_error() == Some(55)
+}
+
+// The system had no descriptor or buffer for the check itself. This says
+// nothing about the network route.
+fn exhausted(e: &io::Error) -> bool {
+    match e.raw_os_error() {
+        Some(23 | 24) => cfg!(unix),
+        Some(55) => cfg!(target_os = "macos"),
+        Some(10024 | 10055) => cfg!(windows),
+        _ => false,
+    }
 }
 
 const KIND: u64 = 0x44414d01;
@@ -76,12 +88,14 @@ impl Route {
         source(self.operator).is_ok_and(|ip| ip == self.source)
     }
 
-    fn allows(&self, peer: SocketAddrV4) -> bool {
-        self.unchanged() && source(peer).is_ok_and(|ip| ip == self.source)
+    fn allows(&self, peer: SocketAddrV4) -> io::Result<bool> {
+        Ok(source(self.operator)? == self.source && source(peer)? == self.source)
     }
 
     fn destination(&self, peer: SocketAddrV4) -> bool {
-        peer.ip() != self.operator.ip() && peer.ip() != &self.source && self.allows(peer)
+        peer.ip() != self.operator.ip()
+            && peer.ip() != &self.source
+            && self.allows(peer).unwrap_or(false)
     }
 }
 
@@ -92,6 +106,8 @@ pub(super) struct Direct {
     destination: SocketAddrV4,
     local: n0_watcher::Watchable<Vec<CustomAddr>>,
     pub(super) peer: CustomAddr,
+    /// Set on the side that can add paths to the session.
+    pub(super) session: Arc<OnceLock<WeakConnectionHandle>>,
 }
 
 impl std::fmt::Debug for Direct {
@@ -115,6 +131,7 @@ impl Direct {
             route,
             local: n0_watcher::Watchable::new(vec![local]),
             peer,
+            session: Arc::default(),
         }
     }
 
@@ -225,10 +242,16 @@ impl CustomSender for Direct {
         let Some(socket) = guard.as_ref() else {
             return Poll::Ready(Ok(()));
         };
-        if !self.route.allows(self.destination) {
-            drop(guard);
-            self.revoke();
-            return Poll::Ready(Ok(()));
+        match self.route.allows(self.destination) {
+            Ok(true) => {}
+            // Never send without the check. Count this datagram as lost and
+            // keep the path for the next one.
+            Err(e) if exhausted(&e) => return Poll::Ready(Ok(())),
+            _ => {
+                drop(guard);
+                self.revoke();
+                return Poll::Ready(Ok(()));
+            }
         }
         let len = match send_datagram(|| socket.try_send_to(data, self.destination.into())) {
             Ok(n) => n,
@@ -248,14 +271,25 @@ impl CustomSender for Direct {
 }
 
 #[derive(Debug)]
-pub(super) struct PreferDirect;
+pub(super) struct PreferDirect(pub(super) Arc<OnceLock<WeakConnectionHandle>>);
 impl PathSelector for PreferDirect {
     fn select(&self, paths: &PathSelectionContext<'_>) -> PathSelection {
         let mut choice = PathSelection::none();
         let direct = paths
             .paths()
             .find(|p| matches!(p.network_path().remote(), Addr::Custom(a) if a.id()==KIND));
-        if let Some(p) = direct.or_else(|| paths.paths().find(|p| p.network_path().is_relay())) {
+        let relay = paths.paths().find(|p| p.network_path().is_relay());
+        // Iroh opens the selected path on every connection to this peer that
+        // lacks it. When a second connection has proved the relay, select it
+        // until the session has it too. Acknowledgments only use the selected
+        // path, so a longer selection would let the direct path time out.
+        let session = self.0.get().and_then(WeakConnectionHandle::upgrade);
+        let next = if session.is_some_and(|c| backup::missing(&c)) {
+            relay.or(direct)
+        } else {
+            direct.or(relay)
+        };
+        if let Some(p) = next {
             choice.set(&p);
         }
         choice
@@ -309,7 +343,7 @@ impl Candidate {
     ) -> Poll<io::Result<()>> {
         let guard = self.socket.lock().map_err(|_| stopped())?;
         let socket = guard.as_ref().ok_or_else(stopped)?;
-        if !self.route.allows(remote) {
+        if !self.route.allows(remote)? {
             return Poll::Ready(Err(denied()));
         }
         let n = ready!(socket.poll_send_to(cx, bytes, remote.into()))?;
@@ -353,6 +387,7 @@ impl Candidate {
         for pause in [100, 200, 450] {
             if let Err(e) = poll_fn(|cx| self.send(cx, remote, &value)).await
                 && !transient(&e)
+                && !exhausted(&e)
             {
                 return Err(e);
             }
@@ -483,7 +518,6 @@ impl Connector {
             .await?;
         owner.ready(destination).await?;
         let tunnel = if client {
-            drop(incoming);
             owner
                 .dial(
                     destination,
@@ -507,7 +541,8 @@ impl Connector {
                 .await
         }?;
         tunnel.wait_for_paths().await?;
-        owner.end_relay_reports().await?;
+        let relay = owner.end_relay_reports().await?;
+        tunnel.keep_backup(relay, incoming);
         Ok(tunnel)
     }
 }
@@ -521,10 +556,79 @@ mod tests {
     fn a_changed_route_invalidates_the_socket_before_sending() {
         let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 54001);
         let mut route = Route::new(local).unwrap();
-        assert!(route.allows(local));
+        assert!(route.allows(local).unwrap());
         assert!(!route.destination(local));
         route.source = Ipv4Addr::UNSPECIFIED;
-        assert!(!route.allows(local));
+        assert!(!route.allows(local).unwrap());
+    }
+
+    #[test]
+    fn a_failed_check_is_not_a_changed_route() {
+        let error = io::Error::from_raw_os_error;
+        let full = if cfg!(windows) { 10024 } else { 24 };
+        assert!(exhausted(&error(full)));
+        assert!(!exhausted(&denied()));
+        assert!(!exhausted(&io::ErrorKind::NetworkUnreachable.into()));
+    }
+
+    #[test]
+    fn a_backup_request_leaves_the_direct_session_in_place() -> io::Result<()> {
+        use damson_transport::RelayStream;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        // The operator accepts TCP connections but never answers.
+        let operator = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, operator.local_addr()?.port());
+        let url: iroh::RelayUrl = format!("http://{at}/").parse().unwrap();
+        let pool = || Connector::with_path_slots(rt.handle().clone(), 1, 1, [(1, url.clone())]);
+        let (a, b) = (pool()?, pool()?);
+        let end = Instant::now() + Duration::from_secs(10);
+        let (mut client, mut server) = rt.block_on(async {
+            let bind = || UdpSocket::bind((Ipv4Addr::LOCALHOST, 0));
+            let (x, y) = (bind().await?, bind().await?);
+            let (SocketAddr::V4(ax), SocketAddr::V4(ay)) = (x.local_addr()?, y.local_addr()?)
+            else {
+                unreachable!()
+            };
+            let (kx, ky) = (SecretKey::generate(), SecretKey::generate());
+            let (ix, iy) = (kx.public(), ky.public());
+            let path = |socket, to, client, peer| {
+                let socket = Arc::new(Mutex::new(Some(socket)));
+                let direct = Direct::new(socket, to, Route::new(at)?, client);
+                Ok::<_, io::Error>(Path { direct, peer })
+            };
+            let (px, py) = (path(x, ay, true, iy)?, path(y, ax, false, ix)?);
+            let (sx, sy) = (a.pool.path_slot()?, b.pool.path_slot()?);
+            let (cx, rx) = a
+                .pool
+                .bind_routed(sx, &url, Some(iy), Some((kx, px)))
+                .await?;
+            let (cy, mut ry) = b.pool.bind_routed(sy, &url, None, Some((ky, py))).await?;
+            let route = RelayRoute {
+                number: 1,
+                endpoint: *iy.as_bytes(),
+            };
+            let (client, server) = tokio::try_join!(cx.dial(&url, iy, route), async {
+                cy.accept(ry.recv().await.ok_or_else(stopped)?, route).await
+            })?;
+            let relay = cx.end_relay_reports().await?;
+            client.keep_backup(relay.clone(), rx);
+            server.keep_backup(relay, ry);
+            Ok::<_, io::Error>((client, server))
+        })?;
+        assert!(rt.block_on(client.request_backup(&url)));
+        assert!(!rt.block_on(server.request_backup(&url)));
+        let mut data = [0; 5];
+        client.write_until(b"hello", end)?;
+        assert_eq!(server.read_until(&mut data, end)?, 5);
+        assert_eq!(&data, b"hello");
+        // The background tasks must not keep an ended session or its slot.
+        drop((client, server));
+        rt.block_on(async { tokio::try_join!(a.close(end), b.close(end)) })?;
+        assert!(Instant::now() < end);
+        Ok(())
     }
 
     #[test]

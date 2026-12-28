@@ -1,14 +1,14 @@
 //! Bind a single relay and retain its slot through final endpoint shutdown.
 
 use super::{
-    Pool, Tunnel, denied,
+    Pool, Tunnel, backup, denied,
     direct::{Path, PreferDirect},
     reset, stopped,
 };
 use damson_transport::pairing::RelayRoute;
 use iroh::Watcher;
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl,
+    Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMode, RelayUrl,
     endpoint::{Connection, Incoming, presets},
 };
 use std::{
@@ -50,7 +50,7 @@ impl iroh::endpoint::EndpointHooks for Only {
         alpn: &'a [u8],
     ) -> iroh::endpoint::BeforeConnectOutcome {
         use iroh::endpoint::BeforeConnectOutcome as Action;
-        if self.0.as_ref() == Some(to) && alpn == ALPN {
+        if self.0.as_ref() == Some(to) && [ALPN, backup::ALPN].contains(&alpn) {
             Action::Accept
         } else {
             Action::Reject
@@ -272,15 +272,17 @@ impl Pool {
             .dns_resolver(self.names.clone())
             .clear_ip_transports()
             .clear_address_lookup()
-            .alpns(if to.is_none() {
-                vec![ALPN.to_vec()]
-            } else {
-                Vec::new()
+            .alpns(match (to, &path) {
+                (Some(_), _) => Vec::new(),
+                (None, None) => vec![ALPN.to_vec()],
+                (None, Some(_)) => vec![ALPN.to_vec(), backup::ALPN.to_vec()],
             })
             .relay_mode(RelayMode::custom([url.clone()]));
         let (builder, path) = if let Some((key, path)) = path {
             let quic = quic
                 .mtu_discovery_config(None)
+                // Only `backup` sends datagrams. They are empty and never read.
+                .datagram_receive_buffer_size(Some(64))
                 // Ping both paths together when idle. Per-path pings still
                 // run when traffic on one path delays the connection timer.
                 .keep_alive_interval(Duration::from_millis(CONNECTION_PING_MS))
@@ -291,7 +293,7 @@ impl Pool {
                     .secret_key(key)
                     .transport_config(quic.build())
                     .add_custom_transport(Arc::new(path.direct.clone()))
-                    .path_selector(Arc::new(PreferDirect)),
+                    .path_selector(Arc::new(PreferDirect(path.direct.session.clone()))),
                 Some(path),
             )
         } else {
@@ -317,7 +319,7 @@ impl Pool {
     }
 }
 
-fn destination(url: &RelayUrl, id: EndpointId, path: Option<&Path>) -> EndpointAddr {
+pub(super) fn destination(url: &RelayUrl, id: EndpointId, path: Option<&Path>) -> EndpointAddr {
     let addr = EndpointAddr::new(id).with_relay_url(url.clone());
     if let Some(path) = path {
         addr.with_addrs([iroh::TransportAddr::Custom(path.direct.peer.clone())])
@@ -327,6 +329,9 @@ fn destination(url: &RelayUrl, id: EndpointId, path: Option<&Path>) -> EndpointA
 }
 
 impl Managed {
+    pub(super) fn endpoint(&self) -> Endpoint {
+        self.0.ep.clone()
+    }
     pub(super) fn path(&self) -> Option<&Path> {
         self.0.path.as_ref()
     }
@@ -405,12 +410,11 @@ impl Managed {
     /// This endpoint has one approved relay. Removing it from Iroh's map
     /// leaves the existing QUIC path in use and clears home relay status.
     /// Listeners still need that status to accept new connections.
-    pub(super) async fn end_relay_reports(&self) -> io::Result<()> {
+    pub(super) async fn end_relay_reports(&self) -> io::Result<Arc<RelayConfig>> {
         self.0
             .ep
             .remove_relay(&self.0.url)
             .await
-            .map(|_| ())
             .ok_or_else(stopped)
     }
 
@@ -419,6 +423,9 @@ impl Managed {
             return Err(denied());
         }
         let c = incoming.await.map_err(|_| reset())?;
+        if c.alpn() != ALPN {
+            return Err(denied());
+        }
         self.check_paths(&c)?;
         // The probe is the caller's first stream write. Once QUIC is up,
         // reserve time for a second caller if the first sends nothing.

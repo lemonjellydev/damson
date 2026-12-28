@@ -147,6 +147,12 @@ during a conversation and check delivery through the relay. Repeat
 with a change of network and verify that the old socket stops sending
 when the selected source address changes.
 
+Keep a call active over a direct connection while the relay is offline
+long enough for its path to expire. Restore the relay and verify that
+the same session regains its backup. Then interrupt direct traffic.
+Check that audio resumes in both directions without redialing and that
+each message arrives once.
+
 ## Changes
 
 Keep changes focused. Include a regression test for bug fixes and update
