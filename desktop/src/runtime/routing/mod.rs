@@ -394,20 +394,21 @@ pub(crate) fn probe_saved(
     if !connector.approves(pair) {
         return Err("route");
     }
-    // Both operators share one pool. Only a refusal before the first
-    // dial leaves the attempt available for a later directory read.
-    let start = validity
-        .check()
-        .map(|until| (until, connector.try_connect(pair[0], until)));
-    if let Ok((_, Err(error))) = &start
-        && error.kind() == io::ErrorKind::WouldBlock
-    {
-        return Ok(None);
-    }
+    // Only a reserved endpoint spends a dial attempt. The record can
+    // expire between the directory response and the reservation.
+    let until = match validity.check() {
+        Ok(until) => until,
+        Err("expired") => return Ok(None),
+        Err(reason) => return Err(reason),
+    };
+    let primary = match connector.try_connect(pair[0], until) {
+        Ok(dial) => dial,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+        Err(_) => return Err("no-route"),
+    };
     Ok(Some(async move {
-        let (until, primary) = start?;
         let echo = first_reachable(
-            dial(async { primary?.await }, validity),
+            dial(primary, validity),
             dial(connector.connect(pair[1], until), validity),
             Duration::from_millis(1500),
         );

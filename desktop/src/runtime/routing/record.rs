@@ -682,7 +682,7 @@ mod tests {
         Current::new(&Secret::new([11; 32]), b"from", b"to", TIME).unwrap()
     }
     #[test]
-    fn a_full_pool_defers_the_same_saved_route_until_a_slot_returns() {
+    fn only_a_current_record_and_a_free_slot_admit_a_saved_dial() {
         use super::super::probe_saved;
         use std::time::{Duration, Instant};
 
@@ -707,6 +707,16 @@ mod tests {
                 ends: u64::MAX,
                 until: end,
             };
+            let expired = Validity {
+                until: Instant::now(),
+                ..record
+            };
+            let past = Validity { ends: 0, ..record };
+            for invalid in [expired, past] {
+                assert!(probe_saved(&connector, pair, invalid).unwrap().is_none());
+                assert_eq!(connector.available_slots(), 1);
+            }
+
             let held = connector.try_connect(pair[0], end).unwrap();
             for _ in 0..3 {
                 assert!(probe_saved(&connector, pair, record).unwrap().is_none());
