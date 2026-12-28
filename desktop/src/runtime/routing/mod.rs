@@ -93,6 +93,7 @@ pub(super) struct Routes {
     pub(super) links: Links,
     pub(super) direct: direct::Policy,
     pub(super) pool: record::Pool,
+    pub(super) listeners: Arc<schedule::ListenerQueue>,
     pub(super) creating: Option<super::network::Job<Offers>>,
 }
 impl Routes {
@@ -101,6 +102,7 @@ impl Routes {
             direct: direct::Policy::new(links.clone()),
             links,
             pool: Default::default(),
+            listeners: Default::default(),
             creating: None,
         }
     }
@@ -143,10 +145,20 @@ pub(crate) struct Offers {
     endpoints: [Listener; 2],
 }
 pub(super) const LISTEN_WINDOW: Duration = Duration::from_secs(22);
-type Renewal<'a> = (&'a Connector, &'a schedule::Budget, record::Validity);
+pub(super) struct Renewal<'a> {
+    pub connector: &'a Connector,
+    pub listeners: &'a schedule::ListenerQueue,
+    pub budget: &'a schedule::Budget,
+    pub validity: record::Validity,
+}
 
-fn can_renew(available: usize, reachable: [bool; 2], current: bool) -> bool {
-    available >= IDS.len() && reachable == [true, true] && current
+fn can_renew(
+    listeners: &schedule::ListenerQueue,
+    available: usize,
+    reachable: [bool; 2],
+    current: bool,
+) -> bool {
+    !listeners.waiting() && available >= IDS.len() && reachable == [true, true] && current
 }
 
 // Recheck capacity, both operators and the signed record at each boundary.
@@ -154,9 +166,16 @@ fn can_renew(available: usize, reachable: [bool; 2], current: bool) -> bool {
 // ends the extension without discarding proofs already in progress.
 async fn admission_window(status: &[damson_relay::ListenerStatus; 2], extend: Option<Renewal<'_>>) {
     sleep(LISTEN_WINDOW).await;
-    if let Some((connector, budget, validity)) = extend {
+    if let Some(Renewal {
+        connector,
+        listeners,
+        budget,
+        validity,
+    }) = extend
+    {
         for _ in 0..2 {
             if !can_renew(
+                listeners,
                 connector.available_slots(),
                 status.each_ref().map(|s| s.reachable()),
                 validity.covers(LISTEN_WINDOW),
@@ -164,7 +183,7 @@ async fn admission_window(status: &[damson_relay::ListenerStatus; 2], extend: Op
                 return;
             }
             tokio::select! {
-                _ = budget.replace_listener() => return,
+                _ = budget.explicit_request() => return,
                 _ = sleep(LISTEN_WINDOW) => {}
             }
         }
@@ -172,34 +191,48 @@ async fn admission_window(status: &[damson_relay::ListenerStatus; 2], extend: Op
 }
 
 impl Offers {
-    pub(crate) async fn for_reconnect(connector: Arc<Connector>) -> Res<Self> {
-        // A pair must reserve room for all candidates before contacting
-        // either operator. Wait briefly for earlier registrations to finish.
-        const SLOT_WAIT: Duration = Duration::from_millis(1600);
-        const SLOT_CHECK: Duration = Duration::from_millis(200);
-        let deadline = Instant::now() + SLOT_WAIT;
-        while connector.available_slots() < IDS.len() {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            sleep(remaining.min(SLOT_CHECK)).await;
-        }
-        Self::create(connector).await
-    }
+    const REGISTRATION: Duration = Duration::from_secs(14);
 
-    pub(crate) async fn create(connector: Arc<Connector>) -> Res<Self> {
+    fn order() -> Res<[u8; 4]> {
         let mut order = IDS;
         let random = step(crate::runtime::vault::random::<3>(), "select")?;
         for (i, draw) in random.into_iter().enumerate() {
             order[i..].rotate_left(usize::from(draw) % (4 - i));
         }
+        Ok(order)
+    }
+
+    pub(super) async fn for_reconnect(
+        connector: &Connector,
+        listeners: &schedule::ListenerQueue,
+        budget: &schedule::Budget,
+        check_period: impl FnOnce() -> Res<()>,
+    ) -> Res<Self> {
+        let order = Self::order()?;
+        let registration = listeners
+            .reserve(budget, || {
+                connector.try_listen_pair(&order, Instant::now() + Self::REGISTRATION)
+            })
+            .await?;
+        // A queued job may outlive its directory key. Check before the
+        // first poll, while cancellation still releases every slot locally.
+        check_period()?;
+        let endpoints = registration.await.map_err(|_| "registration")?;
+        Ok(Self::from_endpoints(endpoints))
+    }
+
+    pub(crate) async fn create(connector: Arc<Connector>) -> Res<Self> {
+        let order = Self::order()?;
         let endpoints = connector
-            .listen_pair(&order, Instant::now() + Duration::from_secs(14))
+            .listen_pair(&order, Instant::now() + Self::REGISTRATION)
             .await
             .map_err(|_| "registration")?;
+        Ok(Self::from_endpoints(endpoints))
+    }
+
+    fn from_endpoints(endpoints: [Listener; 2]) -> Self {
         let routes = endpoints.each_ref().map(Listener::route);
-        Ok(Self { routes, endpoints })
+        Self { routes, endpoints }
     }
     pub(crate) fn status(&self) -> [damson_relay::ListenerStatus; 2] {
         self.endpoints.each_ref().map(Listener::status)
@@ -223,7 +256,7 @@ impl Offers {
         }
         (recv, jobs)
     }
-    pub(crate) async fn saved(
+    pub(super) async fn saved(
         self,
         p: &Credentials,
         extend: Option<Renewal<'_>>,
@@ -435,12 +468,33 @@ mod tests {
 
     #[test]
     fn renewing_an_offer_requires_capacity_and_two_current_listeners() {
-        assert!(can_renew(IDS.len(), [true, true], true));
-        assert!(!can_renew(IDS.len() - 1, [true, true], true));
-        assert!(!can_renew(IDS.len(), [true, true], false));
+        let queue = schedule::ListenerQueue::default();
+        assert!(can_renew(&queue, IDS.len(), [true, true], true));
+        assert!(!can_renew(&queue, IDS.len() - 1, [true, true], true));
+        assert!(!can_renew(&queue, IDS.len(), [true, true], false));
         for failed in [[false, true], [true, false], [false, false]] {
-            assert!(!can_renew(IDS.len(), failed, true));
+            assert!(!can_renew(&queue, IDS.len(), failed, true));
         }
+    }
+
+    #[test]
+    fn an_available_pair_cannot_renew_ahead_of_a_waiting_listener() {
+        use std::task::{Context, Waker};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let queue = schedule::ListenerQueue::default();
+            let budget = schedule::ticket().0.budget();
+            let mut waiting =
+                Box::pin(queue.reserve(&budget, || Err::<(), _>(io::ErrorKind::WouldBlock.into())));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(waiting.as_mut().poll(&mut cx).is_pending());
+            assert!(!can_renew(&queue, IDS.len(), [true, true], true));
+            drop(waiting);
+            assert!(can_renew(&queue, IDS.len(), [true, true], true));
+        });
     }
 
     /// Creating the connectors sends nothing. Endpoints start on first use.

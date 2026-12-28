@@ -632,7 +632,8 @@ impl Reconnect {
     pub fn pending_retry(&self, result: &Res<Session>) -> bool {
         // After publication the ticket has already been consumed. A new
         // click at the listening deadline belongs to the next registration.
-        if self.listens && !matches!(result, Err("listen-limit")) {
+        // A directory rollover before registration did not serve the click.
+        if self.listens && !matches!(result, Err("listen-limit" | "rollover")) {
             self.retry.repeated()
         } else {
             self.retry.pending()
@@ -662,10 +663,14 @@ impl Reconnect {
             friend: f.clone(),
         };
         let connector = routes.links.saved.clone();
+        let listeners = routes.listeners.clone();
         let budget = retry.budget();
         let job = Job::spawn(async move {
             let (session, _) = if server {
-                let offers = Offers::for_reconnect(connector.clone()).await?;
+                let offers = Offers::for_reconnect(&connector, &listeners, &budget, || {
+                    service.check_period()
+                })
+                .await?;
                 // A publication can reach the directory before its acknowledgment
                 // times out. Keep the approved endpoints available for the usual
                 // listening window. Only successful peer authentication opens a chat.
@@ -676,7 +681,12 @@ impl Reconnect {
                 };
                 let extend = posted
                     .filter(|_| background_retry)
-                    .map(|validity| (&*connector, &budget, validity));
+                    .map(|validity| routing::Renewal {
+                        connector: &connector,
+                        listeners: &listeners,
+                        budget: &budget,
+                        validity,
+                    });
                 offers.saved(&owner, extend).await?
             } else {
                 let stream = budget

@@ -1,6 +1,7 @@
 //! Share four directory operations across all friends in a profile. Separate
 //! start limits keep rapid negative answers from delaying explicit retries.
 use std::collections::VecDeque;
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{Mutex, MutexGuard, Notify, Semaphore, SemaphorePermit};
@@ -22,6 +23,82 @@ impl Default for Schedule {
             activity: Semaphore::new(LIMIT),
             background: Mutex::default(),
             requested: Mutex::default(),
+        }
+    }
+}
+
+/// Only the head of each FIFO checks capacity. A successful reservation
+/// leaves the queue before any network operation or directory turn.
+#[derive(Default)]
+pub struct ListenerQueue {
+    background: Mutex<()>,
+    requests: Mutex<()>,
+}
+
+impl ListenerQueue {
+    pub fn waiting(&self) -> bool {
+        self.background.try_lock().is_err() || self.requests.try_lock().is_err()
+    }
+
+    pub async fn reserve<T>(
+        &self,
+        budget: &Budget,
+        attempt: impl Fn() -> io::Result<T>,
+    ) -> super::Res<T> {
+        // Cover a full listener window and the time to close endpoints.
+        self.reserve_for(budget, Duration::from_secs(26), attempt)
+            .await
+    }
+
+    async fn reserve_for<T>(
+        &self,
+        budget: &Budget,
+        limit: Duration,
+        attempt: impl Fn() -> io::Result<T>,
+    ) -> super::Res<T> {
+        let priority = async {
+            budget.explicit_request().await;
+            tokio::time::timeout(limit, self.take(true, &attempt)).await
+        };
+        if budget.0.requested.load(Ordering::Acquire) {
+            return priority.await.unwrap_or(Err("registration"));
+        }
+
+        // A click must not send a waiting friend to the back of the queue.
+        // If priority expires, resume the same background turn. Only the
+        // head polls for slots and cancellation drops either wait.
+        let background = self.take(false, &attempt);
+        tokio::pin!(background);
+        tokio::select! {
+            biased;
+            result = priority => match result {
+                Ok(result) => result,
+                Err(_) => background.await,
+            },
+            result = &mut background => result,
+        }
+    }
+
+    async fn take<T>(
+        &self,
+        requested: bool,
+        attempt: &impl Fn() -> io::Result<T>,
+    ) -> super::Res<T> {
+        let queue = if requested {
+            &self.requests
+        } else {
+            &self.background
+        };
+        let _head = queue.lock().await;
+        loop {
+            if requested || self.requests.try_lock().is_ok() {
+                match attempt() {
+                    Ok(reservation) => return Ok(reservation),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(_) => return Err("registration"),
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 }
@@ -82,9 +159,9 @@ impl Budget {
         }
     }
 
-    /// Only an explicit retry can replace a healthy listener. A new
-    /// message must leave its published endpoints reachable.
-    pub async fn replace_listener(&self) {
+    /// A queued message must neither skip the listener queue nor replace
+    /// endpoints that a friend may already be dialing.
+    pub async fn explicit_request(&self) {
         while !self.0.requested.load(Ordering::Acquire) {
             self.0.wake.notified().await;
         }
@@ -212,6 +289,112 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_request_can_pass_an_earlier_listener() {
+        use std::task::{Context, Waker};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let queue = ListenerQueue::default();
+            let mut cx = Context::from_waker(Waker::noop());
+            let first = ticket().0.budget();
+            let mut blocked =
+                Box::pin(queue.reserve(&first, || Err::<(), _>(io::ErrorKind::WouldBlock.into())));
+            assert!(blocked.as_mut().poll(&mut cx).is_pending());
+            assert!(queue.waiting());
+
+            let (mut retry, mut request) = ticket();
+            let budget = retry.budget();
+            let mut later = Box::pin(queue.reserve(&budget, || Ok(2)));
+            assert!(later.as_mut().poll(&mut cx).is_pending());
+            retry.message();
+            assert!(later.as_mut().poll(&mut cx).is_pending());
+            retry.request();
+            assert_eq!(later.as_mut().poll(&mut cx), std::task::Poll::Ready(Ok(2)));
+            assert!(retry.pending());
+            drop(Schedule::default().enter(&mut request).await);
+            assert!(!retry.pending());
+
+            let last = ticket().0.budget();
+            let mut next = Box::pin(queue.reserve(&last, || Ok(3)));
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            drop(next);
+            let tail = ticket().0.budget();
+            let mut next = Box::pin(queue.reserve(&tail, || Ok(4)));
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            drop(blocked);
+            assert_eq!(next.await, Ok(4));
+            assert!(!queue.waiting());
+        });
+    }
+
+    #[test]
+    fn a_timed_out_promotion_preserves_the_original_turn() {
+        use std::cell::Cell;
+        use std::task::{Context, Waker};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let queue = ListenerQueue::default();
+            let mut cx = Context::from_waker(Waker::noop());
+            let head = queue.background.lock().await;
+            let (mut retry, _) = ticket();
+            let budget = retry.budget();
+            let ready = Cell::new(false);
+            let mut first = Box::pin(queue.reserve_for(&budget, Duration::ZERO, || {
+                if ready.get() {
+                    Ok(1)
+                } else {
+                    Err(io::ErrorKind::WouldBlock.into())
+                }
+            }));
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            let next = ticket().0.budget();
+            let mut later = Box::pin(queue.reserve(&next, || Ok(2)));
+            assert!(later.as_mut().poll(&mut cx).is_pending());
+            retry.request();
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            assert!(queue.requests.try_lock().is_ok());
+            ready.set(true);
+            drop(head);
+            assert!(later.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(first.await, Ok(1));
+            assert_eq!(later.await, Ok(2));
+            assert!(!queue.waiting());
+        });
+    }
+
+    #[test]
+    fn canceling_a_priority_listener_returns_capacity_to_the_background_queue() {
+        use std::task::{Context, Waker};
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let queue = ListenerQueue::default();
+            let mut cx = Context::from_waker(Waker::noop());
+            let (mut retry, _) = ticket();
+            retry.request();
+            let budget = retry.budget();
+            let mut priority =
+                Box::pin(queue.reserve(&budget, || Err::<(), _>(io::ErrorKind::WouldBlock.into())));
+            assert!(priority.as_mut().poll(&mut cx).is_pending());
+            let other = ticket().0.budget();
+            let mut normal = Box::pin(queue.reserve(&other, || Ok(())));
+            assert!(normal.as_mut().poll(&mut cx).is_pending());
+            drop(priority);
+            assert_eq!(normal.await, Ok(()));
+            assert!(!queue.waiting());
+        });
+    }
+
+    #[test]
     fn queued_text_wakes_polling_without_consuming_a_priority_slot() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -232,11 +415,11 @@ mod tests {
             assert_eq!(schedule.background.lock().await.len(), 2);
             tokio::select! {
                 biased;
-                _ = budget.replace_listener() => panic!("a send interrupted a listener"),
+                _ = budget.explicit_request() => panic!("a send interrupted a listener"),
                 _ = tokio::task::yield_now() => {}
             }
             retry.request();
-            tokio::time::timeout(Duration::from_secs(1), budget.replace_listener())
+            tokio::time::timeout(Duration::from_secs(1), budget.explicit_request())
                 .await
                 .unwrap();
             assert!(retry.pending());

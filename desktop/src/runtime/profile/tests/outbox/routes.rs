@@ -475,7 +475,14 @@ fn a_waiting_registration_uses_returned_slots_unless_the_friend_was_removed() {
                 assert_eq!(connector.available_slots(), capacity);
             } else {
                 // Poll once while full so the same future must resume.
-                let mut registration = Box::pin(Offers::for_reconnect(connector.clone()));
+                let listeners = &worker.routes.as_ref().unwrap().listeners;
+                let budget = crate::runtime::routing::schedule::ticket().0.budget();
+                let mut registration = Box::pin(Offers::for_reconnect(
+                    &connector,
+                    listeners,
+                    &budget,
+                    || Ok(()),
+                ));
                 let mut cx = Context::from_waker(Waker::noop());
                 assert!(registration.as_mut().poll(&mut cx).is_pending());
                 drop(held);
@@ -487,6 +494,77 @@ fn a_waiting_registration_uses_returned_slots_unless_the_friend_was_removed() {
             }
         });
     }
+}
+
+#[test]
+fn expired_listener_keys_release_the_reservation_before_relay_contact() {
+    use crate::runtime::routing::{IDS, Offers, schedule};
+    use std::task::{Context, Poll, Waker};
+
+    with_routes(listened_for(1), |_, worker, _| {
+        let routes = worker.routes.as_ref().unwrap();
+        let connector = &routes.links.saved;
+        let capacity = connector.available_slots();
+        let budget = schedule::ticket().0.budget();
+        let mut registration = Box::pin(Offers::for_reconnect(
+            connector,
+            &routes.listeners,
+            &budget,
+            || {
+                assert_eq!(connector.available_slots(), capacity - IDS.len());
+                assert!(!routes.listeners.waiting());
+                Err("rollover")
+            },
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            registration.as_mut().poll(&mut cx),
+            Poll::Ready(Err("rollover"))
+        ));
+        assert_eq!(connector.available_slots(), capacity);
+    });
+}
+
+#[test]
+fn a_manual_retry_waits_for_a_busy_listener_and_survives_a_key_change() {
+    use crate::runtime::routing::IDS;
+
+    with_routes(listened_for(1), |_, worker, _| {
+        let routes = worker.routes.as_ref().unwrap();
+        let connector = routes.links.saved.clone();
+        let listeners = routes.listeners.clone();
+        let capacity = connector.available_slots();
+        let peer = damson_transport::pairing::RelayRoute {
+            number: IDS[0],
+            endpoint: *iroh::SecretKey::generate().public().as_bytes(),
+        };
+        let end = until();
+        let held: Vec<_> = (0..capacity)
+            .map(|_| connector.try_connect(peer, end).unwrap())
+            .collect();
+        worker.command(Ask::GoOnline);
+        worker.command(Ask::Reconnect(ChatId(0)));
+        worker.poll();
+        while !listeners.waiting() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        worker.poll();
+        let job = worker.talks[0]
+            .routed
+            .as_ref()
+            .expect("a full pool ended the request");
+        assert!(job.pending_retry(&Err("rollover")));
+        assert!(!job.pending_retry(&Err("registration")));
+        assert!(listeners.waiting());
+        drop(held);
+        while listeners.waiting() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(connector.available_slots() <= capacity - IDS.len());
+    });
 }
 
 #[test]
@@ -520,7 +598,7 @@ fn a_request_that_cannot_register_ends_and_keeps_the_retry_delay() {
         }
         worker.command(Ask::Reconnect(chat));
         assert_eq!(presence(rx), Some(Presence::Reconnecting));
-        let limit = until();
+        let limit = Instant::now() + Duration::from_secs(31);
         while worker.talks[0].reconnecting {
             assert!(Instant::now() < limit, "the request restarts without end");
             worker.poll();

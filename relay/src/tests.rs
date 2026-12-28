@@ -172,6 +172,33 @@ fn route(number: u8) -> RelayRoute {
 }
 
 #[test]
+fn listener_reservations_release_all_candidates_on_cancel_or_expiry() {
+    let rt = runtime();
+    rt.block_on(async {
+        let order = [1, 2, 3, 4];
+        let operators = order.map(|id| (id, url(id.into())));
+        let connector = Connector::new(rt.handle().clone(), 4, operators).unwrap();
+        let end = Instant::now() + Duration::from_secs(2);
+        assert!(connector.try_listen_pair(&[1, 1], end).is_err());
+        let pair = connector.try_listen_pair(&order, end).unwrap();
+        assert_eq!(connector.available_slots(), 0);
+        assert!(matches!(
+            connector.try_listen_pair(&order, end),
+            Err(e) if e.kind() == ErrorKind::WouldBlock
+        ));
+        drop(pair);
+        assert_eq!(connector.available_slots(), 4);
+
+        let until = Instant::now() + Duration::from_millis(50);
+        let late = connector.try_listen_pair(&order, until).unwrap();
+        tokio::time::sleep_until(until.into()).await;
+        assert_eq!(kind(late.await), ErrorKind::TimedOut);
+        assert_eq!(connector.available_slots(), 4);
+        connector.close(end).await.unwrap();
+    });
+}
+
+#[test]
 fn canceling_an_unpolled_dial_returns_its_slot() {
     let rt = runtime();
     rt.block_on(async {

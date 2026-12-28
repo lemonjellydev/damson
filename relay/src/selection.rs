@@ -30,6 +30,17 @@ impl Connector {
     /// lacks a slot for every candidate. More candidates than the pool's
     /// limit return `InvalidInput`.
     pub async fn listen_pair(&self, order: &[u8], end: Instant) -> io::Result<[Listener; 2]> {
+        self.try_listen_pair(order, end)?.await
+    }
+
+    /// Reserve all candidates before starting either registration. An outer
+    /// `WouldBlock` is local. Dropping the unpolled future releases every
+    /// slot without contacting an operator.
+    pub fn try_listen_pair<'a>(
+        &'a self,
+        order: &'a [u8],
+        end: Instant,
+    ) -> io::Result<impl Future<Output = io::Result<[Listener; 2]>> + 'a> {
         self.pool.check()?;
         if !(2..=4).contains(&order.len())
             || order
@@ -45,7 +56,20 @@ impl Connector {
         // A failed candidate keeps its slot while closing, so a replacement
         // needs another. Without all of them, a shortage on this computer
         // could expose it to an operator for a pair it cannot complete.
-        let mut slots = self.pool.reserve(order.len())?;
+        let slots = self.pool.reserve(order.len())?;
+        Ok(Box::pin(self.register_pair(order, end, slots)))
+    }
+
+    async fn register_pair(
+        &self,
+        order: &[u8],
+        end: Instant,
+        mut slots: super::Reservation,
+    ) -> io::Result<[Listener; 2]> {
+        self.pool.check()?;
+        if Instant::now() >= end {
+            return Err(expired());
+        }
         let first = registration_limit(end, order.len() - 1);
         let (a, b) = (slots.take()?, slots.take()?);
         let (a, b) = tokio::join!(

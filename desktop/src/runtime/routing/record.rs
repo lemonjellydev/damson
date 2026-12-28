@@ -180,8 +180,15 @@ impl Current {
         ]
         .concat())
     }
+    fn current_at(&self, now: u64) -> Result<bool> {
+        if now == 0 {
+            return Err(Error::Clock);
+        }
+        Ok(self.period(now)? == self.day)
+    }
+
     fn encode(&self, seq: i64, pair: Routes, now: u64) -> Result<Vec<u8>> {
-        if now == 0 || self.period(now)? != self.day {
+        if !self.current_at(now)? {
             return Err(Error::Clock);
         }
         let pair = validated(pair, &IDS)?;
@@ -596,6 +603,14 @@ impl Service {
             key,
         })
     }
+    pub fn check_period(&self) -> super::Res<()> {
+        match clock().and_then(|now| self.key.current_at(now.as_secs())) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("rollover"),
+            Err(_) => Err("clock"),
+        }
+    }
+
     pub async fn post(&mut self, routes: Routes) -> Result<Validity> {
         let _busy = self.shared.activity.enter(&mut self.ticket).await;
         let sampled = std::time::Instant::now();
@@ -616,7 +631,7 @@ impl Service {
     ) -> Result<(i64, Routes, u64, Validity)> {
         let _busy = self.shared.activity.enter(&mut self.ticket).await;
         // The shifted day may have ended while this friend waited for a slot.
-        if self.key.period(clock()?.as_secs())? != self.key.day {
+        if !self.key.current_at(clock()?.as_secs())? {
             return Err(Error::Clock);
         }
         started.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -681,6 +696,18 @@ mod tests {
     fn link() -> Current {
         Current::new(&Secret::new([11; 32]), b"from", b"to", TIME).unwrap()
     }
+    #[test]
+    fn listener_keys_expire_at_the_shifted_day_boundary() {
+        let key = link();
+        let start = key.day * DAY - key.shift;
+        assert!(!key.current_at(start - 1).unwrap());
+        assert!(key.current_at(start).unwrap());
+        assert!(key.current_at(start + DAY - 1).unwrap());
+        assert!(!key.current_at(start + DAY).unwrap());
+        assert!(key.current_at(0).is_err());
+        assert!(key.current_at(u64::MAX).is_err());
+    }
+
     #[test]
     fn only_a_current_record_and_a_free_slot_admit_a_saved_dial() {
         use super::super::probe_saved;
