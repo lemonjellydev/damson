@@ -255,6 +255,8 @@ impl Writer {
 pub(super) fn problem(why: Problem) -> FileProblem {
     match why {
         Problem::Full => FileProblem::Full,
+        #[cfg(target_os = "macos")]
+        Problem::DescriptorLimit => FileProblem::Write,
         Problem::Folder | Problem::Denied | Problem::Taken | Problem::Unmarked => {
             FileProblem::Folder
         }
@@ -309,6 +311,39 @@ fn write_file(
 ) -> Result<WriteEvent, FileProblem> {
     let folder = ordinary_folder(root, folder).ok_or(FileProblem::Folder)?;
     let random = vault::random().map_err(|_| FileProblem::Write)?;
+    #[cfg(target_os = "macos")]
+    let mut writer = {
+        use std::sync::mpsc::RecvTimeoutError;
+        use std::time::{Duration, Instant};
+
+        // A relay check can occupy the last descriptor for up to three
+        // seconds. The sender cannot transmit until we report Ready.
+        const WAIT: Duration = Duration::from_secs(3);
+        const RETRY: Duration = Duration::from_millis(100);
+        let deadline = Instant::now() + WAIT;
+        let private = root.canonicalize().map_err(|_| FileProblem::Folder)?;
+        let prepared = Saving::prepare(&folder, &private, name, size, random, || {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Problem::DescriptorLimit);
+            }
+            match rx.recv_timeout(RETRY.min(remaining)) {
+                Err(RecvTimeoutError::Disconnected) => return Ok(false),
+                Err(RecvTimeoutError::Timeout) => {}
+                Ok(_) => return Err(Problem::Storage),
+            }
+            if Instant::now() >= deadline {
+                return Err(Problem::DescriptorLimit);
+            }
+            Ok(true)
+        })
+        .map_err(problem)?;
+        let Some(writer) = prepared else {
+            return Ok(WriteEvent::Stopped);
+        };
+        writer
+    };
+    #[cfg(not(target_os = "macos"))]
     let mut writer = Saving::start(&folder, name, size, random).map_err(problem)?;
     if tx.send(WriteEvent::Ready).is_ok() {
         while let Ok(command) = rx.recv() {

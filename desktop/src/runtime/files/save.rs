@@ -25,6 +25,9 @@ pub enum Problem {
     Taken,
     /// The temporary file no longer matches the expected identity or contents.
     Changed,
+    /// A descriptor was unavailable before temporary file creation.
+    #[cfg(target_os = "macos")]
+    DescriptorLimit,
     /// Unclassified storage failure.
     Storage,
     /// Cleanup could not confirm removal. The destination may contain residual data.
@@ -41,11 +44,25 @@ fn problem(error: io::Error) -> Problem {
     }
 }
 
+fn open_problem(error: io::Error) -> Problem {
+    #[cfg(target_os = "macos")]
+    {
+        const ENFILE: i32 = 23;
+        const EMFILE: i32 = 24;
+        if matches!(error.raw_os_error(), Some(ENFILE | EMFILE)) {
+            return Problem::DescriptorLimit;
+        }
+    }
+    problem(error)
+}
+
 /// Owns a temporary file until publication. Drop attempts cleanup, but callers
 /// that need to report cleanup failures must stop the transfer explicitly.
 /// Omit `Debug` to avoid exposing local paths.
 pub struct Saving {
     folder: PathBuf,
+    #[cfg(target_os = "macos")]
+    directory: File,
     name: FileName,
     size: u64,
     written: u64,
@@ -78,10 +95,25 @@ impl Saving {
                 return Err(Problem::Denied);
             }
         }
+        // Reserve the directory handle before accepting data. Publication
+        // must be able to sync the directory even if no more files can open.
+        #[cfg(target_os = "macos")]
+        let directory = {
+            use std::os::unix::fs::OpenOptionsExt;
+            const O_DIRECTORY: i32 = 0x0010_0000;
+            const O_NOFOLLOW: i32 = 0x0100;
+            File::options()
+                .read(true)
+                .custom_flags(O_DIRECTORY | O_NOFOLLOW)
+                .open(&folder)
+                .map_err(open_problem)?
+        };
         let random = u128::from_be_bytes(random);
         let scratch = Scratch::create(folder.join(format!("damson-{random:032x}.part")))?;
         Ok(Self {
             folder,
+            #[cfg(target_os = "macos")]
+            directory,
             name,
             size,
             written: 0,
@@ -89,6 +121,47 @@ impl Saving {
             failed: false,
             scratch: Some(scratch),
         })
+    }
+
+    /// The caller supplies the canonical directory. Keep its identity
+    /// across waits and recheck the destination before reporting readiness.
+    #[cfg(target_os = "macos")]
+    pub(super) fn prepare(
+        folder: &Path,
+        private: &Path,
+        name: FileName,
+        size: u64,
+        random: [u8; 16],
+        mut wait: impl FnMut() -> Result<bool, Problem>,
+    ) -> Result<Option<Self>, Problem> {
+        use std::os::unix::fs::MetadataExt;
+
+        let id = Found::path(folder).map_err(problem)?.id;
+        loop {
+            match Self::start(folder, name.clone(), size, random) {
+                Err(Problem::DescriptorLimit) => {}
+                Err(why) => return Err(why),
+                Ok(writer) => {
+                    let valid = writer.folder == folder
+                        && writer.directory.metadata().is_ok_and(|meta| {
+                            meta.mode() & 0o022 == 0 && (meta.dev(), meta.ino()) == id
+                        })
+                        && Found::path(folder).is_ok_and(|entry| entry.id == id)
+                        && outside(folder, private);
+                    if !valid {
+                        writer.stop()?;
+                        return Err(Problem::Folder);
+                    }
+                    return Ok(Some(writer));
+                }
+            }
+            if !wait()? {
+                return Ok(None);
+            }
+            if Found::path(folder).map_err(problem)?.id != id || !outside(folder, private) {
+                return Err(Problem::Folder);
+            }
+        }
     }
 
     /// Bytes accepted by the OS. Durability requires a successful `finish`.
@@ -196,7 +269,9 @@ impl Saving {
         }
         self.clean()?;
         at(Step::Folder).map_err(problem)?;
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        self.directory.sync_all().map_err(problem)?;
+        #[cfg(not(any(windows, target_os = "macos")))]
         File::open(&self.folder)
             .and_then(|folder| folder.sync_all())
             .map_err(problem)?;
@@ -233,7 +308,7 @@ impl Scratch {
     fn create(path: PathBuf) -> Result<Self, Problem> {
         let file = at(Step::Create)
             .and_then(|()| create(&path))
-            .map_err(problem)?;
+            .map_err(open_problem)?;
         // Cleanup must distinguish this file from a replacement at the same path.
         let id = Found::file(&file).map_err(|_| Problem::Leftover)?.id;
         let scratch = Self { path, file, id };
@@ -781,6 +856,88 @@ mod tests {
             }
             assert!(folder.list().is_empty());
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Folder {
+        fn prepare(
+            &self,
+            private: &Self,
+            wait: impl FnMut() -> Result<bool, Problem>,
+        ) -> Result<Option<Saving>, Problem> {
+            Saving::prepare(
+                &self.0,
+                &private.0,
+                FileName::new("a.txt").unwrap(),
+                3,
+                [1; 16],
+                wait,
+            )
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_descriptor_shortage_before_creation_can_wait() {
+        let folder = Folder::new();
+        let private = Folder::new();
+        let mut waits = 0;
+        when(Step::Create, || Err(io::Error::from_raw_os_error(24)));
+        let mut writer = folder
+            .prepare(&private, || {
+                assert!(folder.list().is_empty());
+                waits += 1;
+                if waits == 2 {
+                    nothing();
+                }
+                Ok(true)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(waits, 2);
+        writer.write(b"abc").unwrap();
+        assert_eq!(writer.finish().unwrap(), "a.txt");
+        assert_eq!(folder.read("a.txt"), b"abc");
+
+        fail(Step::Create);
+        let full = folder.prepare(&private, || panic!("retried a full disk"));
+        assert_eq!(full.err(), Some(Problem::Full));
+        when(Step::Mark, || Err(io::Error::from_raw_os_error(24)));
+        let unmarked = folder.prepare(&private, || panic!("retried after creation"));
+        nothing();
+        assert_eq!(unmarked.err(), Some(Problem::Unmarked));
+        assert_eq!(folder.list(), ["a.txt"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn canceled_or_expired_preparation_leaves_no_file() {
+        let folder = Folder::new();
+        let private = Folder::new();
+        when(Step::Create, || Err(io::Error::from_raw_os_error(23)));
+        assert!(folder.prepare(&private, || Ok(false)).unwrap().is_none());
+        let expired = folder.prepare(&private, || Err(Problem::DescriptorLimit));
+        nothing();
+        assert_eq!(expired.err(), Some(Problem::DescriptorLimit));
+        assert!(folder.list().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_replacement_directory_cannot_receive_a_waiting_file() {
+        let folder = Folder::new();
+        let private = Folder::new();
+        let original = private.0.join("original");
+        when(Step::Create, || Err(io::Error::from_raw_os_error(24)));
+        let result = folder.prepare(&private, || {
+            nothing();
+            fs::rename(&folder.0, &original).unwrap();
+            crate::runtime::vault::private_directory(&folder.0, true).unwrap();
+            Ok(true)
+        });
+        assert_eq!(result.err(), Some(Problem::Folder));
+        assert!(folder.list().is_empty());
+        fs::remove_dir(original).unwrap();
     }
 
     #[test]
