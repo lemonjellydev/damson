@@ -277,11 +277,11 @@ fn an_unfinished_file_that_was_replaced_is_reported_and_kept() {
     let mut p = Pair::new();
     p.start("file");
     let path = p.unfinished();
-    // Moving the partial file out of the folder leaves the original bytes on disk.
+    // Moving the reservation must not authorize deletion of its replacement.
     fs::rename(&path, p.source.0.join("moved")).unwrap();
     fs::write(&path, b"mine").unwrap();
     let end = Instant::now() + Duration::from_secs(10);
-    // The sender must not receive a definite rejection when bytes may remain.
+    // Loss of the reservation leaves cleanup unconfirmed.
     while p.b.files.download.is_some() {
         assert!(Instant::now() < end);
         p.a.tick();

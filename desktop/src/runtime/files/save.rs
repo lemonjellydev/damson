@@ -1,6 +1,6 @@
-//! An accepted file stays under a random, marked name in a user-selected
-//! folder until the full contents have been synchronized and checked.
-//! Publication uses an exclusive hard link and never replaces an existing name.
+//! Publish a marked file only after checking its full contents. During transfer
+//! macOS keeps the payload in an unlinked file and Windows marks the open file
+//! for deletion on close. Publication never replaces an existing name.
 //! Use an ordinary local folder under the user's control. Identity checks
 //! cannot prevent another process changing a path between a check and unlink.
 use aws_lc_rs::digest::{Context, SHA256};
@@ -82,6 +82,8 @@ pub struct Saving {
     folder: PathBuf,
     #[cfg(target_os = "macos")]
     directory: File,
+    #[cfg(target_os = "macos")]
+    payload: File,
     name: FileName,
     size: u64,
     written: u64,
@@ -119,11 +121,20 @@ impl Saving {
         #[cfg(target_os = "macos")]
         let directory = open_directory(&folder).map_err(open_problem)?;
         let random = u128::from_be_bytes(random);
-        let scratch = Scratch::create(folder.join(format!("damson-{random:032x}.part")))?;
+        let path = folder.join(format!("damson-{random:032x}.part"));
+        #[cfg(target_os = "macos")]
+        let payload = anonymous(&path.with_extension("data"))?;
+        let scratch = Scratch::create(path)?;
+        #[cfg(target_os = "macos")]
+        if let Err(why) = scratch.check_clone(&payload, &directory) {
+            return Err(scratch.remove().err().unwrap_or(why));
+        }
         Ok(Self {
             folder,
             #[cfg(target_os = "macos")]
             directory,
+            #[cfg(target_os = "macos")]
+            payload,
             name,
             size,
             written: 0,
@@ -187,15 +198,19 @@ impl Saving {
     }
 
     fn append(&mut self, piece: &[u8]) -> Result<(), Problem> {
-        let Some(scratch) = self.scratch.as_mut().filter(|_| !self.failed) else {
+        if self.failed || self.scratch.is_none() {
             return Err(Problem::Storage);
-        };
+        }
         let length = piece.len() as u64;
         if length > self.size - self.written {
             return Err(Problem::Size);
         }
+        #[cfg(target_os = "macos")]
+        let file = &mut self.payload;
+        #[cfg(not(target_os = "macos"))]
+        let file = &mut self.scratch.as_mut().ok_or(Problem::Storage)?.file;
         at(Step::Write)
-            .and_then(|()| scratch.file.write_all(piece))
+            .and_then(|()| file.write_all(piece))
             .map_err(problem)?;
         self.digest.update(piece);
         self.written += length;
@@ -219,23 +234,26 @@ impl Saving {
     }
 
     fn commit(&mut self) -> Result<String, Problem> {
-        let Some(scratch) = self.scratch.as_ref().filter(|_| !self.failed) else {
+        let Some(scratch) = self.scratch.as_mut().filter(|_| !self.failed) else {
             return Err(Problem::Storage);
         };
         if self.written != self.size {
             return Err(Problem::Size);
         }
+        #[cfg(target_os = "macos")]
+        let file = &self.payload;
+        #[cfg(not(target_os = "macos"))]
+        let file = &scratch.file;
         at(Step::Sync)
-            .and_then(|()| scratch.file.sync_all())
+            .and_then(|()| file.sync_all())
             .map_err(problem)?;
-        let id = scratch.id;
-        if !holds(&scratch.path, id, Some(self.size)) {
+        if file.metadata().map_err(problem)?.len() != self.size {
             return Err(Problem::Changed);
         }
 
         // Read back through the same handle. A size check alone would miss a
         // change to a previously written piece while the transfer was running.
-        let mut reader = &scratch.file;
+        let mut reader = file;
         reader.rewind().map_err(problem)?;
         let mut buffer = [0; damson_core::file::CHUNK_BYTES];
         let mut actual = Context::new(&SHA256);
@@ -249,7 +267,19 @@ impl Saving {
         if actual.finish().as_ref() != self.digest.clone().finish().as_ref() {
             return Err(Problem::Changed);
         }
-        let name = self.link(&scratch.path)?;
+        #[cfg(windows)]
+        scratch.keep_complete()?;
+        // A Mac reservation stays empty. Its identity protects against a
+        // directory change between the user's acceptance and publication.
+        let reserved = if cfg!(target_os = "macos") {
+            0
+        } else {
+            self.size
+        };
+        if !holds(&scratch.path, scratch.id, Some(reserved)) {
+            return Err(Problem::Changed);
+        }
+        let (name, id) = self.publish()?;
         let target = self.folder.join(&name);
         match self.settle(&target, id) {
             Ok(()) => Ok(name),
@@ -258,11 +288,23 @@ impl Saving {
         }
     }
 
-    /// Publish with an exclusive hard link. A rename could overwrite an existing file.
-    fn link(&self, scratch: &Path) -> Result<String, Problem> {
+    fn publish(&self) -> Result<(String, Id), Problem> {
+        #[cfg(target_os = "macos")]
+        let stamp = mark::stamp(&self.payload)?;
         for name in self.name.candidates() {
-            match at(Step::Link).and_then(|()| fs::hard_link(scratch, self.folder.join(&name))) {
-                Ok(()) => return Ok(name),
+            let path = self.folder.join(&name);
+            #[cfg(target_os = "macos")]
+            let publish = || clone_into(&self.payload, &self.directory, &path);
+            #[cfg(not(target_os = "macos"))]
+            let publish = || fs::hard_link(&self.scratch.as_ref().unwrap().path, &path);
+            match at(Step::Link).and_then(|()| publish()) {
+                Ok(()) => {
+                    #[cfg(target_os = "macos")]
+                    let id = mark::identify(&self.directory, &path, &stamp)?;
+                    #[cfg(not(target_os = "macos"))]
+                    let id = self.scratch.as_ref().unwrap().id;
+                    return Ok((name, id));
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(problem(error)),
             }
@@ -280,7 +322,12 @@ impl Saving {
         self.clean()?;
         at(Step::Folder).map_err(problem)?;
         #[cfg(target_os = "macos")]
-        self.directory.sync_all().map_err(problem)?;
+        {
+            // Removing the reservation freed its descriptor. Flush the new
+            // inode as well as the directory entry before reporting success.
+            sync_clone(target, id)?;
+            self.directory.sync_all().map_err(problem)?;
+        }
         #[cfg(not(any(windows, target_os = "macos")))]
         File::open(&self.folder)
             .and_then(|folder| folder.sync_all())
@@ -307,11 +354,76 @@ impl Drop for Saving {
     }
 }
 
+/// The file has no directory entry by the time the sender can supply payload
+/// bytes. A process exit drops the last descriptor without requiring cleanup.
+#[cfg(target_os = "macos")]
+fn anonymous(path: &Path) -> Result<File, Problem> {
+    let file = create(path).map_err(open_problem)?;
+    let id = Found::file(&file).map_err(|_| Problem::Leftover)?.id;
+    if !withdraw(path, id) || !Found::file(&file).is_ok_and(|f| f.names == 0) {
+        return Err(Problem::Leftover);
+    }
+    mark::set(&file, path).map_err(|_| Problem::Unmarked)?;
+    Ok(file)
+}
+
+#[cfg(target_os = "macos")]
+#[expect(
+    unsafe_code,
+    reason = "Publish an anonymous download with fclonefileat"
+)]
+fn clone_into(file: &File, folder: &File, target: &Path) -> io::Result<()> {
+    use std::ffi::{CString, c_char, c_int};
+    use std::os::unix::{ffi::OsStrExt, io::AsRawFd};
+    unsafe extern "C" {
+        fn fclonefileat(src: c_int, dir: c_int, name: *const c_char, flags: u32) -> c_int;
+    }
+    let leaf = target.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = CString::new(leaf.as_bytes())?;
+    // A dangling link also occupies a name. Never create its destination.
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    // SAFETY: Both descriptors stay open. The leaf is NUL terminated and
+    // contains no path separators. The call fails if the name exists.
+    if unsafe {
+        fclonefileat(
+            file.as_raw_fd(),
+            folder.as_raw_fd(),
+            name.as_ptr(),
+            CLONE_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    #[cfg(test)]
+    at(Step::Cloned)?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn sync_clone(path: &Path, id: Id) -> Result<(), Problem> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const O_NOFOLLOW: i32 = 0x0100;
+    const O_NONBLOCK: i32 = 0x0004;
+    let file = File::options()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(path)
+        .map_err(problem)?;
+    if Found::file(&file).map_err(problem)?.id != id {
+        return Err(Problem::Changed);
+    }
+    mark::clear_stamp(&file).map_err(problem)?;
+    file.sync_all().map_err(problem)
+}
+
 /// The open handle anchors the identity of the temporary file.
 struct Scratch {
     path: PathBuf,
     file: File,
     id: Id,
+    #[cfg(windows)]
+    delete_pending: bool,
 }
 
 impl Scratch {
@@ -321,41 +433,68 @@ impl Scratch {
             .map_err(open_problem)?;
         // Cleanup must distinguish this file from a replacement at the same path.
         let id = Found::file(&file).map_err(|_| Problem::Leftover)?.id;
-        let scratch = Self { path, file, id };
+        let mut scratch = Self {
+            path,
+            file,
+            id,
+            #[cfg(windows)]
+            delete_pending: false,
+        };
         match scratch.mark() {
             Ok(()) => Ok(scratch),
             Err(why) => Err(scratch.remove().err().unwrap_or(why)),
         }
     }
 
-    fn mark(&self) -> Result<(), Problem> {
+    fn mark(&mut self) -> Result<(), Problem> {
         at(Step::Mark)
             .and_then(|()| mark::set(&self.file, &self.path))
             .map_err(|_| Problem::Unmarked)?;
-        // Test hard-link support and marker visibility before writing payload bytes.
-        // Skip the probe on Windows, where the marker is a file stream and the
-        // open handle prevents unlinking the probe.
-        #[cfg(not(windows))]
+        #[cfg(windows)]
         {
-            let second = self.path.with_extension("test");
-            at(Step::Try)
-                .and_then(|()| fs::hard_link(&self.path, &second))
-                .map_err(problem)?;
-            let marked = mark::is_set(&second);
-            if !withdraw(&second, self.id) {
-                return Err(Problem::Leftover);
-            }
-            if !marked {
-                return Err(Problem::Unmarked);
-            }
+            number::delete_on_close(&self.file, true).map_err(problem)?;
+            self.delete_pending = true;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn keep_complete(&mut self) -> Result<(), Problem> {
+        number::delete_on_close(&self.file, false).map_err(problem)?;
+        self.delete_pending = false;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_clone(&self, payload: &File, directory: &File) -> Result<(), Problem> {
+        let second = self.path.with_extension("test");
+        let stamp = mark::stamp(payload)?;
+        at(Step::Try)
+            .and_then(|()| clone_into(payload, directory, &second))
+            .map_err(problem)?;
+        let id = mark::identify(directory, &second, &stamp)?;
+        let marked = mark::is_set(&second);
+        if !withdraw(&second, id) {
+            return Err(Problem::Leftover);
+        }
+        if !marked {
+            return Err(Problem::Unmarked);
         }
         Ok(())
     }
 
     /// Check the file identity before attempting to remove the temporary entry.
     fn remove(self) -> Result<(), Problem> {
-        let Self { path, file, id } = self;
         at(Step::Remove).map_err(|_| Problem::Leftover)?;
+        #[cfg(windows)]
+        if self.delete_pending {
+            drop(self.file);
+            return match self.path.try_exists() {
+                Ok(false) => Ok(()),
+                _ => Err(Problem::Leftover),
+            };
+        }
+        let Self { path, file, id, .. } = self;
         if holds(&path, id, None) {
             // Windows requires closing this handle before deletion. Elsewhere, keep it
             // open to prevent reuse of its file ID during the check.
@@ -385,7 +524,12 @@ fn create(path: &Path) -> io::Result<File> {
         use std::os::windows::fs::OpenOptionsExt;
         // Share read access only. Deny writes, renames and deletion while the handle is open.
         const FILE_SHARE_READ: u32 = 1;
-        options.share_mode(FILE_SHARE_READ);
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        };
+        options
+            .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
+            .share_mode(FILE_SHARE_READ);
     }
     options.open(path)
 }
@@ -457,6 +601,27 @@ mod number {
         GetFileInformationByHandle,
     };
 
+    pub(super) fn delete_on_close(file: &File, delete: bool) -> io::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+        };
+        let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
+        // SAFETY: The handle has DELETE access and the input pointer and byte
+        // count refer to a live FILE_DISPOSITION_INFO for this synchronous call.
+        let ok = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                std::ptr::from_ref(&info).cast(),
+                size_of_val(&info) as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     fn whole([high, low]: [u32; 2]) -> u64 {
         u64::from(high) << 32 | u64::from(low)
     }
@@ -493,7 +658,11 @@ mod number {
 /// Keep the quarantine attribute on the file across publication.
 #[cfg(target_os = "macos")]
 mod mark {
-    #![expect(unsafe_code, reason = "Set and read one attribute of a file")]
+    #![expect(
+        unsafe_code,
+        reason = "Manage the download and temporary clone attributes"
+    )]
+    use super::{Found, Id, Problem, holds, same_file};
     use std::ffi::{CStr, CString, c_char, c_int, c_void};
     use std::fs::File;
     use std::io;
@@ -503,6 +672,7 @@ mod mark {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     const NAME: &CStr = c"com.apple.quarantine";
+    const STAMP: &CStr = c"org.damson.download";
     const DOWNLOADED: u32 = 1;
     const XATTR_NOFOLLOW: c_int = 1;
 
@@ -515,6 +685,7 @@ mod mark {
             position: u32,
             options: c_int,
         ) -> c_int;
+        fn fremovexattr(file: c_int, name: *const c_char, options: c_int) -> c_int;
         fn getxattr(
             path: *const c_char,
             name: *const c_char,
@@ -530,12 +701,46 @@ mod mark {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |time| time.as_secs());
         let value = format!("0081;{now:08x};Damson;");
+        write(file, NAME, value.as_bytes())
+    }
+
+    // fclonefileat creates a new inode without returning its descriptor.
+    // Identify each clone by an independent value copied from the anonymous file.
+    pub fn stamp(file: &File) -> Result<[u8; 16], Problem> {
+        let stamp = crate::runtime::vault::random().map_err(|_| Problem::Storage)?;
+        write(file, STAMP, &stamp).map_err(super::problem)?;
+        Ok(stamp)
+    }
+
+    pub fn identify(directory: &File, path: &Path, stamp: &[u8; 16]) -> Result<Id, Problem> {
+        let found = Found::path(path).map_err(|_| Problem::Leftover)?;
+        let mut bytes = [0; 16];
+        if read(path, STAMP, &mut bytes) != Some(stamp.len())
+            || bytes != *stamp
+            || !holds(path, found.id, None)
+            || !path.parent().is_some_and(|p| same_file(directory, p))
+        {
+            return Err(Problem::Leftover);
+        }
+        Ok(found.id)
+    }
+
+    pub fn clear_stamp(file: &File) -> io::Result<()> {
+        // SAFETY: The descriptor remains open and the name is NUL terminated.
+        if unsafe { fremovexattr(file.as_raw_fd(), STAMP.as_ptr(), 0) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    fn write(file: &File, name: &CStr, value: &[u8]) -> io::Result<()> {
         // SAFETY: The file is open, the name ends with a zero, and exactly the
         // bytes of the value are read before the call returns.
         let result = unsafe {
             fsetxattr(
                 file.as_raw_fd(),
-                NAME.as_ptr(),
+                name.as_ptr(),
                 value.as_ptr().cast(),
                 value.len(),
                 0,
@@ -549,25 +754,26 @@ mod mark {
         }
     }
 
-    pub fn is_set(path: &Path) -> bool {
-        let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
-            return false;
-        };
-        let mut value = [0_u8; 256];
+    pub(super) fn read(path: &Path, name: &CStr, value: &mut [u8]) -> Option<usize> {
+        let path = CString::new(path.as_os_str().as_bytes()).ok()?;
         // SAFETY: Both texts end with a zero. At most the length of the buffer
         // is written into it.
         let length = unsafe {
             getxattr(
                 path.as_ptr(),
-                NAME.as_ptr(),
+                name.as_ptr(),
                 value.as_mut_ptr().cast(),
                 value.len(),
                 0,
                 XATTR_NOFOLLOW,
             )
         };
-        usize::try_from(length)
-            .ok()
+        usize::try_from(length).ok()
+    }
+
+    pub fn is_set(path: &Path) -> bool {
+        let mut value = [0_u8; 256];
+        read(path, NAME, &mut value)
             .and_then(|length| std::str::from_utf8(value.get(..length)?).ok())
             .and_then(|text| u32::from_str_radix(text.split(';').next()?, 16).ok())
             .is_some_and(|flags| flags & DOWNLOADED != 0)
@@ -631,6 +837,8 @@ enum Step {
     Write,
     Sync,
     Link,
+    #[cfg(all(test, target_os = "macos"))]
+    Cloned,
     Check,
     Remove,
     Folder,
@@ -754,6 +962,10 @@ mod tests {
                 use std::os::unix::fs::MetadataExt;
                 let meta = folder.0.join(&name).symlink_metadata().unwrap();
                 assert_eq!((meta.mode() & 0o777, meta.nlink()), (0o600, 1));
+                assert!(
+                    mark::read(&folder.0.join(&name), c"org.damson.download", &mut [0; 16])
+                        .is_none()
+                );
             }
         }
         assert_eq!(folder.list().len(), 5);
@@ -769,13 +981,90 @@ mod tests {
             };
             assert!(scratch.starts_with("damson-") && scratch.ends_with(".part"));
             assert!(!scratch.contains("secret") && !scratch.contains("pdf"));
-            assert_eq!(folder.read(scratch).len() as u64, saving.written());
-            assert!(mark::is_set(&folder.0.join(scratch)));
+            #[cfg(target_os = "macos")]
+            {
+                assert!(folder.read(scratch).is_empty());
+                assert!(mark::is_set(&folder.0.join(scratch)));
+                assert_eq!(Found::file(&saving.payload).unwrap().names, 0);
+            }
+            #[cfg(windows)]
+            assert!(File::open(folder.0.join(scratch)).is_err());
             saving.write(piece).unwrap();
         }
         assert_eq!(saving.written(), 4);
         assert_eq!(saving.finish().unwrap(), "secret plan.pdf");
         assert_eq!(folder.list(), ["secret plan.pdf"]);
+    }
+
+    #[test]
+    fn closing_handles_without_cleanup_leaves_no_download_bytes() {
+        let folder = Folder::new();
+        let mut saving = folder.start("report.txt", 1024).unwrap();
+        saving.write(b"partial").unwrap();
+        // Simulate process exit: the OS closes descriptors but stop() and
+        // Scratch::remove do not run.
+        drop(saving.scratch.take());
+        drop(saving);
+        #[cfg(target_os = "macos")]
+        {
+            let entries = folder.list();
+            assert_eq!(entries.len(), 1);
+            assert!(entries[0].ends_with(".part"));
+            assert!(folder.read(&entries[0]).is_empty());
+        }
+        #[cfg(windows)]
+        assert!(folder.list().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_changed_anonymous_download_cannot_be_published() {
+        use std::os::unix::fs::FileExt;
+        for overwrite in [false, true] {
+            let folder = Folder::new();
+            let mut saving = folder.start("report.txt", 3).unwrap();
+            saving.write(b"abc").unwrap();
+            if overwrite {
+                saving.payload.write_all_at(b"xyz", 0).unwrap();
+            } else {
+                saving.payload.set_len(0).unwrap();
+            }
+            assert_eq!(saving.finish(), Err(Problem::Changed));
+            assert!(folder.list().is_empty());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_replacement_between_cloning_and_identification_is_preserved() {
+        for name in ["a.txt", "damson-00000000000000000000000000000000.test"] {
+            let folder = Folder::new();
+            let path = folder.0.join(name);
+            let replaced = path.clone();
+            when(Step::Cloned, move || {
+                if replaced.exists() {
+                    fs::remove_file(&replaced)?;
+                    let mut other = create(&replaced)?;
+                    mark::set(&other, &replaced)?;
+                    if name == "a.txt" {
+                        other.write_all(b"xyz")?;
+                    }
+                }
+                Ok(())
+            });
+            let result = Saving::start(&folder.0, FileName::new("a.txt").unwrap(), 3, [0; 16])
+                .and_then(|mut saving| {
+                    saving.write(b"abc")?;
+                    saving.finish()
+                });
+            nothing();
+            assert_eq!(result, Err(Problem::Leftover));
+            assert_eq!(folder.list(), [name]);
+            assert_eq!(
+                fs::read(path).unwrap(),
+                if name == "a.txt" { &b"xyz"[..] } else { &[] }
+            );
+        }
     }
 
     #[test]
@@ -982,7 +1271,8 @@ mod tests {
         nothing();
         assert_eq!(stopped, Err(Problem::Leftover));
         assert_eq!(short, Err(Problem::Leftover));
-        assert_eq!(folder.list().len(), 2);
+        // The Windows kernel still removes a delete-pending download.
+        assert_eq!(folder.list().len(), if cfg!(windows) { 0 } else { 2 });
     }
 
     /// Simulate another process replacing an entry during publication.
@@ -1078,6 +1368,12 @@ mod tests {
                     symlink(other.0.join("mine.txt"), &scratch).unwrap();
                 }
             }
+            if change == 2 {
+                // Truncating an already empty reservation does not affect the payload.
+                assert_eq!(saving.finish().unwrap(), "a.txt");
+                assert_eq!(folder.read("a.txt"), b"abc");
+                continue;
+            }
             assert_eq!(saving.finish(), Err(Problem::Changed));
             // Cleanup must preserve unrelated replacement files and links.
             assert_eq!(folder.list().len(), usize::from(matches!(change, 3 | 4)));
@@ -1159,8 +1455,14 @@ mod tests {
         let mut first = Saving::start(&folder.0, name(), 3, [9; 16]).unwrap();
         first.write(b"abc").unwrap();
         let second = Saving::start(&folder.0, name(), 3, [9; 16]);
+        // Windows denies opening a delete-pending name. On macOS exclusive
+        // creation finds the existing reservation instead.
+        #[cfg(windows)]
+        assert_eq!(second.err(), Some(Problem::Denied));
+        #[cfg(target_os = "macos")]
         assert_eq!(second.err(), Some(Problem::Storage));
         assert_eq!(first.finish().unwrap(), "a.txt");
+        assert_eq!(folder.list(), ["a.txt"]);
         assert_eq!(folder.read("a.txt"), b"abc");
     }
 
