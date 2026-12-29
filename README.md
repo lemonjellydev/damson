@@ -48,8 +48,7 @@ verification values over a channel you already trust.
 Someone signed in to your computer account can open your chats. Damson has
 no backup or account recovery service.
 
-Damson hasn't had an independent security audit. Use disposable profiles
-and avoid sensitive information for now.
+Use disposable profiles and avoid sensitive information for now.
 
 The optional [AgentHub integration](AGENTHUB.md) lets you grant access
 to individual chats. Agent access is off by default.
