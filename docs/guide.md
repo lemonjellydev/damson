@@ -1,0 +1,128 @@
+# Using Damson
+
+The default build connects profiles on one computer. Use disposable profiles
+and avoid sensitive information. For build instructions, see
+[Contributing](../CONTRIBUTING.md#build-and-test).
+
+## Connect two profiles
+
+1. Create a profile. From the profile menu, choose **Open Another Profile**
+   and create a second profile in the new window.
+2. Open **Add Friend** in the first window and copy the invitation code.
+   In the other window, paste the code into **Add Friend** and send a request.
+3. In the first window, open the bell beside **Settings** and accept the
+   request. A code expires after 15 minutes or one acceptance.
+
+**Request sent** means the other app received your request. The inviter
+receives your display name and public key even if they decline. The chat
+opens when they accept.
+
+If pairing stops after approval, open **Add Friend** and choose **Try Again**
+under **Not friends yet** while both profiles are open. If both show a
+pending request, retry on both at the same time. If either profile lost
+the request, use a new code.
+
+A display name can belong to more than one person. Compare verification
+values over a channel you already trust. After an unexpected shutdown,
+you may need to verify again.
+
+## Friends and profiles
+
+A green frame means you're connected to that friend. A gray frame means
+you're disconnected. Friends can see your bio while you're connected.
+Edit it under **Settings** → **My Profile**. Nicknames stay on your computer.
+
+Removing or blocking someone ends the connection and stops queued messages.
+Your conversation and draft stay on your computer. The other person keeps
+their copy. Blocking also declines new requests from that profile. After
+unblocking, use a new invitation to reconnect.
+
+Each profile can hold 64 contacts, including removed and blocked contacts
+and interrupted pairings that saved a contact. At the limit, you can still
+pair with a saved contact. A new request you send at the limit can use up
+the other person's code even if you can't add them.
+
+## Messages and delivery
+
+Damson saves unsent drafts locally. **Search** works offline and shows up
+to 50 matches in the current conversation, newest first.
+
+| Indicator | What it means |
+| --- | --- |
+| Queued | Your app saved the text and will try to send it when both profiles are connected. |
+| Check mark | The other app saved the message and yours saved the receipt. It doesn't tell you whether the person read it. |
+| Not confirmed | The recipient may have a copy. Check with them before sending it again. |
+
+Each chat can hold 256 queued texts. If a queued text can't be read,
+delivery pauses for that chat to preserve message order. Use **Try Now**
+to check the queue again. Damson retries temporary connection failures
+automatically.
+
+If Damson reports a missing or damaged connection, pair again with a new
+code. Your history and draft stay on your computer. Texts from the previous
+queue remain unconfirmed.
+
+## Files and media
+
+Use **+** or drag one file into a chat, then select **Send**. The limit is
+100 MB per file. Both people must stay connected. A transfer that stops
+must start over. A file and its accompanying text have separate receipts.
+
+- **Save** writes an ordinary, unencrypted copy to Downloads. Right-click
+  the offer and choose **Save In…** for another folder. Only open files
+  you trust. If saving fails, try a local folder that supports the system
+  download marker and either file cloning on macOS or hard links on Windows.
+- **View** opens supported PNG, JPEG, GIF and MP4 files up to 12 MiB in
+  the chat. Videos show a still frame until you press **Play**. If the
+  preview is unavailable, you can still save the file.
+- **Settings** → **Messages** controls automatic downloads. **Never** is
+  the default. **Images only** includes PNG and JPEG. **All supported media**
+  adds GIFs and, where available, MP4 videos. GIF autoplay is a separate
+  setting.
+
+Damson keeps media you view in your encrypted profile. You can save a
+copy later from the chat. Each profile can retain up to 1,024 items or
+256 MiB, whichever comes first. For other files, history keeps the name,
+size and transfer result.
+
+## Calls and screen sharing
+
+Select **Call** in a connected chat. Audio starts when the other person
+answers. Use headphones with two profiles on one computer. On macOS,
+microphone access requires the [app bundle](../CONTRIBUTING.md#local-macos-app).
+Without permission you can still listen.
+
+**Mute** turns off your microphone. **Deafen** also silences incoming
+voice and remembers your previous mute setting. Under **Settings** →
+**Keybindings**, you can assign shortcuts that work during calls even
+when another app is in front. **Push to Talk** sends voice only while
+you hold the shortcut. The microphone can stay active between presses.
+
+Choose **Share Screen** to select a window or display. The other person
+chooses **Watch** to view it. On macOS, optional system audio can include
+other apps. **Mute** and **Deafen** leave shared system audio on. Use
+**Stop Sharing** to end the share.
+
+A disconnect ends the call. Damson doesn't record audio or automatically
+restart the call.
+
+## Local data and privacy
+
+Damson protects profile keys with Keychain on macOS and the Windows Data
+Protection API on Windows. Anyone who can open a profile in your operating
+system account can read its conversations. There is no hosted backup or
+account recovery. Saving data can upgrade a profile permanently. Older
+versions may no longer be able to open it.
+
+In [Internet builds](../CONTRIBUTING.md#desktop-routing), invitations use
+relays. After mutual approval, friends can connect directly or use a relay.
+Your friend, relay operators and discovery nodes may see your IP address
+and connection timing. A friend or relay can also cause Damson to contact
+another computer, exposing your IP address to it even if the connection
+fails.
+
+Damson encrypts chat content, but its local database still reveals record
+sizes, order and which records belong together.
+
+If you enable [AgentHub access](../AGENTHUB.md), agents and their providers
+may keep text they receive. Revoking access cannot recall that text.
