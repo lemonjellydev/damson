@@ -29,14 +29,6 @@ On Windows, choose `Damson-Windows-x64.zip` under **Assets**.
 - Make voice calls and share a window or your entire screen.
 - Open a chat in its own window and customize the layout, theme and shortcuts.
 
-### Roadmap
-
-| Status | Features |
-| --- | --- |
-| Next | Small, private group chats |
-| Planned | Linux support, video calls and optional game activity sharing |
-| Exploring | Self-hosted communities |
-
 ## Privacy
 
 Messages, files, calls and screen shares are end-to-end encrypted.
