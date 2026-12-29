@@ -9,8 +9,7 @@ Damson is a desktop messenger for Windows and macOS. You can message
 friends, share files and make voice calls without creating an online account.
 Your chat history stays encrypted on your computer.
 
-**In development.** The default build only connects profiles on the same
-computer. Internet connections are in testing.
+**In development.** Version 0.1.0 is planned for public testing over the Internet.
 
 <p align="center">
   <img src="docs/images/chat.png" width="800" alt="Damson showing a conversation beside the list of friends">
@@ -21,7 +20,7 @@ computer. Internet connections are in testing.
 - Add friends with a one-time invitation code.
 - Search conversations offline and queue messages until you both reconnect.
 - Share files up to 100 MB and view pictures, GIFs and MP4 videos in chat.
-- Use push to talk in voice calls and share a window or your entire screen.
+- Make voice calls and share a window or your entire screen.
 - Open a chat in its own window and customize the layout, theme and shortcuts.
 
 ### Roadmap
@@ -35,8 +34,9 @@ computer. Internet connections are in testing.
 
 ## Downloads
 
-There are no public downloads yet. You can [build Damson from source](CONTRIBUTING.md#build-and-test)
-and follow the [user guide](docs/guide.md) to try it with two local profiles.
+There are no public downloads yet. The [default source build](CONTRIBUTING.md#build-and-test)
+connects [two profiles on the same computer](docs/guide.md#connect-two-profiles).
+[Internet builds](CONTRIBUTING.md#desktop-routing) also need relay and discovery settings.
 
 ## Privacy
 

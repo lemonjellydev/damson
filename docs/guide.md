@@ -1,17 +1,17 @@
 # Using Damson
 
-The default build connects profiles on one computer. Use disposable profiles
-and avoid sensitive information. For build instructions, see
-[Contributing](../CONTRIBUTING.md#build-and-test).
+Use disposable profiles and avoid sensitive information during testing.
 
 ## Connect two profiles
 
-1. Create a profile. From the profile menu, choose **Open Another Profile**
-   and create a second profile in the new window.
-2. Open **Add Friend** in the first window and copy the invitation code.
-   In the other window, paste the code into **Add Friend** and send a request.
-3. In the first window, open the bell beside **Settings** and accept the
-   request. A code expires after 15 minutes or one acceptance.
+1. In an [Internet build](../CONTRIBUTING.md#desktop-routing), each person
+   creates a profile on their own computer. With the [default source build](../CONTRIBUTING.md#build-and-test),
+   create one profile, then choose **Open Another Profile** from the profile
+   menu to create a second one on the same computer.
+2. Open **Add Friend** and share the invitation code privately. The other
+   person pastes the code into **Add Friend** and sends a request.
+3. Select the bell beside **Settings** and accept the request. A code
+   expires after 15 minutes or one acceptance.
 
 **Request sent** means the other app received your request. The inviter
 receives your display name and public key even if they decline. The chat
