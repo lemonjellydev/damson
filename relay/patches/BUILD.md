@@ -25,6 +25,12 @@ Run these commands from the Damson repository root in a POSIX shell. Set
 ```sh
 (
     set -eu
+    for package in n0-mainline-0.8.1 noq-proto-1.7.0; do
+        test -f "$archives/$package.crate" && test -r "$archives/$package.crate" || {
+            echo "Missing or unreadable archive for $package" >&2
+            exit 1
+        }
+    done
     mkdir ../damson-deps
     for package in n0-mainline-0.8.1 noq-proto-1.7.0; do
         tar -xzf "$archives/$package.crate" -C ../damson-deps
@@ -47,12 +53,21 @@ cargo --config "$overrides" test --locked --manifest-path desktop/Cargo.toml
 cargo --config "$overrides" build --locked --release --manifest-path desktop/Cargo.toml
 ```
 
-The overrides supply no operator list or bootstrap nodes. Follow the
-[desktop routing checks](../../CONTRIBUTING.md#desktop-routing) before
-enabling Internet access. Test a direct call with both peers updated.
-After a relay outage, wait for the backup to return and interrupt direct
-traffic. Verify that speech resumes in both directions in the same call
-and queued text arrives exactly once.
+## Test with isolated nodes
+
+The overrides supply no operator list or bootstrap nodes. The Mainline
+patch rejects loopback destinations. For the [isolated routing checks](../../CONTRIBUTING.md#desktop-routing)
+with local discovery nodes, apply only the QUIC override and restrict
+outbound traffic to the test network.
+
+```sh
+cargo --config 'paths=["../damson-deps/noq-proto-1.7.0"]' test --locked --manifest-path desktop/Cargo.toml
+```
+
+Test a direct call with both peers updated. After a relay outage, wait
+for the backup to return and interrupt direct traffic. Verify that speech
+resumes in both directions in the same call and queued text arrives
+exactly once. Repeat with both patches on the intended Internet build.
 
 The changes are dated December 29, 2026. Preserve the upstream notices for
 [n0-mainline](n0-mainline-0.8.1-MIT.txt) and
