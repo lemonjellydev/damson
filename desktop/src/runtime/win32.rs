@@ -360,10 +360,55 @@ mod tests {
         drop(locked);
         assert_eq!(fs::read(&file).unwrap(), b"previous");
         assert_eq!(fs::read(&temp).unwrap(), b"replacement");
+        // A shared reader may prevent replacement. Its handle must still read
+        // the original contents even if the directory entry changed.
         let reader = read_file(&file).unwrap();
-        replace(&temp, &file).unwrap();
-        drop(reader);
+        let result = replace(&temp, &file);
+        assert_eq!(std::io::read_to_string(reader).unwrap(), "previous");
+        if let Err(err) = result {
+            assert!(matches!(
+                err.raw_os_error(),
+                Some(code) if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_SHARING_VIOLATION as i32
+            ));
+            assert_eq!(fs::read(&file).unwrap(), b"previous");
+            assert_eq!(fs::read(&temp).unwrap(), b"replacement");
+            replace(&temp, &file).unwrap();
+        }
         assert_eq!(fs::read(&file).unwrap(), b"replacement");
+        assert!(!temp.try_exists().unwrap());
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(path).unwrap();
+    }
+
+    #[test]
+    fn failed_save_keeps_the_encrypted_profile_until_retry() {
+        use crate::runtime::vault;
+
+        let path = std::env::temp_dir().join(hex(&random::<16>().unwrap()));
+        fs::create_dir(&path).unwrap();
+        let file = path.join("profile");
+        let key = Zeroizing::new(random().unwrap());
+        let saved = Zeroizing::new(b"saved".to_vec());
+        let next = Zeroizing::new(b"next".to_vec());
+        vault::write(&file, &key, b"book", saved.clone()).unwrap();
+        let before = fs::read(&file).unwrap();
+
+        let locked = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        let mut replaced = true;
+        assert!(vault::replace(&file, &key, b"book", next.clone(), &mut replaced).is_err());
+        assert!(!replaced);
+        drop(locked);
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+        assert!(vault::read(&file, &key, b"book", 128).unwrap() == saved);
+
+        vault::replace(&file, &key, b"book", next.clone(), &mut replaced).unwrap();
+        assert!(replaced);
+        assert!(vault::read(&file, &key, b"book", 128).unwrap() == next);
         fs::remove_file(file).unwrap();
         fs::remove_dir(path).unwrap();
     }
