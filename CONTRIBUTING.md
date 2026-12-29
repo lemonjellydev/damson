@@ -1,5 +1,37 @@
 # Contributing to Damson
 
+## Build the desktop app
+
+Install Rust 1.95 or later and the [AWS-LC build tools](https://aws.github.io/aws-lc-rs/requirements/).
+Use a POSIX shell with Git, tar and either shasum or sha256sum. Run the
+commands from the repository root.
+
+| Platform | Prerequisites | Command | Output |
+| --- | --- | --- | --- |
+| macOS 14.4 or later | Xcode command line tools | `sh desktop/build.sh` | `target/Damson.app` |
+| Windows x64 | x64 MSVC Rust toolchain, C++ build tools, Windows SDK, NASM and Git Bash | `sh desktop/build.sh` in Git Bash | `target/Damson/damson.exe` |
+
+The script builds the app and its media helpers using the lockfiles.
+On macOS it assembles and ad hoc signs the app and sandboxed services
+locally. No Apple developer account is required. On Windows, keep both
+helper executables beside the app. Move the previous output before
+rebuilding. Use the script for runnable builds. A plain Cargo build lacks
+the [networking patches](relay/patches/BUILD.md) and stops at startup.
+
+### Cross-compile Windows x64 on macOS
+
+Use the `x86_64-pc-windows-gnullvm` Rust target, Clang and NASM. Supply
+the MinGW-w64 headers and the directory containing the Windows x64
+import libraries, including `libwindows.a`. Use paths without spaces.
+The cross-build uses Rust's LLD to create COFF archives and link the
+static runtime. The app and its two x64 media helpers go in `target/Damson`.
+
+```sh
+sh desktop/windows/cross.sh "$headers" "$libraries"
+```
+
+For Windows on Arm, also include the [native media helpers](#media-previews).
+
 ## Build and test
 
 Use Rust 1.95 or later with rustfmt and Clippy. Windows builds SQLite
@@ -57,7 +89,7 @@ Run the following checks after changes to the app or its local libraries.
 cargo fmt --manifest-path desktop/Cargo.toml --check
 cargo test --locked --manifest-path desktop/Cargo.toml
 cargo clippy --locked --manifest-path desktop/Cargo.toml --all-targets -- -D warnings
-cargo build --locked --release --manifest-path desktop/Cargo.toml
+sh desktop/build.sh
 ```
 
 ### Media previews
@@ -87,32 +119,15 @@ executable. A package can include both architectures.
 | x64 | `damson-preview.exe` | `damson-clip.exe` |
 | Arm64 | `damson-preview-arm64.exe` | `damson-clip-arm64.exe` |
 
-On macOS, build the XPC executable once.
-
-```sh
-cargo build --locked --release --manifest-path desktop/preview/Cargo.toml --features xpc --bin damson-picture-service
-```
-
 ### Local macOS app
 
-Build the desktop and XPC executable as shown above. From the repository
-root, supply a reverse DNS identifier, the two executable paths and an
-existing output directory. These paths assume Cargo's default target directories.
-
-```sh
-sh desktop/macos/bundle.sh org.example.Damson \
-    "$PWD/desktop/target/release/damson" \
-    "$PWD/desktop/preview/target/release/damson-picture-service" \
-    "$PWD/desktop/target"
-```
-
+Run `sh desktop/build.sh` to build the app and its XPC services together.
 The script adds the microphone permission description and packages the
 same helper as three XPC services. It checks each service's App Sandbox
 entitlement and verifies the ad hoc signature before placing `Damson.app`
 in the output directory. Both executables have to target the version of
 macOS in `desktop/macos/Info.plist`. To change it, also update the two
-`build.rs` files and rebuild both. An existing app stays intact. Use
-this build only for local testing.
+`build.rs` files and rebuild both. An existing app stays intact.
 
 Verify that an incoming MP4 shows a still frame until Play is selected.
 Check pause, seek, mute and replay. Verify that an incoming call pauses
@@ -123,16 +138,18 @@ is unavailable, the recipient can still save the file.
 
 To volunteer server capacity, see [Run a volunteer relay](relay/operator/README.md).
 
-Keep the default build local. For Internet deployments, apply the
-[networking patches](relay/patches/BUILD.md) and supply a trusted relay
-table and Mainline bootstrap nodes in [the routing module](desktop/src/runtime/routing/mod.rs).
-Use public IPv4 addresses for bootstrap nodes. A local or reserved address
-invalidates the entire table. Isolated tests can supply loopback nodes to
-`Links::new` directly.
+The desktop retrieves a [signed relay list](docs/relays-v1.txt) from
+GitHub Pages. It checks the signing authority against the public key
+compiled into the app. If the download fails, Damson can use a verified
+cached list. Without two available operators it cannot create an invitation.
+Keep development relay addresses out of user builds.
 
-Operator numbers are part of the protocol. Keep each number bound to
-the same operator. Only HTTPS relay URLs are accepted by the deployment
-configuration.
+An invitation identifies two operators by number. Keep each number bound
+to its original operator. Remove a relay by retiring its number. The
+[verifier](desktop/src/runtime/routing/roster.rs) checks signatures,
+revisions and hostnames before a new list can replace the cached copy.
+Use public IPv4 addresses for Mainline bootstrap nodes. Isolated tests
+can pass loopback nodes to `Links::new` directly.
 
 Use isolated nodes and disposable profiles for integration tests.
 Mainline can follow referrals beyond its bootstrap nodes. Restrict
@@ -155,8 +172,8 @@ Check that audio resumes in both directions without redialing and that
 each message arrives once.
 
 The [AgentHub integration](AGENTHUB.md) uses the desktop binary.
-Keep the version, archive names and executable paths in [agenthub.json](agenthub.json)
-consistent with the native packages.
+Keep the version, Windows archive name and executable path in
+[agenthub.json](agenthub.json) consistent with the Windows package.
 
 ## Changes
 

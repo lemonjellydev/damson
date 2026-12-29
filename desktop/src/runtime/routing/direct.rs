@@ -135,6 +135,10 @@ impl Policy {
         }
     }
 
+    pub(super) fn expand(&mut self, links: Links) {
+        self.links = links;
+    }
+
     pub(in crate::runtime) fn prepare(
         &self,
         peer: PeerId,

@@ -10,6 +10,7 @@ mod agenthub;
 mod approval;
 mod invitations;
 mod recovery;
+mod registry;
 mod relay;
 mod routes;
 
@@ -112,6 +113,27 @@ impl Profiles {
             (job.join().unwrap(), other)
         })
     }
+}
+
+#[test]
+fn relay_cache_stays_private_and_survives_restart() {
+    let (pair, book, _events) = Profiles::new();
+    let w = pair.open(Some(book));
+    assert!(w.profile.relay_list(1024).unwrap().is_none());
+    let payload = b"damson-relays-v1 34\n9 west.example.org\n";
+    w.profile.store_relay_list(payload).unwrap();
+    drop(w);
+    let w = pair.open(None);
+    let path = pair.dir.join("relay-list");
+    let mut stored = fs::read(&path).unwrap();
+    assert!(!stored.windows(payload.len()).any(|s| s == payload));
+    assert_eq!(&**w.profile.relay_list(1024).unwrap().unwrap(), payload);
+    assert!(w.profile.relay_list(payload.len() - 1).is_err());
+    stored[0] ^= 1;
+    fs::write(&path, stored).unwrap();
+    assert!(w.profile.relay_list(1024).is_err());
+    drop(w);
+    fs::remove_dir_all(pair.root).unwrap();
 }
 
 #[test]

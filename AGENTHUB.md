@@ -33,7 +33,9 @@ especially if an agent can also read messages.
 | `damson_send` | Queue text in your outbox. Check the conversation for delivery or an uncertain result before trying again. |
 
 Text is limited to 2,048 UTF-8 bytes. The tools cannot list friends, search
-history, access files or start calls. After five automatic sends within a
+history, access files or start calls. The desktop uses the microphone for
+voice calls and captures a screen or window when you start sharing.
+Neither input is available to agents. After five automatic sends within a
 minute, Damson switches automatic sending to **Ask every time** across chats.
 You can enable it again after the limit clears.
 
@@ -44,8 +46,9 @@ message already queued.
 
 ## Native integration
 
-The [manifest](agenthub.json) declares native archives for Apple silicon
-and Windows x64. AgentHub runs the desktop executable in the foreground with
+The [manifest](agenthub.json) targets Windows x64. On macOS,
+[build the standalone app](CONTRIBUTING.md#build-the-desktop-app) from source.
+AgentHub runs the Windows executable in the foreground with
 `--agenthub-start`. The independent `--agenthub-mcp` process speaks MCP on
 standard input and output. It does not open a profile or start the desktop.
 
@@ -57,4 +60,4 @@ opened windows stay open.
 The checked-in manifest is a template. A release manifest must pin the
 SHA-256 of the tagged GitHub source archive and each finished ZIP. Use
 the exact archive names and executable paths in the template. Include
-the platform's media helpers with the desktop executable.
+the Windows media helpers with the desktop executable.

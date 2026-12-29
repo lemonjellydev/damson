@@ -64,6 +64,8 @@ component Unfinished inherits Rectangle {
 export component AddPage inherits Rectangle {
     // Both participants must remain online to complete pairing.
     private property <bool> online: Mine.standing == "Online";
+    // Online without a relay. An offline profile gets the advice to go online first.
+    private property <bool> stranded: root.online && Invite.relays != "";
     Head { title: "Add Friend"; can-go-back: Talk.can-go-back; }
     Well { y: 48px; height: parent.height - 48px;
     Sheet {
@@ -76,6 +78,9 @@ export component AddPage inherits Rectangle {
             if !root.online: Paragraph { text: "You are offline. Go online to add a friend."; color: Skin.text; }
             if !root.online: HorizontalLayout { alignment: start; TextButton { height: 28px; label: "Go Online"; on: true; clicked => { Mine.do("Online"); } } }
             if !root.online: Rectangle { height: 13px; Rectangle { y: 6px; height: 1px; background: Skin.line; } }
+            if root.stranded: Paragraph { text: Invite.relays; color: Skin.text; }
+            if root.stranded: HorizontalLayout { alignment: start; TextButton { height: 28px; label: Invite.checking-relays ? "Checking…" : "Try Again"; on: self.enabled; enabled: !Invite.checking-relays; clicked => { Invite.refresh-relays(); } } }
+            if root.stranded: Rectangle { height: 13px; Rectangle { y: 6px; height: 1px; background: Skin.line; } }
             if Invite.unfinished.length > 0: Title { text: "Not friends yet"; }
             if Invite.unfinished.length > 0: Paragraph { text: "Pairing was interrupted. Try again while your friend is online. If you both see this, click Try Again at the same time. If that fails, use a new code."; }
             for person in Invite.unfinished: Unfinished { person: person; }
@@ -83,7 +88,7 @@ export component AddPage inherits Rectangle {
             // Covers both sections below. Keep it ahead of their buttons.
             if Invite.internet: Title { text: "Who can see your IP address"; }
             if Invite.internet: Paragraph {
-                text: "Relay servers see it when you create a code or send a request. After acceptance, your friend and computers that help find them may see it, even if connecting fails. A friend or relay could also make Damson contact another computer, which would then see it.";
+                text: "GitHub sees it when Damson checks the relay list to add or reconnect with a friend. Relay servers see it when you create a code, send a request or reconnect. After acceptance, your friend and computers that help find them may see it, even if connecting fails. A friend or relay could also make Damson contact another computer, which would then see it.";
                 color: Skin.text;
             }
             if Invite.internet: Rectangle { height: 13px; Rectangle { y: 6px; height: 1px; background: Skin.line; } }
@@ -94,7 +99,7 @@ export component AddPage inherits Rectangle {
             }
             if Invite.code == "": HorizontalLayout {
                 spacing: 6px; alignment: start;
-                TextButton { height: 28px; label: Invite.creating ? "Creating a code…" : "Create Code"; enabled: root.online && !Invite.creating; clicked => { Invite.create(); } }
+                TextButton { height: 28px; label: Invite.creating ? "Creating a code…" : "Create Code"; enabled: root.online && Invite.relays-usable && !Invite.creating; clicked => { Invite.create(); } }
                 if Invite.creating: TextButton { height: 28px; label: "Cancel"; enabled: !Invite.stopping-creation; clicked => { Invite.stop-creating(); } }
             }
             if Invite.code != "": Rectangle {
@@ -130,7 +135,7 @@ export component AddPage inherits Rectangle {
             entry := Line1 { hint: "Paste it here"; label: "Your friend's code"; }
             HorizontalLayout {
                 spacing: 6px; alignment: start;
-                TextButton { height: 28px; label: "Send Request"; enabled: root.online && entry.text != "" && !Invite.waiting; clicked => { Invite.join(entry.text); } }
+                TextButton { height: 28px; label: "Send Request"; enabled: root.online && Invite.relays-usable && entry.text != "" && !Invite.waiting; clicked => { Invite.join(entry.text); } }
                 if Invite.waiting: TextButton { height: 28px; label: "Cancel"; enabled: !Invite.stopping; clicked => { Invite.stop(); } }
             }
             Paragraph {

@@ -1,6 +1,8 @@
 //! A lookup can locate a saved friend. Only the authenticated session can confirm delivery.
+#[cfg(test)]
+use super::IDS;
 use super::directory::{Checkpoint, Client, Directory, Error, Journal};
-use super::{IDS, Opened, RelayRoute};
+use super::{Opened, RelayRoute};
 use crate::link::ProfileProblem;
 use crate::runtime::vault::{self, Secret};
 use aws_lc_rs::aead::{AES_256_GCM_SIV, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
@@ -187,11 +189,11 @@ impl Current {
         Ok(self.period(now)? == self.day)
     }
 
-    fn encode(&self, seq: i64, pair: Routes, now: u64) -> Result<Vec<u8>> {
+    fn encode(&self, seq: i64, pair: Routes, now: u64, approved: &[u8]) -> Result<Vec<u8>> {
         if !self.current_at(now)? {
             return Err(Error::Clock);
         }
-        let pair = validated(pair, &IDS)?;
+        let pair = validated(pair, approved)?;
         let mut data = Zeroizing::new(Vec::with_capacity(BODY));
         data.push(1);
         data.extend_from_slice(&now.to_be_bytes());
@@ -532,23 +534,13 @@ const PROOFS_PER_PROFILE: usize = 8;
 const PROOFS_PER_OPERATOR: usize = PROOFS_PER_PROFILE - 2;
 
 pub struct Proofs {
-    total: Semaphore,
-    operators: [Semaphore; IDS.len()],
-}
-
-impl Default for Proofs {
-    fn default() -> Self {
-        Self {
-            total: Semaphore::new(PROOFS_PER_PROFILE),
-            operators: IDS.map(|_| Semaphore::new(PROOFS_PER_OPERATOR)),
-        }
-    }
+    total: Arc<Semaphore>,
+    operators: std::collections::BTreeMap<u8, Arc<Semaphore>>,
 }
 
 impl Proofs {
     pub(super) fn acquire(&self, number: u8) -> Option<[SemaphorePermit<'_>; 2]> {
-        let i = IDS.iter().position(|&id| id == number)?;
-        let operator = self.operators[i].try_acquire().ok()?;
+        let operator = self.operators.get(&number)?.try_acquire().ok()?;
         let total = self.total.try_acquire().ok()?;
         Some([operator, total])
     }
@@ -563,16 +555,40 @@ pub struct Pool {
     pub proofs: Arc<Proofs>,
     activity: Arc<Schedule>,
 }
+#[cfg(test)]
 impl Default for Pool {
     fn default() -> Self {
+        Self::with_operators(IDS.into_iter())
+    }
+}
+impl Pool {
+    pub(super) fn with_operators(ids: impl Iterator<Item = u8>) -> Self {
         Self {
             active: std::sync::Weak::new(),
-            proofs: Arc::default(),
+            proofs: Arc::new(Proofs {
+                total: Arc::new(Semaphore::new(PROOFS_PER_PROFILE)),
+                operators: ids
+                    .map(|id| (id, Arc::new(Semaphore::new(PROOFS_PER_OPERATOR))))
+                    .collect(),
+            }),
             activity: Arc::new(Schedule::default()),
         }
     }
 }
 impl Pool {
+    pub(super) fn expand(&mut self, ids: impl Iterator<Item = u8>) {
+        let mut operators = self.proofs.operators.clone();
+        for id in ids {
+            operators
+                .entry(id)
+                .or_insert_with(|| Arc::new(Semaphore::new(PROOFS_PER_OPERATOR)));
+        }
+        self.proofs = Arc::new(Proofs {
+            total: self.proofs.total.clone(),
+            operators,
+        });
+    }
+
     pub fn retire(&mut self) {
         self.active = std::sync::Weak::new();
     }
@@ -590,6 +606,7 @@ impl Pool {
     }
 }
 pub struct Service {
+    approved: Vec<u8>,
     shared: Arc<Shared>,
     ticket: Ticket,
     pub prior: Option<i64>,
@@ -625,6 +642,7 @@ impl Service {
         let shared = routes.pool.acquire(&links.seeds)?;
         Ok(Self {
             prior,
+            approved: links.saved.operator_numbers().collect(),
             ticket,
             dir: shared.client.attach(ledger),
             shared,
@@ -647,14 +665,13 @@ impl Service {
         let validity = Validity::new(issued, self.key.shift, sampled, wall)?;
         self.dir
             .post(&self.key.signing, |seq| {
-                self.key.encode(seq, routes, issued)
+                self.key.encode(seq, routes, issued, &self.approved)
             })
             .await?;
         Ok(validity)
     }
     pub async fn find(
         &mut self,
-        approved: &[u8],
         started: &std::sync::atomic::AtomicBool,
     ) -> Result<(i64, Routes, u64, Validity)> {
         let _busy = self.shared.activity.enter(&mut self.ticket).await;
@@ -667,7 +684,9 @@ impl Service {
         // Sample only after the directory slot and all answers have arrived.
         let sampled = std::time::Instant::now();
         let wall = clock()?;
-        let (pair, issued) = self.key.timed(seq, &bytes, wall.as_secs(), approved)?;
+        let (pair, issued) = self
+            .key
+            .timed(seq, &bytes, wall.as_secs(), &self.approved)?;
         let validity = Validity::new(issued, self.key.shift, sampled, wall)?;
         self.ticket.validated();
         Ok((seq, pair, wall.as_secs().saturating_sub(issued), validity))
@@ -812,10 +831,10 @@ mod tests {
         let other = link();
         let secret = Secret::new([11; 32]);
         let pair = routes();
-        let blob = own.encode(74, pair, TIME).unwrap();
+        let blob = own.encode(74, pair, TIME, &IDS).unwrap();
         assert_eq!(blob.len(), 103);
         assert!(other.decode(74, &blob, TIME, &IDS).unwrap() == pair);
-        assert!(blob != own.encode(74, pair, TIME).unwrap());
+        assert!(blob != own.encode(74, pair, TIME, &IDS).unwrap());
         for v in pair {
             assert!(!blob.windows(32).any(|s| s == v.endpoint));
         }
@@ -843,7 +862,7 @@ mod tests {
     #[test]
     fn altered_bytes_truncation_or_sequence_cannot_be_used() {
         let key = link();
-        let blob = key.encode(10, routes(), TIME).unwrap();
+        let blob = key.encode(10, routes(), TIME, &IDS).unwrap();
         for i in 0..103 {
             let mut altered = blob.clone();
             altered[i] ^= 1;
@@ -861,7 +880,7 @@ mod tests {
     fn both_destinations_must_still_be_allowed() {
         let key = link();
         let pair = routes();
-        let blob = key.encode(1, pair, TIME).unwrap();
+        let blob = key.encode(1, pair, TIME, &IDS).unwrap();
         for approved in [&IDS[0..1], &IDS[1..], &[]] {
             assert!(matches!(
                 key.decode(1, &blob, TIME, approved),
@@ -1067,7 +1086,7 @@ mod tests {
         let key = link();
         let mid = key.day * DAY + DAY / 2 - key.shift;
         let pair = routes();
-        let blob = key.encode(1, pair, mid).unwrap();
+        let blob = key.encode(1, pair, mid, &IDS).unwrap();
         for t in [mid - 30, mid, mid + 299] {
             assert!(key.decode(1, &blob, t, &IDS).unwrap() == pair);
         }
@@ -1075,10 +1094,10 @@ mod tests {
             assert!(key.decode(1, &blob, t, &IDS).is_err());
         }
         let change = mid + DAY / 2;
-        let prior = key.encode(2, pair, change - 1).unwrap();
+        let prior = key.encode(2, pair, change - 1, &IDS).unwrap();
         assert!(key.decode(2, &prior, change, &IDS).is_err());
-        assert!(key.encode(3, pair, change).is_err());
-        assert!(key.encode(3, pair, mid - DAY).is_err());
+        assert!(key.encode(3, pair, change, &IDS).is_err());
+        assert!(key.encode(3, pair, mid - DAY, &IDS).is_err());
     }
     #[test]
     fn journal_does_not_conflate_missing_or_corrupt_state_with_new() {

@@ -9,8 +9,8 @@ use crate::keys::Keys;
 use crate::link::{
     Answered, Appearance, Ask, Bond, CallId, Chat, ChatId, CodeProblem, Connection, FileAnswer,
     FileName, FileProblem, Invitation, ManageProblem, Management, MediaSettings, OfferId, Presence,
-    Problem, Profile, ProfileId, ProfileProblem, Request, RequestId, RequestMatch, Resume, Row,
-    RowId, Sending, StatusProblem, Tell, Ticket, Unfinished, put, same_name,
+    Problem, Profile, ProfileId, ProfileProblem, RelayStatus, Request, RequestId, RequestMatch,
+    Resume, Row, RowId, Sending, StatusProblem, Tell, Ticket, Unfinished, put, same_name,
 };
 use crate::media::Previews;
 use crate::screens::Screen;
@@ -520,6 +520,34 @@ pub enum Inviting {
     Stopping,
 }
 
+/// Relay availability for Add Friend. A new check keeps the last result, so the
+/// page neither jumps nor disables its buttons while working relays are checked.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Relays {
+    /// Last result. Never `Checking`, and `None` before the first one.
+    pub last: Option<RelayStatus>,
+    pub checking: bool,
+}
+
+impl Relays {
+    fn hear(&mut self, status: RelayStatus) {
+        self.checking = status == RelayStatus::Checking;
+        if !self.checking {
+            self.last = Some(status);
+        }
+    }
+
+    /// The worker has reported no check yet.
+    pub fn unchecked(self) -> bool {
+        self == Self::default()
+    }
+
+    /// Without a result the worker decides, because it can finish the check first.
+    pub fn usable(self) -> bool {
+        self.last.is_none_or(|last| last == RelayStatus::Ready)
+    }
+}
+
 #[derive(Default)]
 pub struct Talks {
     pub me: Me,
@@ -535,6 +563,7 @@ pub struct Talks {
     talks: HashMap<ChatId, Talk>,
     pub invitation: Option<Invitation>,
     pub contact_limit: Option<usize>,
+    pub relays: Relays,
     pub inviting: Inviting,
     /// Failure from the most recent invitation attempt.
     pub no_invitation: Option<Problem>,
@@ -1447,6 +1476,11 @@ impl Talks {
                     change.search = true;
                 }
             }
+            Tell::Relays(status) => {
+                let before = self.relays;
+                self.relays.hear(status);
+                change.invite = self.relays != before;
+            }
             // The worker withdraws this code when it handles the cancellation.
             Tell::Invitation(Some(_)) | Tell::NoInvitation(_)
                 if self.inviting == Inviting::Stopping => {}
@@ -2005,6 +2039,34 @@ mod tests {
             assert_eq!(talks.unmade, Some((ask(1), how)));
             talks.hear(Tell::Requests(vec![ask(2), ask(3)]));
             assert_eq!(talks.unmade.is_some(), stays);
+        }
+    }
+
+    #[test]
+    fn a_new_check_keeps_the_last_relay_result() {
+        use RelayStatus::{Checking, Empty, Ready, Unavailable, Unreachable};
+        let mut talks = Talks::default();
+        assert!(talks.relays.unchecked() && talks.relays.usable());
+        // The worker finishes the first check before it creates a code.
+        assert!(talks.hear(Tell::Relays(Checking)).invite);
+        assert!(!talks.relays.unchecked() && talks.relays.usable());
+        for failure in [Empty, Unavailable, Unreachable] {
+            for (status, checking) in [(failure, false), (Checking, true)] {
+                assert!(talks.hear(Tell::Relays(status)).invite);
+                assert_eq!(talks.relays.last, Some(failure));
+                assert_eq!(talks.relays.checking, checking);
+                assert!(!talks.relays.usable(), "{failure:?}");
+            }
+            assert!(talks.hear(Tell::Relays(Ready)).invite);
+            assert!(talks.hear(Tell::Relays(Checking)).invite);
+            assert!(
+                talks.relays.usable(),
+                "working relays are only checked again"
+            );
+            assert!(
+                !talks.hear(Tell::Relays(Checking)).invite,
+                "nothing changed"
+            );
         }
     }
 

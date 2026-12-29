@@ -4,10 +4,7 @@ Use disposable profiles and avoid sensitive information during testing.
 
 ## Connect two profiles
 
-1. In an [Internet build](../CONTRIBUTING.md#desktop-routing), each person
-   creates a profile on their own computer. With the [default source build](../CONTRIBUTING.md#build-and-test),
-   create one profile, then choose **Open Another Profile** from the profile
-   menu to create a second one on the same computer.
+1. Each person creates a profile on their own computer.
 2. Open **Add Friend** and share the invitation code privately. The other
    person pastes the code into **Add Friend** and sends a request.
 3. Select the bell beside **Settings** and accept the request. A code
@@ -114,8 +111,15 @@ system account can read its conversations. There is no hosted backup or
 account recovery. Saving data can upgrade a profile permanently. Older
 versions may no longer be able to open it.
 
-In [Internet builds](../CONTRIBUTING.md#desktop-routing), invitations use
-relays. After mutual approval, friends can connect directly or use a relay.
+Each invitation identifies two [relays](../CONTRIBUTING.md#desktop-routing).
+Damson checks GitHub for a signed relay list when you open
+Add Friend or start pairing. It can also check while trying to reconnect
+to a saved friend. GitHub sees your IP address and the time of the request.
+The request contains no invitation code or friend identifiers.
+
+If the check fails, Damson can use a previously verified list. If there
+are too few usable relays, open Add Friend and select **Try Again**.
+After mutual approval, friends can connect directly or use a relay.
 Your friend, relay operators and discovery nodes may see your IP address
 and connection timing. A friend or relay can also cause Damson to contact
 another computer, exposing your IP address to it even if the connection

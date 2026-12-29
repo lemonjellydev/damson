@@ -3,7 +3,7 @@
 use super::{
     profile::Opened,
     routing::{
-        self, Candidate, Credentials, IDS, Links, Offers, Res, Tunnel, directory, record, schedule,
+        self, Candidate, Credentials, Links, Offers, Res, Tunnel, directory, record, schedule,
     },
 };
 use super::{
@@ -34,7 +34,7 @@ pub(super) struct Job<T> {
     job: JoinHandle<()>,
 }
 impl<T: Send + 'static> Job<T> {
-    fn spawn(f: impl Future<Output = Res<T>> + Send + 'static) -> Self {
+    pub(super) fn spawn(f: impl Future<Output = Res<T>> + Send + 'static) -> Self {
         let (tx, rx) = oneshot::channel();
         let job = tokio::spawn(async move {
             let _ = tx.send(f.await);
@@ -465,11 +465,25 @@ pub(super) struct Dial {
     stopping: bool,
 }
 
+pub(super) enum RouteError {
+    Invalid,
+    UnknownOperator,
+}
 impl Dial {
-    pub fn routed(text: &str, identity: &Identity, links: &Links) -> Result<Self, CodeProblem> {
+    pub fn routed(text: &str, identity: &Identity, links: &Links) -> Result<Self, RouteError> {
         let connector = links.introductions.clone();
-        let code =
-            RelayCode::parse(text, |r| connector.approves(r)).map_err(|_| CodeProblem::NotValid)?;
+        let mut why = RouteError::Invalid;
+        let code = RelayCode::parse(text, |routes| {
+            if routes
+                .iter()
+                .any(|r| !connector.operator_numbers().any(|id| id == r.number))
+            {
+                why = RouteError::UnknownOperator;
+                return false;
+            }
+            connector.approves(routes)
+        })
+        .map_err(|_| why)?;
         let job = Job::spawn(routing::probe(connector, code));
         Ok(Self {
             probing: Some((job, identity.clone())),
@@ -884,7 +898,7 @@ async fn find_route(
         let read_at = tokio::time::Instant::now();
         let response = {
             let started = std::sync::atomic::AtomicBool::new(false);
-            let query = service.find(&IDS, &started);
+            let query = service.find(&started);
             tokio::pin!(query);
             if let Some(op) = probe.as_mut() {
                 tokio::select! {

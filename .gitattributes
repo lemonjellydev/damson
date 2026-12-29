@@ -1,0 +1,6 @@
+*.sh text eol=lf
+*.lock text eol=lf
+relay/operator/*.txt text eol=lf
+relay/operator/*.pub text eol=lf
+docs/relays-v1.txt text eol=lf
+relay/patches/*.patch -text

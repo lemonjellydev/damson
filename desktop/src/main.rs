@@ -98,6 +98,7 @@ fn wake() {
 
 fn connect_invite(invite: Invite, internet: bool) {
     invite.set_internet(internet);
+    invite.on_refresh_relays(|| with_app(App::refresh_relays));
     invite.on_create(|| with_app(App::invite));
     invite.on_stop_creating(|| with_app(App::stop_inviting));
     invite.on_revoke(|| with_app(|app| app.ask(Ask::Revoke)));
@@ -180,6 +181,10 @@ macro_rules! connect_band {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    // A plain Cargo build lacks the outbound discovery filter.
+    if option_env!("DAMSON_NETWORK_PATCHES") != Some("1") {
+        return Err("Build Damson with sh desktop/build.sh to apply the network patches.".into());
+    }
     let mut instance = match runtime::agenthub::Instance::claim() {
         Ok(None) if runtime::agenthub::managed() => return Ok(()),
         Ok(instance) => instance,
@@ -187,16 +192,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Err(_) => None,
     };
     let deployment = routing::DEPLOYMENT;
-    let pool = deployment
-        .as_ref()
-        .map(|_| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-        })
-        .transpose()?;
-    let entered = pool.as_ref().map(|p| p.enter());
+    let pool = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let entered = pool.enter();
     let links = deployment.map(routing::Deployment::open).transpose()?;
     let selector = slint::BackendSelector::new()
         .backend_name("winit".into())
@@ -212,8 +212,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     connect_art(Art::get(&screen));
     connect_talk(Talk::get(&main), &lines);
     connect_talk(Talk::get(&chat), &lines);
-    connect_invite(Invite::get(&main), links.is_some());
-    connect_invite(Invite::get(&chat), links.is_some());
+    connect_invite(Invite::get(&main), true);
+    connect_invite(Invite::get(&chat), true);
     connect_lookup(Lookup::get(&main));
     connect_lookup(Lookup::get(&chat));
     connect_person(Person::get(&main), Which::Main);
@@ -361,7 +361,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     // The worker has already saved the profile. An endpoint that misses its
     // shutdown deadline must not be reported as a startup failure.
-    if let (Some(pool), Some(links)) = (&pool, &links)
+    if let Some(links) = &links
         && pool.block_on(links.close()).is_err()
         && cfg!(debug_assertions)
     {
@@ -370,9 +370,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // A system name lookup cannot be canceled. Dropping the runtime would wait
     // for it and keep the process open.
     drop(entered);
-    if let Some(pool) = pool {
-        pool.shutdown_background();
-    }
+    pool.shutdown_background();
     hidden?;
     Ok(())
 }

@@ -7,16 +7,21 @@ parent is the client connector. The server runs separately using
 
 ## Offer capacity
 
-Open a repository issue titled **Relay offer** with a service name, broad
-region, available bandwidth, monthly transfer budget and maintenance plan.
-Explain how to report problems and how long you retain operational data.
-Keep addresses, credentials, personal contact details and logs out of the
-issue. Wait for a maintainer to coordinate an interoperability check before
-opening a public service.
+Open a repository issue titled **Relay offer** with a name for your relay
+and its broad region. Keep addresses, personal contact details, credentials
+and logs out of the issue.
 
-Starting a relay does not add it to Damson. Clients use a reviewed list of
-operators. Each operator number stays bound to the same operator so existing
-invitations keep their meaning.
+Your relay's hostname will be public in the list and may remain in Git
+history after removal. Use a hostname you control and are willing to publish.
+
+A maintainer will coordinate a connection check with you. Before listing
+the relay, agree on bandwidth, any monthly data limit, downtime notices,
+problem reporting and log retention. Estimates are fine. You do not need
+to share your hosting costs.
+
+Starting a relay does not add it to Damson. Once the checks pass, a
+maintainer can add it to the signed relay list. Each operator number
+stays bound to the same operator so existing invitations keep their meaning.
 
 ## Before hosting
 
@@ -89,3 +94,16 @@ should also verify the following with disposable profiles.
 
 Report only the version, check results and broad region. Coordinate planned
 downtime or retirement with maintainers before taking a listed relay offline.
+
+## Update the relay list
+
+After verification, a maintainer updates [operators.txt](operators.txt)
+and increments the revision in its first line. Each subsequent line
+contains a number from 1 to 255, one space and a lowercase DNS hostname.
+Keep entries in numerical order, with at most 64 active operators. To
+retire a number permanently, replace its hostname with a single hyphen.
+
+The maintainer signs the new revision and publishes the
+[signed list](../../docs/relays-v1.txt) through GitHub Pages. Clients
+verify the signature before using a new list. Operators never need a
+signing key or access to the repository.

@@ -34,6 +34,7 @@ pub(crate) fn downloads() -> Option<std::path::PathBuf> {
 mod network;
 mod profile;
 mod recovery;
+mod registry;
 pub(crate) mod routing;
 mod search;
 mod vault;
@@ -93,13 +94,13 @@ fn profile_root() -> Option<std::path::PathBuf> {
 }
 
 pub fn start(wake: impl Fn() + Send + 'static, links: Option<routing::Links>) -> Handle {
-    let handle = links.as_ref().map(|_| tokio::runtime::Handle::current());
+    let handle = tokio::runtime::Handle::current();
     let (commands, rx) = mpsc::sync_channel(64);
     let (tx, events) = mpsc::sync_channel(64);
     let audio = Port::default();
     let device = audio.clone();
     thread::spawn(move || {
-        let _entered = handle.as_ref().map(|h| h.enter());
+        let _entered = handle.enter();
         let output = Output {
             audio: device,
             events: tx,
@@ -174,6 +175,9 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output, links: Option<routi
     out.emit(Tell::Media(opened.media_settings()));
     let mut worker = Worker::new(opened, &catalog.root, out);
     worker.routes = links.map(routing::Routes::new);
+    if worker.routes.is_none() {
+        worker.registry = Some(registry::Refresh::new(registry::source()));
+    }
     out.emit(Tell::Connection(Connection::Online));
     worker.chats();
     if agenthub::managed() {
@@ -209,6 +213,18 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output, links: Option<routi
                 }
                 worker.finish_drafts();
                 worker.finish_files();
+                if worker.registry.take().is_some()
+                    && let Some(routes) = worker.routes.take()
+                {
+                    drop(worker);
+                    if tokio::runtime::Handle::current()
+                        .block_on(routes.links.close())
+                        .is_err()
+                        && cfg!(debug_assertions)
+                    {
+                        eprintln!("A relay endpoint did not close in time.");
+                    }
+                }
                 break;
             }
             Ok(ask) => worker.command(ask),
@@ -335,6 +351,7 @@ struct Worker<'a> {
     clips: files::decoder::Clips,
     commits: approval::Commitments,
     routes: Option<routing::Routes>,
+    registry: Option<registry::Refresh>,
     root: &'a Path,
     access: agenthub::Access,
     profile: Opened,
@@ -371,6 +388,7 @@ impl<'a> Worker<'a> {
             joining: None,
             commits: Default::default(),
             routes: None,
+            registry: None,
             request_id: 0,
             turn: 0,
         };
@@ -597,11 +615,13 @@ impl<'a> Worker<'a> {
                 let result = self.profile.set_appearance(value);
                 self.out.emit(Tell::AppearanceSaved { ticket, result });
             }
+            Ask::RefreshRelays => self.refresh_relays(true),
             Ask::ResumePairing(action) => self.resume_pairing(action),
             Ask::GoOnline | Ask::GoOffline => {
                 self.online = ask == Ask::GoOnline;
                 if !self.online {
                     self.leave_call();
+                    self.stop_refresh();
                     self.offline_pairing();
                     self.end_retries();
                     if let Some(routes) = &mut self.routes {
@@ -623,10 +643,14 @@ impl<'a> Worker<'a> {
                 self.incomplete(None);
             }
             Ask::Reconnect(id) if self.online => {
+                if self.routes.is_none() && self.registry.is_some() {
+                    self.refresh_relays(true);
+                }
                 let t = &mut self.talks[id.0 as usize];
                 t.retry_now();
                 t.retry_text = None;
-                t.reconnecting = t.session.is_none();
+                t.reconnecting =
+                    t.session.is_none() && (self.registry.is_none() || self.routes.is_some());
                 if let Some(job) = t.routed.as_mut() {
                     job.request();
                 } else {
@@ -720,6 +744,7 @@ impl<'a> Worker<'a> {
         if !self.online {
             return Duration::from_secs(if checking { 1 } else { 60 });
         }
+        self.poll_relays();
         self.poll_pairing();
         let count = self.talks.len();
         let mut active = false;
@@ -774,6 +799,10 @@ impl<'a> Worker<'a> {
             }
         }
         if active
+            || self
+                .registry
+                .as_ref()
+                .is_some_and(registry::Refresh::checking)
             || self.commits.active()
             || self.routes.as_ref().is_some_and(|r| r.creating.is_some())
             || self.joining.is_some()

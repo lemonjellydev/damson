@@ -9,12 +9,15 @@ use crate::keys::{Action, Chord, Refusal};
 use crate::link::{
     Answered, Body, Bond, CallEnd, CallId, CallPhase, Casting, Chat, ChatId, CodeProblem,
     Connection, Delivery, Device, Downloads, FileName, FileProblem, FileState, ManageProblem,
-    Management, MediaKind, Presence, Problem, ProfileProblem, Request, RequestMatch, Resume, Route,
-    Row, RowId, StatusProblem, Unfinished, Voice, match_start, media_kind, previewable, same_name,
+    Management, MediaKind, Presence, Problem, ProfileProblem, RelayStatus, Request, RequestMatch,
+    Resume, Route, Row, RowId, StatusProblem, Unfinished, Voice, match_start, media_kind,
+    previewable, same_name,
 };
 use crate::media::{Export, Previews};
 use crate::picture::{MAX_HEIGHT, MAX_WIDTH};
-use crate::talks::{Compared, Finding, Joining, Offer, Parcel, Search, Talk, Talks, Trouble};
+use crate::talks::{
+    Compared, Finding, Joining, Offer, Parcel, Relays, Search, Talk, Talks, Trouble,
+};
 use crate::{CallItem, ChatItem, Hit, Line, ShortcutItem, Shown, UnfinishedItem};
 use chrono::TimeZone;
 use slint::StyledText;
@@ -1221,6 +1224,25 @@ pub fn contact_limit(limit: Option<usize>) -> String {
     }
 }
 
+/// Explain why adding a friend can't work right now. Empty while it can.
+pub fn relays(relays: Relays) -> &'static str {
+    match relays.last {
+        None | Some(RelayStatus::Checking | RelayStatus::Ready) => "",
+        Some(RelayStatus::Empty) => {
+            "Damson needs two relay servers to create an invitation. There aren't enough \
+             available right now. Try again later."
+        }
+        Some(RelayStatus::Unavailable) => {
+            "Damson couldn't get the list of relay servers from GitHub. Check your Internet \
+             connection or try again later."
+        }
+        Some(RelayStatus::Unreachable) => {
+            "Damson couldn't connect to the relay servers. Check your Internet connection or try \
+             again later."
+        }
+    }
+}
+
 pub fn joining(joining: Joining) -> &'static str {
     match joining {
         Joining::Idle => "",
@@ -2384,6 +2406,27 @@ mod tests {
             let (headline, said) = unmanaged(&change, ManageProblem::DurabilityUnknown, &friend);
             assert_eq!(headline, "This change may not be saved");
             assert!(said.contains("works now") && said.contains("restart"));
+        }
+    }
+
+    #[test]
+    fn each_relay_failure_has_its_own_advice() {
+        let said = |last, checking| relays(Relays { last, checking });
+        let failures = [
+            RelayStatus::Empty,
+            RelayStatus::Unavailable,
+            RelayStatus::Unreachable,
+        ];
+        let texts = failures.map(|failure| {
+            let text = said(Some(failure), false);
+            assert_eq!(said(Some(failure), true), text, "stays during a new check");
+            assert!(text.contains("again later"), "{failure:?}");
+            text
+        });
+        assert!(texts[0] != texts[1] && texts[1] != texts[2] && texts[0] != texts[2]);
+        for checking in [false, true] {
+            assert_eq!(said(None, checking), "");
+            assert_eq!(said(Some(RelayStatus::Ready), checking), "");
         }
     }
 

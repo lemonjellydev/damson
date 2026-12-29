@@ -18,6 +18,6 @@ the source tree.
 
 This software is based in part on the work of the Independent JPEG Group.
 
-Internet builds use modified versions of n0-mainline and noq-proto. The
-source repository includes both patches and their MIT notices in
-`relay/patches/`. See `THIRD-PARTY.md` in the repository for details.
+Damson uses modified versions of iroh, n0-mainline and noq-proto.
+The source repository includes all three patches in `relay/patches/`.
+See `THIRD-PARTY.md` for changes and upstream licenses.

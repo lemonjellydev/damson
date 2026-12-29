@@ -51,11 +51,12 @@ The Windows build compiles SQLite from the source bundled with
 
 ## Networking patches
 
-The [Internet build instructions](relay/patches/BUILD.md) describe two changes
-dated December 29, 2026. A default local build uses the upstream packages.
+The [desktop build](relay/patches/BUILD.md) applies these changes dated
+December 29, 2026.
 
 | Package | Change | Upstream notice |
 | --- | --- | --- |
+| [iroh 1.7.0](relay/patches/iroh-1.7.0.patch) | Disable the default and staging relay maps. | [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0), [BSD-3-Clause](relay/patches/iroh-1.7.0-BSD3.txt) |
 | [n0-mainline 0.8.1](relay/patches/n0-mainline-0.8.1.patch) | Restrict outgoing discovery datagrams by destination, port and size. | [MIT](relay/patches/n0-mainline-0.8.1-MIT.txt) |
 | [noq-proto 1.7.0](relay/patches/noq-proto-1.7.0.patch) | Requeue unacknowledged stream data when a network path is abandoned. | [MIT](relay/patches/noq-proto-1.7.0-MIT.txt) |
 
@@ -70,5 +71,5 @@ includes. This overview does not replace the required notices.
 For downloads under [GPLv3 section 6(d)](LICENSE), offer equivalent access
 to the matching Corresponding Source at no additional charge.
 Include the scripts and configuration needed to build the software, the
-applicable dependency sources and any changes used in that build. For an
-Internet build, include both networking patches and their upstream notices.
+applicable dependency sources and any changes used in that build. For the
+desktop, include the three networking patches and their upstream notices.

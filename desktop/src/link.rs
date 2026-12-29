@@ -721,6 +721,21 @@ pub enum AgentEvent {
     Draft { chat: ChatId, text: String },
 }
 
+/// Whether approved relays can carry an introduction. The three failures stay
+/// apart because each one needs different advice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RelayStatus {
+    /// A check is running. Another status always follows.
+    Checking,
+    /// The verified list has fewer than two active relays.
+    Empty,
+    /// The list couldn't be refreshed and no saved copy is usable.
+    Unavailable,
+    /// The list names relays, but too few of them answer.
+    Unreachable,
+    Ready,
+}
+
 /// Asynchronous UI commands. The worker reports outcomes through `Tell`.
 #[derive(Clone, Eq, PartialEq)]
 pub enum Ask {
@@ -830,6 +845,10 @@ pub enum Ask {
         chat: ChatId,
         row: RowId,
     },
+    /// Check for approved relays. This can contact the host of the relay list, so
+    /// the UI sends it only after a user action. `Tell::Relays` always follows,
+    /// even if the worker answers from a recent check.
+    RefreshRelays,
     Invite,
     /// Cancel code creation. `Tell::InvitationCanceled` always follows, even
     /// if the code was published or creation failed in the meantime.
@@ -1055,6 +1074,8 @@ pub enum Tell {
         chat: ChatId,
         offer: OfferId,
     },
+    /// Sent for `Ask::RefreshRelays` and whenever the availability changes.
+    Relays(RelayStatus),
     Invitation(Option<Invitation>),
     /// Code creation ended without a code. Also confirms `Ask::StopInviting`.
     InvitationCanceled,

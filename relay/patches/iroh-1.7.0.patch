@@ -1,0 +1,31 @@
+--- a/src/endpoint.rs
++++ b/src/endpoint.rs
+@@ -156,15 +156,8 @@
+ impl From<RelayMode> for Option<TransportConfig> {
+     fn from(mode: RelayMode) -> Self {
+         match mode {
+-            RelayMode::Disabled => None,
+-            RelayMode::Default => Some(TransportConfig::Relay {
+-                relay_map: mode.relay_map(),
+-                is_user_defined: true,
+-            }),
+-            RelayMode::Staging => Some(TransportConfig::Relay {
+-                relay_map: mode.relay_map(),
+-                is_user_defined: true,
+-            }),
++            // Damson, 2026-12-29. Only the application's approved relay map can start a transport.
++            RelayMode::Disabled | RelayMode::Default | RelayMode::Staging => None,
+             RelayMode::Custom(relay_map) => Some(TransportConfig::Relay {
+                 relay_map,
+                 is_user_defined: true,
+@@ -2097,9 +2090,7 @@
+     /// Returns the relay map for this mode.
+     pub fn relay_map(&self) -> RelayMap {
+         match self {
+-            RelayMode::Disabled => RelayMap::empty(),
+-            RelayMode::Default => crate::defaults::prod::default_relay_map(),
+-            RelayMode::Staging => crate::defaults::staging::default_relay_map(),
++            RelayMode::Disabled | RelayMode::Default | RelayMode::Staging => RelayMap::empty(),
+             RelayMode::Custom(relay_map) => relay_map.clone(),
+         }
+     }

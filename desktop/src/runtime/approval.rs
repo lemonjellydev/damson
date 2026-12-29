@@ -155,14 +155,47 @@ impl Worker<'_> {
         }
     }
     pub(super) fn join(&mut self, ticket: Ticket, code: String) {
-        let dial = if !self.online || self.joining.is_some() || self.commits.handling(false) {
+        self.join_attempt(ticket, code, true);
+    }
+
+    pub(super) fn join_attempt(&mut self, ticket: Ticket, code: String, refresh: bool) {
+        let dial = if !self.online
+            || self.joining.is_some()
+            || self.commits.handling(false)
+            || self.registry.as_ref().is_some_and(|r| r.join.is_some())
+        {
             Err(CodeProblem::NotConnected)
         } else if code.len() > pairing::MAX_CODE_BYTES {
             Err(CodeProblem::NotValid)
         } else {
+            if refresh
+                && let Some(state) = self.registry.as_mut()
+                && state.checking()
+            {
+                state.join = Some((ticket, code));
+                return;
+            }
             let text = code.replace(' ', "");
             match &self.routes {
-                Some(r) => Dial::routed(&text, &self.profile.identity, &r.links),
+                None if self.registry.is_some() => Err(CodeProblem::NotConnected),
+                Some(r) => match Dial::routed(&text, &self.profile.identity, &r.links) {
+                    Ok(dial) => Ok(dial),
+                    Err(network::RouteError::UnknownOperator)
+                        if refresh && self.registry.is_some() =>
+                    {
+                        // Only the list host can supply a new address. Never
+                        // repeat an attempt after contacting a relay.
+                        self.refresh_relays(true);
+                        if let Some(state) = self.registry.as_mut()
+                            && state.checking()
+                        {
+                            state.join = Some((ticket, code));
+                            return;
+                        }
+                        Err(CodeProblem::NotValid)
+                    }
+                    Err(_) => Err(CodeProblem::NotValid),
+                },
                 None => Dial::new(&text, &self.profile.identity),
             }
         };
@@ -180,6 +213,19 @@ impl Worker<'_> {
         }
     }
     pub(super) fn cancel_join(&mut self, ticket: Ticket) {
+        if let Some(state) = self.registry.as_mut()
+            && state
+                .join
+                .as_ref()
+                .is_some_and(|(current, _)| ticket == *current)
+        {
+            state.join = None;
+            self.out.emit(Tell::Joined {
+                ticket,
+                result: Err(CodeProblem::Stopped),
+            });
+            return;
+        }
         let join = Origin::Join(ticket);
         // The approval may still be waiting for the peer's reply.
         // The authenticated join already proved the same identity.
@@ -267,8 +313,14 @@ impl Worker<'_> {
         self.revoke();
         if !self.online {
             self.out.emit(Tell::NoInvitation(Problem::NotConnected));
+        } else if let Some(state) = self.registry.as_mut()
+            && state.checking()
+        {
+            state.create = true;
         } else if let Some(routes) = &mut self.routes {
             routes.creating = Some(Offer::prepare(&routes.links));
+        } else if self.registry.is_some() {
+            self.out.emit(Tell::NoInvitation(Problem::NotConnected));
         } else {
             self.show_offer(Offer::new(&self.profile.identity));
         }
@@ -312,7 +364,11 @@ impl Worker<'_> {
             .as_mut()
             .and_then(|r| r.creating.take())
             .is_some();
-        std::mem::take(&mut self.commits.create_after_answer) || creating
+        let waiting = self
+            .registry
+            .as_mut()
+            .is_some_and(|s| std::mem::take(&mut s.create));
+        std::mem::take(&mut self.commits.create_after_answer) || creating || waiting
     }
 
     pub(super) fn poll_pairing(&mut self) {
@@ -320,6 +376,9 @@ impl Worker<'_> {
             && let Some(result) = routes.creating.as_mut().and_then(network::Job::poll)
         {
             routes.creating = None;
+            if matches!(result, Err("registration")) {
+                self.registration_failed();
+            }
             let offer = result
                 .map_err(std::io::Error::other)
                 .and_then(|ready| Offer::routed(&self.profile.identity, ready));

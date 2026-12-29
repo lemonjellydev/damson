@@ -12,9 +12,9 @@ use crate::hotkeys::{self, Hold, Hotkeys};
 use crate::keys::{Action, Chord, Editor, GLOBAL, Keys, LOCAL, Press, Refusal};
 use crate::link::ManageProblem::DurabilityUnknown;
 use crate::link::{
-    AgentCommand, Answered, Ask, Bond, CallEnd, ChatId, CodeProblem, Device, FileAnswer,
-    FileProblem, Layout, Management, OfferId, Profile, ProfileId, RequestId, RequestMatch, RowId,
-    Tell,
+    AgentCommand, Answered, Ask, Bond, CallEnd, ChatId, CodeProblem, Connection, Device,
+    FileAnswer, FileProblem, Layout, Management, OfferId, Profile, ProfileId, RequestId,
+    RequestMatch, RowId, Tell,
 };
 use crate::media::Need;
 use crate::runtime::{self, Handle};
@@ -868,6 +868,9 @@ impl App {
         self.show_talk();
         self.show_invite();
         self.bring_chat();
+        if page == Page::Add {
+            self.refresh_relays();
+        }
     }
 
     pub fn bring_chat(&mut self) {
@@ -1686,6 +1689,7 @@ impl App {
             }
         };
         let joining = self.talks.joining;
+        let relays = self.talks.relays;
         let capacity = view::contact_limit(self.talks.contact_limit);
         let unfinished = view::unfinished(&self.talks);
         for invite in self.invites() {
@@ -1699,6 +1703,9 @@ impl App {
                 let list = Rc::new(VecModel::from(unfinished.clone()));
                 invite.set_unfinished(ModelRc::from(list));
             }
+            invite.set_relays(view::relays(relays).into());
+            invite.set_checking_relays(relays.checking);
+            invite.set_relays_usable(relays.usable());
             invite.set_capacity(capacity.as_str().into());
             invite.set_code(code.into());
             invite.set_shown(view::grouped(code).into());
@@ -1729,7 +1736,24 @@ impl App {
         }
     }
 
+    /// Call this only for a user action. The check can reveal the IP address to the
+    /// host of the relay list, and an offline profile must not contact anyone.
+    pub fn refresh_relays(&mut self) {
+        let internet = Invite::get(&self.main).get_internet();
+        if internet && self.talks.me.connection == Connection::Online {
+            self.ask(Ask::RefreshRelays);
+        }
+    }
+
+    /// A profile without friends starts on Add Friend, where nothing was checked yet.
+    fn find_relays(&mut self) {
+        if self.talks.relays.unchecked() {
+            self.refresh_relays();
+        }
+    }
+
     pub fn invite(&mut self) {
+        self.find_relays();
         let ask = self.talks.invite();
         self.ask(ask);
         self.show_invite();
@@ -1742,6 +1766,7 @@ impl App {
     }
 
     pub fn join_with(&mut self, code: &str) {
+        self.find_relays();
         let ask = self.talks.join(code);
         self.ask(ask);
         self.show_invite();

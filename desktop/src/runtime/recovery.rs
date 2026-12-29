@@ -127,6 +127,15 @@ impl Worker<'_> {
                 r.reset(Resume::Ready);
             }
         }
+        if self.registry.is_some()
+            && self.routes.is_none()
+            && self
+                .talks
+                .iter()
+                .any(|t| t.recovery.as_ref().is_some_and(|r| r.until.is_some()))
+        {
+            self.refresh_relays(true);
+        }
         self.incomplete(Some(action));
     }
 
@@ -295,6 +304,10 @@ impl Worker<'_> {
         }
         if self.routes.is_some() {
             self.routed_retry(i, now);
+            return;
+        }
+        if self.registry.is_some() {
+            // Missing Internet routes must never start a loopback listener.
             return;
         }
         let end = deadline();

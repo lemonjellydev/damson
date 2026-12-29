@@ -340,6 +340,11 @@ export global Invite {
     // and the discovery network. Both pages must then explain who can see
     // the IP address before an action exposes it. Keep false for local chats.
     in property <bool> internet;
+    // Why no relay can be used, empty otherwise. The text stays during a new check.
+    in property <string> relays;
+    in property <bool> checking-relays;
+    // False only after a check failed. Creating or using a code can't work then.
+    in property <bool> relays-usable: true;
     in property <string> capacity;
     in property <[UnfinishedItem]> unfinished;
     // Formatted invitation for display and the ungrouped value for copying.
@@ -368,6 +373,7 @@ export global Invite {
     // Identifying details and display-name collision warning.
     in property <string> advice;
     in property <bool> doubtful;
+    callback refresh-relays();
     callback create();
     callback stop-creating();
     callback revoke();

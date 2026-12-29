@@ -755,6 +755,30 @@ impl Opened {
             name: self.book.name.clone(),
         }
     }
+    pub(super) fn relay_list(&self, limit: usize) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let path = self.dir.join("relay-list");
+        if !path.try_exists().map_err(disk)? {
+            return Ok(None);
+        }
+        let bytes = vault::read(
+            &path,
+            &self.key,
+            b"damson/relay-list/1",
+            limit + vault::OVERHEAD,
+        )?;
+        Ok(Some(bytes))
+    }
+
+    pub(super) fn store_relay_list(&self, signed: &[u8]) -> Result<()> {
+        vault::replace(
+            &self.dir.join("relay-list"),
+            &self.key,
+            b"damson/relay-list/1",
+            Zeroizing::new(signed.to_vec()),
+            &mut false,
+        )
+    }
+
     pub fn directory(&self) -> &Path {
         &self.dir
     }
@@ -1128,6 +1152,7 @@ mod tests {
             joining: None,
             commits: Default::default(),
             routes: None,
+            registry: None,
             request_id: 0,
             turn: 0,
         };
@@ -1438,6 +1463,7 @@ mod tests {
             joining: None,
             commits: Default::default(),
             routes: None,
+            registry: None,
             request_id: 0,
             turn: 0,
         };
@@ -1583,6 +1609,7 @@ mod tests {
             joining: None,
             commits: Default::default(),
             routes: None,
+            registry: None,
             request_id: 0,
             turn: 0,
         };
@@ -1762,6 +1789,7 @@ mod tests {
             joining: None,
             commits: Default::default(),
             routes: None,
+            registry: None,
             request_id: 0,
             turn: 0,
         };
@@ -2042,6 +2070,7 @@ mod tests {
                     joining: None,
                     commits: Default::default(),
                     routes: None,
+                    registry: None,
                     request_id: 0,
                     turn: 0,
                 };
@@ -2169,6 +2198,7 @@ mod tests {
             joining: None,
             commits: Default::default(),
             routes: None,
+            registry: None,
             request_id: 0,
             turn: 0,
         };

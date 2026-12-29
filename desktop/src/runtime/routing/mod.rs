@@ -3,6 +3,7 @@
 
 pub(super) mod direct;
 pub(super) mod directory;
+pub(super) mod roster;
 
 use crate::runtime::profile::Opened;
 pub(crate) use damson_relay::Tunnel;
@@ -52,7 +53,7 @@ impl Deployment {
     }
 }
 
-/// A process uses a trusted routing table for its lifetime. Only the operator
+/// Each attempt keeps its trusted routing table. Only the operator
 /// numbers and temporary endpoint identities can come from an invitation.
 #[derive(Clone)]
 pub(crate) struct Links {
@@ -63,15 +64,28 @@ pub(crate) struct Links {
 
 // A live friend holds one endpoint. The last friend may need to reserve
 // all four operators before its first pair of listeners can start.
-const SAVED_ENDPOINTS: u16 = super::profile::MAX_FRIENDS as u16 + IDS.len() as u16;
+const SAVED_ENDPOINTS: u16 = super::profile::MAX_FRIENDS as u16 + MAX_REGISTRATIONS as u16;
 
 impl Links {
     pub(crate) fn new(relays: [RelayUrl; 4], seeds: Vec<SocketAddrV4>) -> io::Result<Self> {
+        Self::approved(IDS.into_iter().zip(relays).collect(), seeds)
+    }
+
+    pub(crate) fn approved(
+        endpoints: Vec<(u8, RelayUrl)>,
+        seeds: Vec<SocketAddrV4>,
+    ) -> io::Result<Self> {
         directory::validate_seeds(&seeds).map_err(|_| io::ErrorKind::InvalidInput)?;
-        let endpoints = std::array::from_fn::<_, 4, _>(|i| (IDS[i], relays[i].clone()));
+        if endpoints.len() < 2 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         let handle = tokio::runtime::Handle::current();
         Ok(Self {
-            introductions: Arc::new(Connector::new(handle.clone(), 16, endpoints.clone())?),
+            introductions: Arc::new(Connector::new(
+                handle.clone(),
+                16,
+                endpoints.iter().cloned(),
+            )?),
             saved: Arc::new(Connector::with_path_slots(
                 handle,
                 SAVED_ENDPOINTS,
@@ -97,11 +111,26 @@ pub(super) struct Routes {
     pub(super) creating: Option<super::network::Job<Offers>>,
 }
 impl Routes {
+    /// A signed addition is compatible with every active invitation, lookup
+    /// and session. Preserve their shared budgets across the transition.
+    pub(super) fn expand(&mut self, operators: &[(u8, RelayUrl)]) -> io::Result<()> {
+        let introductions = self
+            .links
+            .introductions
+            .expanded(operators.iter().cloned())?;
+        let saved = self.links.saved.expanded(operators.iter().cloned())?;
+        self.pool.expand(saved.operator_numbers());
+        self.links.introductions = Arc::new(introductions);
+        self.links.saved = Arc::new(saved);
+        self.direct.expand(self.links.clone());
+        Ok(())
+    }
+
     pub(super) fn new(links: Links) -> Self {
         Self {
             direct: direct::Policy::new(links.clone()),
+            pool: record::Pool::with_operators(links.saved.operator_numbers()),
             links,
-            pool: Default::default(),
             listeners: Default::default(),
             creating: None,
         }
@@ -118,6 +147,7 @@ pub(crate) async fn probe(connector: Arc<Connector>, code: RelayCode) -> Res<(Tu
 // These numbers are part of the invitation and saved route formats.
 // Never reassign a number to another operator.
 pub(super) const IDS: [u8; 4] = [1, 2, 3, 4];
+const MAX_REGISTRATIONS: usize = 4;
 fn abort() -> io::Error {
     io::ErrorKind::ConnectionAborted.into()
 }
@@ -158,7 +188,7 @@ fn can_renew(
     reachable: [bool; 2],
     current: bool,
 ) -> bool {
-    !listeners.waiting() && available >= IDS.len() && reachable == [true, true] && current
+    !listeners.waiting() && available >= MAX_REGISTRATIONS && reachable == [true, true] && current
 }
 
 // Recheck capacity, both operators and the signed record at each boundary.
@@ -193,12 +223,22 @@ async fn admission_window(status: &[damson_relay::ListenerStatus; 2], extend: Op
 impl Offers {
     const REGISTRATION: Duration = Duration::from_secs(14);
 
-    fn order() -> Res<[u8; 4]> {
-        let mut order = IDS;
-        let random = step(crate::runtime::vault::random::<3>(), "select")?;
-        for (i, draw) in random.into_iter().enumerate() {
-            order[i..].rotate_left(usize::from(draw) % (4 - i));
+    // A larger list increases the pool of candidates, not the number of
+    // endpoints opened by an introduction or a saved-friend lookup.
+    fn order(connector: &Connector) -> Res<Vec<u8>> {
+        let mut order: Vec<_> = connector.operator_numbers().collect();
+        if order.len() < 2 {
+            return Err("operators");
         }
+        let random = step(
+            crate::runtime::vault::random::<MAX_REGISTRATIONS>(),
+            "select",
+        )?;
+        for (i, draw) in random.into_iter().take(order.len()).enumerate() {
+            let at = i + usize::from(draw) % (order.len() - i);
+            order.swap(i, at);
+        }
+        order.truncate(MAX_REGISTRATIONS);
         Ok(order)
     }
 
@@ -208,7 +248,7 @@ impl Offers {
         budget: &schedule::Budget,
         check_period: impl FnOnce() -> Res<()>,
     ) -> Res<Self> {
-        let order = Self::order()?;
+        let order = Self::order(connector)?;
         let registration = listeners
             .reserve(budget, || {
                 connector.try_listen_pair(&order, Instant::now() + Self::REGISTRATION)
@@ -222,7 +262,7 @@ impl Offers {
     }
 
     pub(crate) async fn create(connector: Arc<Connector>) -> Res<Self> {
-        let order = Self::order()?;
+        let order = Self::order(&connector)?;
         let endpoints = connector
             .listen_pair(&order, Instant::now() + Self::REGISTRATION)
             .await
@@ -498,6 +538,55 @@ mod tests {
     }
 
     /// Creating the connectors sends nothing. Endpoints start on first use.
+    #[test]
+    fn registration_uses_the_current_operator_numbers_and_at_most_four_slots() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        for count in [0, 1, 2, 3, 4, 12] {
+            let entries = (1..=count)
+                .map(|n| (n * 7, format!("https://r{n}.example.org/").parse().unwrap()))
+                .collect();
+            let links = Links::approved(entries, vec![LOCAL]);
+            if count < 2 {
+                assert!(links.is_err());
+                continue;
+            }
+            let links = links.unwrap();
+            let mut ids = Offers::order(&links.introductions).unwrap();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), usize::from(count.min(4)));
+            assert!(ids.iter().all(|n| n % 7 == 0 && *n <= count * 7));
+            let routes = Routes::new(links);
+            assert!(routes.pool.proofs.acquire(1).is_none());
+            assert!(routes.pool.proofs.acquire(7).is_some());
+        }
+    }
+
+    #[test]
+    fn adding_an_operator_keeps_the_limits_of_active_connections() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let entries = |ids: &[u8]| {
+            ids.iter()
+                .map(|&id| (id, format!("https://r{id}.example.org/").parse().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let mut routes = Routes::new(Links::approved(entries(&[1, 7]), vec![LOCAL]).unwrap());
+        let previous = routes.pool.proofs.clone();
+        let held: Vec<_> = (0..6).map(|_| previous.acquire(7).unwrap()).collect();
+        routes.expand(&entries(&[1, 7, 9])).unwrap();
+        assert!(routes.pool.proofs.acquire(9).is_some());
+        assert!(routes.pool.proofs.acquire(7).is_none());
+        assert!(routes.expand(&entries(&[1, 9])).is_err());
+        assert_eq!(
+            routes.links.saved.operator_numbers().collect::<Vec<_>>(),
+            [1, 7, 9]
+        );
+        drop(held);
+        assert!(routes.pool.proofs.acquire(7).is_some());
+    }
+
     #[test]
     fn a_deployment_needs_four_https_relays_and_a_bootstrap_address() {
         let runtime = tokio::runtime::Runtime::new().unwrap();

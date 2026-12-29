@@ -217,6 +217,7 @@ fn bootstrap_addresses_are_distinct_usable_and_limited() {
 /// Both ends of each reserved block and the nearest public addresses.
 #[test]
 fn reserved_and_local_addresses_are_not_public() {
+    use std::net::Ipv4Addr;
     for reserved in [
         [[0, 0, 0, 0], [0, 255, 255, 255]],
         [[10, 0, 0, 0], [10, 255, 255, 255]],
