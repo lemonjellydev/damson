@@ -70,7 +70,7 @@ export component AddPage inherits Rectangle {
     Well { y: 48px; height: parent.height - 48px;
     Sheet {
         x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px;
-        most: 400px;
+        most: 620px;
         tall: all.preferred-height + 32px;
         all := VerticalLayout {
             y: 16px; height: self.preferred-height;
@@ -94,7 +94,7 @@ export component AddPage inherits Rectangle {
             if Invite.internet: Rectangle { height: 13px; Rectangle { y: 6px; height: 1px; background: Skin.line; } }
             Title { text: "Invite a friend"; }
             Paragraph {
-                text: Invite.capacity != "" ? Invite.capacity : "Send a code any way you like. It works once.";
+                text: Invite.capacity != "" ? Invite.capacity : "Share the code privately and stay online. It works once and expires in 15 minutes.";
                 color: Invite.capacity != "" ? Skin.problem : Skin.dim;
             }
             if Invite.code == "": HorizontalLayout {
@@ -154,7 +154,7 @@ export component RequestPage inherits Rectangle {
     Well { y: 48px; height: parent.height - 48px;
     Sheet {
         x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px;
-        most: 400px;
+        most: 620px;
         tall: all.preferred-height + 32px;
         all := VerticalLayout {
             y: 16px; height: self.preferred-height;
@@ -312,7 +312,7 @@ component Choice inherits VerticalLayout {
     in property <string> title;
     spacing: 7px;
     Title { text: root.title; }
-    HorizontalLayout { spacing: 8px; alignment: start; @children }
+    FlexboxLayout { spacing: 8px; @children }
 }
 
 component MyProfile inherits VerticalLayout {
@@ -381,7 +381,7 @@ component Appearance inherits VerticalLayout {
         }
     }
     Choice {
-        title: "Size of everything";
+        title: "Content size";
         for size in [100, 125, 150]: Thumb {
             label: size + "%"; on: Options.zoom == size; clicked => { Options.choose("zoom", size); }
             Label { width: 104px; height: 62px; horizontal-alignment: center; text: "Abc"; font-size: 15px * size / 100; }

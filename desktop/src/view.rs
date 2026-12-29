@@ -1229,8 +1229,7 @@ pub fn relays(relays: Relays) -> &'static str {
     match relays.last {
         None | Some(RelayStatus::Checking | RelayStatus::Ready) => "",
         Some(RelayStatus::Empty) => {
-            "Damson needs two relay servers to create an invitation. There aren't enough \
-             available right now. Try again later."
+            "Damson needs two relay servers to create a code. Too few are available. Try again later."
         }
         Some(RelayStatus::Unavailable) => {
             "Damson couldn't get the list of relay servers from GitHub. Check your Internet \

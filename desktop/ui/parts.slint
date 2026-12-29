@@ -1,5 +1,5 @@
 // Shared Slint controls for both desktop windows.
-import { Agents, Art, Menu, Question, Skin, Tip } from "shared.slint";
+import { Agents, Art, Frame, Menu, Question, Skin, Tip } from "shared.slint";
 
 export component Label inherits Text {
     // At 12 px the bold face loses the dot above a lowercase i.
@@ -48,27 +48,27 @@ export component FrameButton inherits Rectangle {
     in property <string> kind;
     in property <string> label;
     callback clicked();
-    width: 24px;
-    height: 20px;
-    border-radius: 2px;
+    width: 24 * Frame.unit;
+    height: 20 * Frame.unit;
+    border-radius: 2 * Frame.unit;
     background: area.pressed && area.has-hover ? #ffffff40 : area.has-hover ? #ffffff24 : transparent;
     accessible-role: button;
     accessible-label: root.label;
     accessible-action-default => { root.clicked(); }
     area := TouchArea { clicked => { root.clicked(); } }
-    if root.kind == "minimize": Rectangle { x: 8px; y: 12px; width: 8px; height: 2px; background: Skin.band-text; }
+    if root.kind == "minimize": Rectangle { x: 8 * Frame.unit; y: 12 * Frame.unit; width: 8 * Frame.unit; height: 2 * Frame.unit; background: Skin.band-text; }
     if root.kind == "maximize": Rectangle {
-        x: 8px; y: 5px; width: 9px; height: 9px;
-        border-width: 1px;
+        x: 8 * Frame.unit; y: 5 * Frame.unit; width: 9 * Frame.unit; height: 9 * Frame.unit;
+        border-width: Frame.unit;
         border-color: Skin.band-text;
-        Rectangle { y: 1px; height: 1px; background: Skin.band-text; }
+        Rectangle { y: Frame.unit; height: Frame.unit; background: Skin.band-text; }
     }
     if root.kind == "close": Path {
-        x: 8px; y: 5px; width: 9px; height: 9px;
+        x: 8 * Frame.unit; y: 5 * Frame.unit; width: 9 * Frame.unit; height: 9 * Frame.unit;
         viewbox-width: 9; viewbox-height: 9;
         commands: "M0.8 0.8L8.2 8.2M8.2 0.8L0.8 8.2";
         stroke: Skin.band-text;
-        stroke-width: 1.6px;
+        stroke-width: 1.6 * Frame.unit;
     }
 }
 
@@ -80,7 +80,7 @@ export component Band inherits Rectangle {
     callback minimize();
     callback maximize();
     callback shut();
-    height: 28px;
+    height: Frame.title;
     background: Skin.band;
     accessible-role: groupbox;
     accessible-label: root.title;
@@ -91,38 +91,38 @@ export component Band inherits Rectangle {
         double-clicked => { if root.can-maximize { root.maximize(); } }
     }
     if root.logo: Image {
-        x: 12px; y: 7px;
-        width: 16px;
-        height: 16px;
+        x: 12 * Frame.unit; y: 7 * Frame.unit;
+        width: 16 * Frame.unit;
+        height: 16 * Frame.unit;
         source: Art.logo(self.width, Art.scale);
         image-fit: fill;
         image-rendering: pixelated;
     }
     Label {
-        x: root.logo ? 34px : 12px; y: 2px;
-        width: (Agents.linked ? agents.x : root.width - 74px) - self.x - 6px;
-        height: 24px;
+        x: root.logo ? 34 * Frame.unit : 12 * Frame.unit; y: 2 * Frame.unit;
+        width: (Agents.linked ? agents.x : frame.x) - self.x - 6 * Frame.unit;
+        height: 24 * Frame.unit;
         text: root.title;
         color: Skin.band-text;
-        font-size: 13px;
+        font-size: 13 * Frame.unit;
         font-weight: 700;
         overflow: elide;
     }
     // Visible on every page as long as agents have access.
     agents := Rectangle {
         visible: Agents.linked;
-        x: frame.x - self.width - 6px; y: 5px;
-        width: access.preferred-width + 14px; height: 18px;
-        border-radius: 4px; border-width: 1px; border-color: Skin.band-text.transparentize(0.5);
+        x: frame.x - self.width - 6 * Frame.unit; y: 5 * Frame.unit;
+        width: access.preferred-width + 14 * Frame.unit; height: 18 * Frame.unit;
+        border-radius: 4 * Frame.unit; border-width: Frame.unit; border-color: Skin.band-text.transparentize(0.5);
         background: over.has-hover ? Skin.band-text.transparentize(0.8) : transparent;
         accessible-role: button;
         accessible-label: "Agent connected";
         accessible-enabled: Agents.linked;
         accessible-action-default => { over.clicked(); }
-        access := Label { width: parent.width; height: 17px; horizontal-alignment: center; text: root.width < 300px ? "Agent" : "Agent connected"; font-size: 11px; color: Skin.band-text; }
+        access := Label { width: parent.width; height: 17 * Frame.unit; horizontal-alignment: center; text: root.width < 300 * Frame.unit ? "Agent" : "Agent connected"; font-size: 11 * Frame.unit; color: Skin.band-text; }
         over := TouchArea {
             enabled: Agents.linked;
-            clicked => { Menu.show("agents", root.absolute-position.x + parent.x, root.absolute-position.y + 26px, ["Agent Access", "-", "Disconnect"], ""); }
+            clicked => { Menu.show("agents", root.absolute-position.x + parent.x, root.absolute-position.y + 26 * Frame.unit, ["Agent Access", "-", "Disconnect"], ""); }
         }
     }
     private property <int> times: Menu.times;
@@ -130,10 +130,10 @@ export component Band inherits Rectangle {
         if Menu.from == "agents" { if Menu.picked == "Disconnect" { Agents.disconnect(); } else { Agents.settings(); } }
     }
     frame := HorizontalLayout {
-        x: root.width - self.width - 6px;
-        y: 5px;
+        x: root.width - self.width - 6 * Frame.unit;
+        y: 5 * Frame.unit;
         width: self.preferred-width;
-        height: 20px;
+        height: 20 * Frame.unit;
         FrameButton { kind: "minimize"; label: "Minimize"; clicked => { root.minimize(); } }
         if root.can-maximize: FrameButton { kind: "maximize"; label: "Maximize"; clicked => { root.maximize(); } }
         FrameButton { kind: "close"; label: "Close"; clicked => { root.shut(); } }

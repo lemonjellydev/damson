@@ -21,7 +21,7 @@ use crate::runtime::{self, Handle};
 use crate::screens::View;
 use crate::talks::{Change, Compared, Finding, Inviting, Joining, Talks, too_long};
 use crate::view::TalkKey;
-use crate::windows::{Drag, Place, Which, center, show_scale};
+use crate::windows::{Drag, Place, Which, show_scale};
 use crate::{
     AgentChat, AgentRequest, Bell, Call, CallItem, ChatItem, ChatWindow, Invite, Line, Lookup,
     MainWindow, Menu, Mine, Options, Person, ProfileItem, Question, ScreenWindow, ShortcutItem,
@@ -181,7 +181,6 @@ pub struct App {
     pub looking: Option<(ChatId, Which)>,
     /// Pending confirmation bound to its originating window and operation.
     asked: Option<(Which, Pending)>,
-    find: String,
     /// Search generation used to discard superseded timer callbacks.
     typed: u64,
     /// Window with keyboard focus.
@@ -260,7 +259,6 @@ impl App {
             listed: None,
             looking: None,
             asked: None,
-            find: String::new(),
             typed: 0,
             focused: None,
             counting: false,
@@ -902,7 +900,7 @@ impl App {
     }
 
     pub fn search(&mut self, find: &str) {
-        self.find = find.into();
+        self.main.set_query(find.into());
         self.main.set_searching(!find.trim().is_empty());
         self.show_list();
     }
@@ -915,7 +913,7 @@ impl App {
     pub fn show_list(&self) {
         let order = self.main.get_order();
         self.list
-            .set_vec(view::list(&self.talks, &self.find, &order));
+            .set_vec(view::list(&self.talks, &self.main.get_query(), &order));
         self.show_selected();
     }
 
@@ -2155,7 +2153,6 @@ impl App {
         }
     }
 
-    /// Avoid relayout on unrelated updates because scaling can reposition both windows.
     fn show_look(&mut self) {
         let look = self.talks.look.now;
         for skin in [
@@ -2178,11 +2175,8 @@ impl App {
             for options in self.options() {
                 options.set_zoom(zoom);
             }
+            Options::get(&self.screen_window).set_zoom(zoom);
             show_scale(self);
-            // Restore the profile's saved scale after the initial window placement.
-            if self.talks.me.opened.is_none() {
-                center(self);
-            }
         }
         if Talk::get(&self.main).get_compact() != look.compact {
             self.show_talk();

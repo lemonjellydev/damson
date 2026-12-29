@@ -404,6 +404,12 @@ export global About {
     in property <[string]> others;
 }
 
+// Frame dimensions follow display scaling even when the content is zoomed.
+export global Frame {
+    out property <length> unit: 100px / Options.zoom;
+    out property <length> title: 28 * unit;
+}
+
 // Appearance settings for the active profile.
 export global Options {
     // 1 for the side list, 2 for the shelf on top

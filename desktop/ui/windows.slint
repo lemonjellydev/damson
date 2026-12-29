@@ -2,7 +2,7 @@
 // Both windows consume the same chat and call models.
 import "../fonts/Scada-Regular.ttf";
 import "../fonts/Scada-Bold.ttf";
-import { About, AgentChat, AgentRequest, Agents, Art, Bell, Call, CallItem, ChatItem, Clip, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, ShortcutItem, Shortcuts, Skin, Start, Talk, Tip, UnfinishedItem } from "shared.slint";
+import { About, AgentChat, AgentRequest, Agents, Art, Bell, Call, CallItem, ChatItem, Clip, Frame, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, ShortcutItem, Shortcuts, Skin, Start, Talk, Tip, UnfinishedItem } from "shared.slint";
 import { Band, Field, GlyphButton, Label, MenuLayer, Portrait, ThinBar } from "parts.slint";
 import { BellButton, BellLayer } from "bell.slint";
 import { EndButtons, IncomingCall, ScreenView, SoundButtons } from "call.slint";
@@ -133,6 +133,7 @@ component Me inherits Rectangle {
 }
 
 component Finder inherits HorizontalLayout {
+    in-out property <string> query <=> field.text;
     in property <string> order;
     in property <[string]> orders;
     callback search(string);
@@ -262,15 +263,22 @@ export component MainWindow inherits Window {
     in property <string> order;
     in property <[string]> orders;
     in property <bool> searching;
+    // A replacement search field keeps the query across layout changes.
+    in-out property <string> query;
     // The search field is visible.
     out property <bool> can-find: root.layout == 2 || (!root.narrow && !root.parts);
-    changed can-find => { if !root.can-find { Shortcuts.finding = false; } }
+    changed can-find => {
+        if !root.can-find {
+            Shortcuts.finding = false;
+            if root.query != "" { root.search(""); }
+        }
+    }
     // Keep input disabled while the worker saves state and disconnects.
     in property <bool> closing;
     callback add();
     callback settings();
     // Extent retained by the contact list after detaching the conversation, including the frame.
-    out property <length> keep: root.layout == 2 ? 133px + root.call : root.wide;
+    out property <length> keep: root.layout == 2 ? Frame.unit + Frame.title + 104px + root.call : root.wide;
     out property <length> call: Call.panel && root.joined ? 0px : root.strip;
     private property <length> strip: Call.now.length == 0 || Call.asks ? 0px : !root.narrow || root.layout == 2 ? 48px : Call.now[0].stage == "on" ? 108px : 80px;
     private property <length> block: root.width < 600px ? 190px : 250px;
@@ -285,7 +293,7 @@ export component MainWindow inherits Window {
     private property <bool> joined: Talk.joined;
     private property <bool> narrow: root.joined && root.width < 560px;
     private property <length> wide: 246px;
-    private property <length> side: !root.joined ? root.width - 2px : root.narrow ? 60px : root.wide - 1px;
+    private property <length> side: !root.joined ? root.width - 2 * Frame.unit : root.narrow ? 60px : root.wide - 1px;
     // Settings navigation replaces the contact list while settings are open.
     private property <bool> parts: root.joined && Talk.page == "settings";
     callback pick(string);
@@ -299,7 +307,7 @@ export component MainWindow inherits Window {
     // Include the profile name to distinguish running instances in the taskbar.
     title: Mine.name == "" ? "Damson" : Mine.name + " - Damson";
     no-frame: true;
-    resize-border-width: 5px;
+    resize-border-width: 5 * Frame.unit;
     background: Skin.edge;
     preferred-width: 860px;
     preferred-height: 620px;
@@ -307,15 +315,15 @@ export component MainWindow inherits Window {
     // at the minimum size of `ChatWindow`. Smaller pages hide their buttons.
     min-width: !root.joined ? 220px : root.layout == 2 ? 280px : 340px;
     // Reserve the strip during the whole call so another chat can't resize the window.
-    min-height: (!root.joined ? 134px : root.layout == 2 ? 344px : 240px) + root.strip;
+    min-height: Frame.title + 2 * Frame.unit + (!root.joined ? 104px : root.layout == 2 ? 314px : 210px) + root.strip;
     default-font-family: "Scada";
     default-font-size: 12px;
 
     Rectangle {
         background: Skin.side;
-        x: 1px; y: 1px;
-        width: root.width - 2px;
-        height: root.height - 2px;
+        x: Frame.unit; y: Frame.unit;
+        width: root.width - 2 * Frame.unit;
+        height: root.height - 2 * Frame.unit;
 
         Band {
             x: 0px; y: 0px;
@@ -328,18 +336,18 @@ export component MainWindow inherits Window {
             shut => { root.shut(); }
         }
 
-        if !Start.open && root.joined && root.layout == 1: Rectangle { x: root.side; y: 28px; width: 1px; height: parent.height - 28px; background: Skin.line; }
-        if !Start.open && root.joined && root.layout == 2: Rectangle { y: 131px + root.call; height: 1px; background: Skin.line; }
+        if !Start.open && root.joined && root.layout == 1: Rectangle { x: root.side; y: Frame.title; width: 1px; height: parent.height - Frame.title; background: Skin.line; }
+        if !Start.open && root.joined && root.layout == 2: Rectangle { y: Frame.title + 103px + root.call; height: 1px; background: Skin.line; }
         if !Start.open: keys := FocusScope {
-            x: 0px; y: 28px;
+            x: 0px; y: Frame.title;
             width: root.layout == 2 ? parent.width : root.side;
-            height: root.layout == 2 ? 104px + root.call : parent.height - 28px;
+            height: root.layout == 2 ? 104px + root.call : parent.height - Frame.title;
             key-pressed(event) => {
                 if event.text == Key.UpArrow || event.text == Key.LeftArrow { root.step(-1); return accept; }
                 if event.text == Key.DownArrow || event.text == Key.RightArrow { root.step(1); return accept; }
                 reject
             }
-            if root.layout == 1 && !root.narrow && !root.parts: Finder { x: 7px; y: 9px; width: parent.width - 13px; order: root.order; orders: root.orders; search(text) => { root.search(text); } add => { root.add(); } }
+            if root.layout == 1 && !root.narrow && !root.parts: Finder { x: 7px; y: 9px; width: parent.width - 13px; query <=> root.query; order: root.order; orders: root.orders; search(text) => { root.search(text); } add => { root.add(); } }
             if root.layout == 1 && root.narrow && !root.parts: GlyphButton { x: 16px; y: 9px; glyph: "add"; label: "Add Friend"; on: Talk.page == "add"; clicked => { root.add(); } }
             if root.layout == 1 && root.parts: Parts {
                 x: 0px; y: 4px; width: parent.width + 1px; height: parent.height - self.y - me.height - root.call;
@@ -369,21 +377,22 @@ export component MainWindow inherits Window {
                 chats: root.chats; selected: root.selected; searching: root.searching;
                 pick(id) => { keys.focus(); root.pick(id); }
             }
-            if root.layout == 2: Finder { x: parent.width - self.width - 6px; y: 60px; width: root.block; order: root.order; orders: root.orders; search(text) => { root.search(text); } add => { root.add(); } }
+            if root.layout == 2: Finder { x: parent.width - self.width - 6px; y: 60px; width: root.block; query <=> root.query; order: root.order; orders: root.orders; search(text) => { root.search(text); } add => { root.add(); } }
         }
 
         if !Start.open && root.joined: Pane {
             x: root.layout == 2 ? 0px : root.side + 1px;
-            y: root.layout == 2 ? 132px + root.call : 28px;
+            y: Frame.title + (root.layout == 2 ? 104px + root.call : 0px);
             width: parent.width - self.x;
             height: parent.height - self.y;
         }
-        if Start.open: StartPage { x: 0px; y: 28px; height: parent.height - 28px; }
+        if Start.open: StartPage { x: 0px; y: Frame.title; height: parent.height - Frame.title; }
     }
+    private property <length> popup-top: Frame.title + (!root.joined ? 6px : root.layout == 2 ? 160px : 56px);
     PersonLayer { }
     BellLayer { }
-    AgentPanel { alone: !root.joined; top: !root.joined ? 34px : root.layout == 2 ? 188px : 84px; }
-    IncomingCall { alone: !root.joined; top: !root.joined ? 34px : root.layout == 2 ? 188px : 84px; }
+    AgentPanel { alone: !root.joined; top: root.popup-top; }
+    IncomingCall { alone: !root.joined; top: root.popup-top; }
     MenuLayer { }
     // Prevent new commands during shutdown.
     if root.closing: TouchArea {
@@ -405,20 +414,20 @@ export component ChatWindow inherits Window {
 
     title: Talk.title;
     no-frame: true;
-    resize-border-width: 5px;
+    resize-border-width: 5 * Frame.unit;
     background: Skin.edge;
     preferred-width: 614px;
     preferred-height: 620px;
     min-width: 280px;
-    min-height: 240px;
+    min-height: Frame.title + 2 * Frame.unit + 210px;
     default-font-family: "Scada";
     default-font-size: 12px;
 
     Rectangle {
         background: Skin.side;
-        x: 1px; y: 1px;
-        width: root.width - 2px;
-        height: root.height - 2px;
+        x: Frame.unit; y: Frame.unit;
+        width: root.width - 2 * Frame.unit;
+        height: root.height - 2 * Frame.unit;
         Band {
             x: 0px; y: 0px;
             title: "Damson";
@@ -429,14 +438,14 @@ export component ChatWindow inherits Window {
             shut => { root.shut(); }
         }
         Pane {
-            x: 0px; y: 28px;
+            x: 0px; y: Frame.title;
             width: parent.width;
-            height: parent.height - 28px;
+            height: parent.height - Frame.title;
         }
     }
     PersonLayer { }
-    AgentPanel { top: 84px; }
-    IncomingCall { top: 84px; }
+    AgentPanel { top: Frame.title + 56px; }
+    IncomingCall { top: Frame.title + 56px; }
     MenuLayer { }
 }
 
@@ -447,16 +456,16 @@ export component ScreenWindow inherits Window {
     callback maximize();
     callback shut();
     private property <bool> full: Call.view == "full";
-    private property <length> rim: root.full ? 0px : 1px;
+    private property <length> rim: root.full ? 0px : Frame.unit;
 
     title: Call.now.length > 0 ? "Screen of " + Call.now[0].name : "Damson";
     no-frame: true;
-    resize-border-width: root.full ? 0px : 5px;
+    resize-border-width: root.full ? 0px : 5 * Frame.unit;
     background: Skin.edge;
     preferred-width: 642px;
     preferred-height: 389px;
     min-width: 280px;
-    min-height: 190px;
+    min-height: Frame.title + 2 * Frame.unit + 160px;
     default-font-family: "Scada";
     default-font-size: 12px;
 
@@ -475,7 +484,7 @@ export component ScreenWindow inherits Window {
             shut => { root.shut(); }
         }
         for call in Call.now: Rectangle {
-            y: root.full ? 0px : 28px;
+            y: root.full ? 0px : Frame.title;
             height: parent.height - self.y;
             if call.offer == "watching": ScreenView { call: call; }
         }

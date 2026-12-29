@@ -183,3 +183,166 @@ fn the_license_buttons_are_reachable_at_minimum_height() {
         main.hide().unwrap();
     }
 }
+
+fn draw(window: &slint::Window) {
+    update_timers_and_animations();
+    window.take_snapshot().unwrap();
+}
+
+fn click(window: &slint::Window, position: LogicalPosition) {
+    let button = slint::platform::PointerEventButton::Left;
+    window.dispatch_event(WindowEvent::PointerPressed { position, button });
+    window.dispatch_event(WindowEvent::PointerReleased { position, button });
+}
+
+#[test]
+fn content_zoom_preserves_frame_bounds_and_close_target() {
+    use crate::{MainWindow, Options, ScreenWindow};
+    use std::cell::Cell;
+
+    slint::platform::set_platform(Box::new(Offscreen)).unwrap();
+    let main = MainWindow::new().unwrap();
+    let chat = ChatWindow::new().unwrap();
+    let screen = ScreenWindow::new().unwrap();
+    let closed = Rc::new(Cell::new(0));
+    let count = || {
+        let closed = Rc::clone(&closed);
+        move || closed.set(closed.get() + 1)
+    };
+    main.on_shut(count());
+    chat.on_shut(count());
+    screen.on_shut(count());
+    for (window, options) in [
+        (main.window(), Options::get(&main)),
+        (chat.window(), Options::get(&chat)),
+        (screen.window(), Options::get(&screen)),
+    ] {
+        for display in [1.0, 2.0] {
+            let size = slint::PhysicalSize::new((860.0 * display) as u32, (620.0 * display) as u32);
+            window.set_size(size);
+            for percent in [100, 125, 150, 100] {
+                options.set_zoom(percent);
+                let zoom = percent as f32 / 100.0;
+                crate::windows::apply_scale(window, display * zoom);
+                update_timers_and_animations();
+                let pixels = window.take_snapshot().unwrap();
+                assert_eq!(window.size(), size);
+                assert_eq!(window.scale_factor(), display * zoom);
+                // The first row below the title bar stays at the same display coordinate.
+                let at = |y: u32| pixels.as_slice()[(y * size.width + size.width / 2) as usize];
+                let end = (29.0 * display) as u32;
+                assert_eq!(at(end - 1), at(end / 2));
+                assert_ne!(at(end), at(end / 2));
+                let before = closed.get();
+                click(window, LogicalPosition::new(841.0 / zoom, 15.0 / zoom));
+                assert_eq!(closed.get(), before + 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn largest_zoom_is_selectable_in_both_minimum_layouts() {
+    use crate::{MainWindow, Options, Start};
+    use std::cell::Cell;
+
+    slint::platform::set_platform(Box::new(Offscreen)).unwrap();
+    for (layout, width, height) in [(1, 340.0, 240.0), (2, 280.0, 344.0)] {
+        let main = MainWindow::new().unwrap();
+        main.set_layout(layout);
+        Start::get(&main).set_open(false);
+        Talk::get(&main).set_page("settings".into());
+        Talk::get(&main).set_joined(true);
+        let options = Options::get(&main);
+        options.set_layout(layout);
+        options.set_part(1);
+        let chosen = Rc::new(Cell::new(None));
+        let result = Rc::clone(&chosen);
+        options.on_choose(move |what, value| {
+            assert_eq!(what, "zoom");
+            result.set(Some(value));
+        });
+        let window = main.window();
+        window.set_size(LogicalSize::new(width, height));
+        main.show().unwrap();
+        draw(window);
+        let position = LogicalPosition::new(130.0, height - 60.0);
+        window.dispatch_event(WindowEvent::PointerScrolled {
+            position,
+            delta_x: 0.0,
+            delta_y: -1800.0,
+        });
+        draw(window);
+        click(window, position);
+        assert_eq!(chosen.get(), Some(150), "layout {layout}");
+        main.hide().unwrap();
+    }
+}
+
+#[test]
+fn hiding_the_chat_filter_clears_the_search() {
+    use crate::{MainWindow, Start};
+    use std::cell::Cell;
+
+    slint::platform::set_platform(Box::new(Offscreen)).unwrap();
+    for settings in [false, true] {
+        let main = MainWindow::new().unwrap();
+        main.set_layout(1);
+        let talk = Talk::get(&main);
+        talk.set_joined(true);
+        talk.set_page("talk".into());
+        Start::get(&main).set_open(false);
+        let window = main.window();
+        window.set_size(LogicalSize::new(860., 620.));
+        main.show().unwrap();
+        let cleared = Rc::new(Cell::new(false));
+        let result = Rc::clone(&cleared);
+        main.on_search(move |query| result.set(query.is_empty()));
+        main.set_query("name".into());
+        draw(window);
+        assert!(!cleared.get());
+        if settings {
+            talk.set_page("settings".into());
+        } else {
+            window.set_size(LogicalSize::new(420., 334.));
+        }
+        draw(window);
+        draw(window);
+        assert!(cleared.get());
+        main.hide().unwrap();
+    }
+}
+
+#[test]
+fn the_relay_notice_fits_above_retry_in_the_default_window() {
+    use crate::{Invite, MainWindow, Mine, Start, link::RelayStatus, talks::Relays};
+    use std::cell::Cell;
+
+    slint::platform::set_platform(Box::new(Offscreen)).unwrap();
+    let main = MainWindow::new().unwrap();
+    main.set_layout(1);
+    Start::get(&main).set_open(false);
+    Talk::get(&main).set_joined(true);
+    Talk::get(&main).set_page("add".into());
+    Mine::get(&main).set_standing("Online".into());
+    let invite = Invite::get(&main);
+    invite.set_internet(true);
+    invite.set_relays(
+        view::relays(Relays {
+            last: Some(RelayStatus::Empty),
+            checking: false,
+        })
+        .into(),
+    );
+    let retried = Rc::new(Cell::new(false));
+    let result = Rc::clone(&retried);
+    invite.on_refresh_relays(move || result.set(true));
+    let window = main.window();
+    window.set_size(LogicalSize::new(860., 620.));
+    main.show().unwrap();
+    draw(window);
+    // Hit the center of Try Again after one line of notice text.
+    click(window, LogicalPosition::new(300., 130.));
+    assert!(retried.get());
+    main.hide().unwrap();
+}

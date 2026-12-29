@@ -1,6 +1,5 @@
 //! Coordinates native window placement, focus and pointer capture while the chat
 //! detaches or docks. The `dock` module computes geometry in physical pixels.
-//! back beside the list and joins again.
 
 use crate::app::{App, ask_app, later, soon, with_app};
 use crate::dock::{self, Rect, Side};
@@ -269,7 +268,6 @@ impl App {
             place(window, at);
             let _ = self.screen_window.show();
             show_scale(self);
-            // Scaling keeps the logical size, but `at` is already final.
             let window = self.screen_window.window();
             place(window, at);
             window.set_minimized(false);
@@ -553,21 +551,7 @@ pub fn show_scale(app: &mut App) {
         let Some(display) = forced.or(real) else {
             continue;
         };
-        let (before, wanted) = (window.scale_factor(), display * zoom);
-        if (before - wanted).abs() > 0.001 {
-            let size = window.size();
-            let grown = |v: u32| (v as f32 * wanted / before).round() as u32;
-            window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
-                scale_factor: wanted,
-            });
-            if which == Which::Screen && matches!(app.viewer, View::Full { .. }) {
-                // The window keeps covering the display and only its contents scale.
-                let size = size.to_logical(wanted);
-                window.dispatch_event(slint::platform::WindowEvent::Resized { size });
-            } else {
-                window.set_size(PhysicalSize::new(grown(size.width), grown(size.height)));
-            }
-        }
+        apply_scale(window, display * zoom);
     }
     Art::get(&app.main).set_scale(app.main.window().scale_factor());
     Art::get(&app.chat).set_scale(app.chat.window().scale_factor());
@@ -582,4 +566,16 @@ pub fn center(app: &App) {
         whole.y = screen.y + (screen.h - whole.h) / 2;
     }
     place(app.main.window(), whole);
+}
+
+/// Reflow the content inside the current physical bounds, including on a display change.
+pub(crate) fn apply_scale(window: &slint::Window, wanted: f32) {
+    if (window.scale_factor() - wanted).abs() <= 0.001 {
+        return;
+    }
+    let size = window.size().to_logical(wanted);
+    window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
+        scale_factor: wanted,
+    });
+    window.dispatch_event(slint::platform::WindowEvent::Resized { size });
 }
