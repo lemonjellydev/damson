@@ -22,7 +22,7 @@ use tokio::{
     time::timeout,
 };
 
-const ALPN: &[u8] = b"damson-relay/1";
+pub(super) const ALPN: &[u8] = b"damson-relay/1";
 const DIRECT_DRAIN: Duration = Duration::from_secs(6);
 const WINDOW: u32 = 262144;
 
@@ -37,7 +37,26 @@ const _: () = {
     assert!(2 * CONNECTION_PING_MS < PATH_IDLE_MS);
 };
 
-struct Only(Option<EndpointAddr>);
+#[derive(Default)]
+struct Only {
+    primary: Option<EndpointAddr>,
+    backup: Option<EndpointAddr>,
+}
+
+impl Only {
+    fn new(url: &RelayUrl, id: Option<EndpointId>, path: Option<&Path>) -> Self {
+        Self {
+            primary: id.map(|id| primary_destination(url, id, path)),
+            backup: id.and_then(|id| path.map(|p| destination(url, id, Some(p)))),
+        }
+    }
+
+    fn allows(&self, to: &EndpointAddr, alpn: &[u8]) -> bool {
+        (alpn == ALPN && self.primary.as_ref() == Some(to))
+            || (alpn == backup::ALPN && self.backup.as_ref() == Some(to))
+    }
+}
+
 impl std::fmt::Debug for Only {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.write_str("approved relay")
@@ -50,7 +69,7 @@ impl iroh::endpoint::EndpointHooks for Only {
         alpn: &'a [u8],
     ) -> iroh::endpoint::BeforeConnectOutcome {
         use iroh::endpoint::BeforeConnectOutcome as Action;
-        if self.0.as_ref() == Some(to) && [ALPN, backup::ALPN].contains(&alpn) {
+        if self.allows(to, alpn) {
             Action::Accept
         } else {
             Action::Reject
@@ -133,6 +152,33 @@ async fn serve(ep: Endpoint, queue: mpsc::Sender<Incoming>) {
     }
 }
 
+const REBIND: Duration = Duration::from_millis(250);
+const REBIND_PAUSE: Duration = Duration::from_millis(5);
+
+// Closing an endpoint aborts tasks that share its UDP socket without waiting
+// for them, so the port can stay in use briefly after shutdown. The observed
+// mapping belongs to this port. Wait for it instead of binding another one.
+// The caller bounds the entire observation.
+pub(super) async fn rebind(
+    at: std::net::SocketAddrV4,
+    active: &impl Fn() -> bool,
+) -> io::Result<tokio::net::UdpSocket> {
+    let limit = tokio::time::Instant::now() + REBIND;
+    loop {
+        if !active() {
+            return Err(stopped());
+        }
+        match tokio::net::UdpSocket::bind(at).await {
+            Err(e)
+                if e.kind() == io::ErrorKind::AddrInUse && tokio::time::Instant::now() < limit =>
+            {
+                tokio::time::sleep(REBIND_PAUSE).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Managed(Arc<Guard>);
 
@@ -200,7 +246,7 @@ impl Pool {
             .net_report_config(iroh::NetReportConfig::minimal())
             .dns_resolver(super::names::fixed(host, ip))
             .relay_mode(RelayMode::custom([url.clone()]))
-            .hooks(Only(None))
+            .hooks(Only::default())
             .bind()
             .await
             .map_err(|_| io::ErrorKind::AddrNotAvailable)?;
@@ -231,7 +277,7 @@ impl Pool {
         if !closing.await.map_err(|_| stopped())? {
             return Err(stopped());
         }
-        let socket = tokio::net::UdpSocket::bind(*bound).await?;
+        let socket = rebind(*bound, &active).await?;
         super::direct::Candidate::new(socket, observed, route)
     }
 
@@ -299,9 +345,9 @@ impl Pool {
         } else {
             (builder.transport_config(quic.build()), None)
         };
-        let approved = to.map(|id| destination(url, id, path.as_ref()));
+        let approved = Only::new(url, to, path.as_ref());
         let ep = builder
-            .hooks(Only(approved))
+            .hooks(approved)
             .bind()
             .await
             .map_err(|_| io::ErrorKind::AddrNotAvailable)?;
@@ -316,6 +362,17 @@ impl Pool {
         }));
         owner.validate(url)?;
         Ok((owner, rx))
+    }
+}
+
+// A relay that wins the first QUIC exchange can leave the connection
+// without a custom path. Add the approved relay after the direct handshake.
+fn primary_destination(url: &RelayUrl, id: EndpointId, path: Option<&Path>) -> EndpointAddr {
+    match path {
+        Some(p) => {
+            EndpointAddr::new(id).with_addrs([iroh::TransportAddr::Custom(p.direct.peer.clone())])
+        }
+        None => destination(url, id, None),
     }
 }
 
@@ -459,7 +516,7 @@ impl Managed {
         let c = self
             .0
             .ep
-            .connect(destination(url, id, self.path()), ALPN)
+            .connect(primary_destination(url, id, self.path()), ALPN)
             .await
             .map_err(|_| reset())?;
         if c.remote_id() != id {
@@ -477,6 +534,13 @@ impl Managed {
             return Err(denied());
         }
         self.check_paths(&c)?;
+        if let Some(path) = self.path() {
+            // Only the client can add the relay path to this connection.
+            path.direct
+                .session
+                .set(c.weak_handle())
+                .map_err(|_| denied())?;
+        }
         Ok(Tunnel::new(self.clone(), route, c, tx, rx, None))
     }
 }

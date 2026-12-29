@@ -50,7 +50,6 @@ fn bounded<T>(
     })
 }
 impl Tunnel {
-    #[cfg(test)]
     pub(super) async fn request_backup(&self, url: &iroh::RelayUrl) -> bool {
         self.owner.request_backup(&self.connection, url).await
     }
@@ -61,32 +60,28 @@ impl Tunnel {
     ) {
         self.owner.keep_backup(&self.connection, relay, requests);
     }
-    // The relay can win the initial race. Retain the original session unless
-    // this connection can send directly and already has a relay for recovery.
+    // The enclosing direct attempt bounds setup on both peers. Keep the
+    // original session until the direct path and its backup are both open.
     pub(super) async fn wait_for_paths(&self) -> io::Result<()> {
         let path = self.owner.path().ok_or_else(super::denied)?;
         let direct = iroh::TransportAddr::Custom(path.direct.peer.clone());
-        timeout(Duration::from_millis(650), async {
-            loop {
-                self.check(Ok(()))?;
-                if self.connection.close_reason().is_some() {
-                    return Err(reset());
-                }
-                let ready = {
-                    let paths = self.connection.paths();
-                    paths.iter().any(|p| p.is_relay())
-                        && paths
-                            .iter()
-                            .any(|p| p.is_selected() && p.remote_addr() == &direct)
-                };
-                if ready {
-                    return Ok(());
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+        loop {
+            self.check(Ok(()))?;
+            if self.connection.close_reason().is_some() {
+                return Err(reset());
             }
-        })
-        .await
-        .map_err(|_| expired())?
+            let ready = {
+                let paths = self.connection.paths();
+                paths.iter().any(|p| p.is_relay())
+                    && paths
+                        .iter()
+                        .any(|p| p.is_selected() && p.remote_addr() == &direct)
+            };
+            if ready {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
     fn check<T>(&self, r: io::Result<T>) -> io::Result<T> {
         if self.cancelled.load(SeqCst) {

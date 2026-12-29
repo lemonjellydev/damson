@@ -13,7 +13,7 @@ use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, ready};
-use tokio::{io::ReadBuf, net::UdpSocket};
+use tokio::{io::ReadBuf, net::UdpSocket, sync::Notify};
 
 use super::{Connector, Tunnel, backup, denied, reset, stopped, until};
 use damson_transport::{Rendezvous, Role, pairing::RelayRoute};
@@ -302,6 +302,20 @@ pub struct Candidate {
     route: Route,
     socket: Arc<Mutex<Option<UdpSocket>>>,
     observed: SocketAddrV4,
+    interrupted: Arc<Notify>,
+}
+
+// Only one stage is pending at a time. notify_one stores a permit if a
+// contact is withdrawn between the UDP proof and the QUIC handshake.
+async fn while_candidate_active<T>(
+    interrupted: &Notify,
+    work: impl Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    tokio::select! {
+        biased;
+        _ = interrupted.notified() => Err(stopped()),
+        result = work => result,
+    }
 }
 
 impl Candidate {
@@ -321,6 +335,7 @@ impl Candidate {
             socket: Arc::new(Mutex::new(Some(socket))),
             route,
             observed,
+            interrupted: Arc::default(),
         })
     }
 
@@ -328,10 +343,12 @@ impl Candidate {
     /// The handle also closes the path after a successful connection.
     pub fn interrupt(&self) -> impl FnOnce() + Send + 'static {
         let handle = Arc::downgrade(&self.socket);
+        let interrupted = self.interrupted.clone();
         move || {
             if let Some(socket) = handle.upgrade() {
                 socket.lock().unwrap_or_else(|e| e.into_inner()).take();
             }
+            interrupted.notify_one();
         }
     }
 
@@ -429,6 +446,11 @@ fn decode(data: [u8; 38]) -> Option<(SocketAddrV4, EndpointId)> {
     ))
 }
 
+// Limit the initial exchange even when the relay is also unresponsive.
+// A verified direct stream can wait longer for its backup to open.
+const DIRECT_EXCHANGE: Duration = Duration::from_secs(3);
+const PATH_SETUP: Duration = Duration::from_secs(6);
+
 impl Connector {
     /// Called only after mutual approval on a blocking worker.
     /// Policy must authorize exactly one destination independently of the
@@ -475,7 +497,7 @@ impl Connector {
         let got = runtime
             .block_on(self.pool.pending(until(
                 end.min(Instant::now() + Duration::from_secs(1)),
-                local.challenge(addr, token),
+                while_candidate_active(&local.interrupted, local.challenge(addr, token)),
             )))
             .ok();
         if !control.verify_path(token, got)? {
@@ -490,15 +512,12 @@ impl Connector {
             ),
             peer: id,
         };
-        // A missing second endpoint should not consume the full friendship
-        // deadline. Both sides can keep using the original relay stream.
-        let end = end.min(Instant::now() + Duration::from_secs(3));
-        Ok(runtime
-            .block_on(
-                self.pool
-                    .pending(until(end, self.connect_path(key, path, number, role))),
-            )
-            .ok())
+        let end = end.min(Instant::now() + PATH_SETUP);
+        let setup = while_candidate_active(
+            &local.interrupted,
+            self.connect_path(key, path, number, role),
+        );
+        Ok(runtime.block_on(self.pool.pending(until(end, setup))).ok())
     }
 
     async fn connect_path(
@@ -508,39 +527,42 @@ impl Connector {
         number: u8,
         role: Role,
     ) -> io::Result<Tunnel> {
+        let exchange_end = Instant::now() + DIRECT_EXCHANGE;
         let id = path.peer;
         let destination = self.operators.get(&number).ok_or_else(denied)?;
         let slot = self.pool.path_slot()?;
         let client = matches!(role, Role::Client);
-        let (owner, mut incoming) = self
-            .pool
-            .bind_routed(slot, destination, client.then_some(id), Some((key, path)))
-            .await?;
-        owner.ready(destination).await?;
-        let tunnel = if client {
-            owner
-                .dial(
-                    destination,
-                    id,
-                    RelayRoute {
-                        number,
-                        endpoint: *id.as_bytes(),
-                    },
-                )
-                .await
+        let bind =
+            self.pool
+                .bind_routed(slot, destination, client.then_some(id), Some((key, path)));
+        let (owner, mut incoming) = until(exchange_end, bind).await?;
+        let route = RelayRoute {
+            number,
+            endpoint: if client { *id.as_bytes() } else { owner.id() },
+        };
+        // Register with the relay while the proved socket starts QUIC.
+        let open = async {
+            if client {
+                owner.dial(destination, id, route).await
+            } else {
+                let next = incoming.recv().await.ok_or_else(stopped)?;
+                owner.accept(next, route).await
+            }
+        };
+        // Answer backup requests only after registration. Otherwise the
+        // relay can drop the client's first packets to this endpoint.
+        let ((), tunnel) = tokio::try_join!(owner.ready(destination), until(exchange_end, open))?;
+        if client {
+            if !tunnel.request_backup(destination).await {
+                return Err(stopped());
+            }
+            tunnel.wait_for_paths().await?;
         } else {
-            let next = incoming.recv().await.ok_or_else(stopped)?;
-            owner
-                .accept(
-                    next,
-                    RelayRoute {
-                        number,
-                        endpoint: owner.id(),
-                    },
-                )
-                .await
-        }?;
-        tunnel.wait_for_paths().await?;
+            tokio::select! {
+                result = tunnel.wait_for_paths() => result?,
+                () = backup::answer(&mut incoming, id) => return Err(stopped()),
+            }
+        }
         let relay = owner.end_relay_reports().await?;
         tunnel.keep_backup(relay, incoming);
         Ok(tunnel)
@@ -606,6 +628,17 @@ mod tests {
                 .bind_routed(sx, &url, Some(iy), Some((kx, px)))
                 .await?;
             let (cy, mut ry) = b.pool.bind_routed(sy, &url, None, Some((ky, py))).await?;
+            // The primary handshake must start on the proved socket. Only
+            // the backup protocol can request the additional relay path.
+            let both = super::super::endpoint::destination(&url, iy, cx.path());
+            let rejected = cx
+                .endpoint()
+                .connect_with_opts(both, super::super::endpoint::ALPN, Default::default())
+                .await;
+            assert!(matches!(
+                rejected,
+                Err(iroh::endpoint::ConnectWithOptsError::LocallyRejected { .. })
+            ));
             let route = RelayRoute {
                 number: 1,
                 endpoint: *iy.as_bytes(),
@@ -613,6 +646,14 @@ mod tests {
             let (client, server) = tokio::try_join!(cx.dial(&url, iy, route), async {
                 cy.accept(ry.recv().await.ok_or_else(stopped)?, route).await
             })?;
+            // The caller owns the setup deadline. A direct stream alone is
+            // insufficient, and a late relay can still become available.
+            let wait =
+                tokio::time::timeout(Duration::from_millis(850), client.wait_for_paths()).await;
+            assert!(
+                wait.is_err(),
+                "path wait finished before the caller's deadline"
+            );
             let relay = cx.end_relay_reports().await?;
             client.keep_backup(relay.clone(), rx);
             server.keep_backup(relay, ry);
@@ -629,6 +670,80 @@ mod tests {
         rt.block_on(async { tokio::try_join!(a.close(end), b.close(end)) })?;
         assert!(Instant::now() < end);
         Ok(())
+    }
+
+    #[test]
+    fn a_silent_peer_does_not_consume_the_backup_window() -> io::Result<()> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let relay = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let at = SocketAddrV4::new(Ipv4Addr::LOCALHOST, relay.local_addr()?.port());
+        let url = format!("http://{at}/").parse().unwrap();
+        let connector = Connector::with_path_slots(rt.handle().clone(), 1, 1, [(1, url)])?;
+        rt.block_on(async {
+            let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let SocketAddr::V4(to) = silent.local_addr()? else {
+                unreachable!()
+            };
+            let socket = Arc::new(Mutex::new(Some(client)));
+            let path = Path {
+                direct: Direct::new(socket, to, Route::new(at)?, true),
+                peer: SecretKey::generate().public(),
+            };
+            let pending = connector.connect_path(SecretKey::generate(), path, 1, Role::Client);
+            let result = tokio::time::timeout(Duration::from_secs(5), pending).await;
+            assert!(matches!(result, Ok(Err(e)) if e.kind() == io::ErrorKind::TimedOut));
+            let packet =
+                tokio::time::timeout(Duration::from_secs(1), silent.recv_from(&mut [0; 1200]))
+                    .await;
+            assert!(matches!(packet, Ok(Ok((1.., _)))));
+            connector
+                .close(Instant::now() + Duration::from_secs(8))
+                .await
+        })
+    }
+
+    #[test]
+    fn retiring_a_candidate_interrupts_setup_before_or_during_a_wait() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let SocketAddr::V4(here) = socket.local_addr().unwrap() else {
+                unreachable!()
+            };
+            let candidate = Candidate::new(socket, here, Route::new(here).unwrap()).unwrap();
+            let interrupt = candidate.interrupt();
+            let waiting = while_candidate_active(
+                &candidate.interrupted,
+                std::future::pending::<io::Result<()>>(),
+            );
+            let cancel = async {
+                tokio::task::yield_now().await;
+                interrupt();
+            };
+            let (result, ()) = tokio::join!(
+                tokio::time::timeout(Duration::from_millis(500), waiting),
+                cancel
+            );
+            assert_eq!(
+                result.unwrap().unwrap_err().kind(),
+                io::ErrorKind::ConnectionAborted
+            );
+            assert!(candidate.socket.lock().unwrap().is_none());
+
+            candidate.interrupt()();
+            let ready = while_candidate_active(&candidate.interrupted, async { Ok(()) });
+            assert_eq!(
+                ready.await.unwrap_err().kind(),
+                io::ErrorKind::ConnectionAborted
+            );
+        });
     }
 
     #[test]

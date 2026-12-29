@@ -1,4 +1,4 @@
-//! Restore the relay path of a direct session after an operator outage.
+//! Attach a relay path to a direct session and restore it after outages.
 //!
 //! Iroh closes a relay path after 30 seconds without an answer and adds one
 //! only to a new connection. It then opens the path chosen by our selector on
@@ -42,9 +42,13 @@ fn needed(session: &WeakConnectionHandle) -> bool {
 }
 
 impl Managed {
-    #[cfg(test)]
     pub(super) async fn request_backup(&self, session: &Connection, url: &iroh::RelayUrl) -> bool {
-        let path = self.path().unwrap();
+        let Some(path) = self.path() else {
+            return false;
+        };
+        if !session.side().is_client() {
+            return false;
+        }
         let to = destination(url, path.peer, Some(path));
         request(&self.endpoint(), to, &session.weak_handle()).await
     }
@@ -55,24 +59,20 @@ impl Managed {
         &self,
         session: &Connection,
         relay: Arc<RelayConfig>,
-        requests: mpsc::Receiver<Incoming>,
+        mut requests: mpsc::Receiver<Incoming>,
     ) {
         let Some(path) = self.path() else { return };
         let peer = path.peer;
         let ep = self.endpoint();
         let client = session.side().is_client();
         let session = session.weak_handle();
-        // Only the client can add a path to the session.
-        let to = client.then(|| {
-            let _ = path.direct.session.set(session.clone());
-            destination(&relay.url, peer, Some(path))
-        });
+        let to = client.then(|| destination(&relay.url, peer, Some(path)));
         // Contacts that share an operator lose it together. Spread the retries.
         let offset = Duration::from_millis(u64::from(self.id()[0]) * 16);
         self.runtime().spawn(async move {
             let serve = async {
                 if to.is_none() {
-                    answer(requests, peer).await;
+                    answer(&mut requests, peer).await;
                 } else {
                     drop(requests);
                     std::future::pending().await
@@ -165,7 +165,7 @@ pub(super) async fn request(
 
 // Serve one request at a time and accept no data on it. Anyone who learns the
 // endpoint ID can ask, so pause between requests to bound the handshakes.
-async fn answer(mut requests: mpsc::Receiver<Incoming>, peer: EndpointId) {
+pub(super) async fn answer(requests: &mut mpsc::Receiver<Incoming>, peer: EndpointId) {
     while let Some(next) = requests.recv().await {
         let Ok(next) = next.accept() else { continue };
         if let Ok(Ok(c)) = timeout(HANDSHAKE, next).await {

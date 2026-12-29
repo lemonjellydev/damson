@@ -104,6 +104,46 @@ fn observation_waits_for_local_capacity_within_the_original_deadline() {
 }
 
 #[test]
+fn an_observed_port_is_reused_once_its_socket_closes() {
+    use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
+    let rt = runtime();
+    rt.block_on(async {
+        let hold = || {
+            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = socket.local_addr().unwrap().port();
+            (socket, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+        };
+        let (held, at) = hold();
+        let release = tokio::spawn(async move {
+            sleep(Duration::from_millis(30)).await;
+            drop(held);
+        });
+        let socket = endpoint::rebind(at, &|| true).await.unwrap();
+        assert_eq!(socket.local_addr().unwrap(), SocketAddr::V4(at));
+        release.await.unwrap();
+
+        // Another owner keeps the port. Fail without choosing a new one.
+        let (held, at) = hold();
+        let wait = timeout(Duration::from_secs(2), endpoint::rebind(at, &|| true));
+        assert_eq!(kind(wait.await.unwrap()), ErrorKind::AddrInUse);
+
+        // A withdrawn approval ends the wait even after the port is free.
+        let active = AtomicBool::new(true);
+        let wanted = || active.load(Ordering::Acquire);
+        let waiting = endpoint::rebind(at, &wanted);
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("the port is still in use"),
+            _ = tokio::task::yield_now() => {}
+        }
+        active.store(false, Ordering::Release);
+        drop(held);
+        assert_eq!(kind(waiting.await), ErrorKind::ConnectionAborted);
+    });
+}
+
+#[test]
 fn concurrent_listener_reservations_leave_the_path_allowance_available() {
     let rt = runtime();
     let connector =
