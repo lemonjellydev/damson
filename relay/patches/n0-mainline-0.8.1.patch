@@ -1,0 +1,40 @@
+--- a/src/actor/socket.rs
++++ b/src/actor/socket.rs
+@@ -66,6 +66,13 @@
+     /// Send `buf` to `dest`. Waits for writability, then calls
+     /// noq-udp `sendmsg`.
+     async fn send_to(&self, buf: &[u8], dest: SocketAddr) -> io::Result<()> {
++        // Bootstrap nodes and referrals share this final send path.
++        let SocketAddr::V4(to) = dest else {
++            return Err(ErrorKind::PermissionDenied.into());
++        };
++        if !crate::public_ip(*to.ip()) || to.port() < 1024 || buf.len() > MTU {
++            return Err(ErrorKind::PermissionDenied.into());
++        }
+         let transmit = noq_udp::Transmit {
+             destination: dest,
+             ecn: None,
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -38,3 +38,21 @@
+
+ /// Incoming UDP datagram filter.
+ pub use actor::socket::DatagramHook;
++
++/// Exclude local and special-purpose networks from DHT referrals.
++pub fn public_ip(ip: std::net::Ipv4Addr) -> bool {
++    !matches!(
++        ip.octets(),
++        [0 | 10 | 127, ..]
++            | [100, 64..=127, ..]
++            | [169, 254, ..]
++            | [172, 16..=31, ..]
++            | [192, 0, 0 | 2, _]
++            | [192, 88, 99, _]
++            | [192, 168, ..]
++            | [198, 18 | 19, ..]
++            | [198, 51, 100, _]
++            | [203, 0, 113, _]
++            | [224..=255, ..]
++    )
++}

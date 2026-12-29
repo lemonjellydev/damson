@@ -1,0 +1,18 @@
+--- a/src/connection/mod.rs
++++ b/src/connection/mod.rs
+@@ -733,6 +733,15 @@
+             .push_back(EndpointEventInner::RetireResetToken(path_id));
+
+         self.abandoned_paths.insert(path_id);
++
++        // Requeue stream data before loss detection times out. Move the ranges so
++        // a late ACK on this path cannot acknowledge them a second time.
++        let space = self.spaces[SpaceId::Data].for_path(path_id);
++        for packet in space.sent_packets.values_mut() {
++            for frame in mem::take(&mut packet.stream_frames) {
++                self.streams.retransmit(frame);
++            }
++        }
+
+         for timer in PathTimer::VALUES {
+             // match for completeness
