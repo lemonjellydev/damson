@@ -8,7 +8,16 @@ and comes without warranty.
 ## Third-party materials
 
 Damson uses [Slint](https://slint.dev/) under the GNU General Public License,
-version 3 only.
+version 3 only. Slint includes work by SixtyFPS GmbH and Klarälvdalens
+Datakonsult AB. Its scroll bars use Microsoft Fluent UI System Icons,
+copyright © 2020 Microsoft Corporation, under the MIT license.
 
-The Scada typeface is distributed under the
-[SIL Open Font License 1.1](desktop/fonts/OFL-Scada.txt).
+The Scada typeface is distributed under the SIL Open Font License 1.1.
+See `OFL-Scada.txt` in the application resources or `desktop/fonts/` in
+the source tree.
+
+This software is based in part on the work of the Independent JPEG Group.
+
+Internet builds use modified versions of n0-mainline and noq-proto. The
+source repository includes both patches and their MIT notices in
+`relay/patches/`. See `THIRD-PARTY.md` in the repository for details.

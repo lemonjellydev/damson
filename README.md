@@ -60,4 +60,4 @@ See the [contribution guide](CONTRIBUTING.md) or learn how to
 
 ## License
 
-[GNU General Public License, version 3 only](LICENSE) · [Third-party notices](NOTICE.md)
+[GNU General Public License, version 3 only](LICENSE) · [Third-party software](THIRD-PARTY.md)
