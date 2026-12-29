@@ -19,5 +19,14 @@ the source tree.
 This software is based in part on the work of the Independent JPEG Group.
 
 Damson uses modified versions of iroh, n0-mainline and noq-proto.
-The source repository includes all three patches in `relay/patches/`.
-See `THIRD-PARTY.md` for changes and upstream licenses.
+The source includes all three patches in `relay/patches/`. For changes
+and upstream licenses, see `THIRD-PARTY.txt` in the Windows download or
+`THIRD-PARTY.md` in the source.
+
+## Source code
+
+For the source and build scripts, open [Damson releases](https://github.com/lemonjellydev/damson/releases)
+and choose **Source code (zip)** for your version. The lockfiles
+`desktop/Cargo.lock` and `desktop/preview/Cargo.lock` identify each Rust
+package by version and checksum. The original package sources are
+available from [crates.io](https://crates.io/).

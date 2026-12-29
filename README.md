@@ -9,6 +9,13 @@ Damson is a desktop messenger for Windows and macOS. You can message
 friends, share files and make voice calls without creating an online account.
 Your chat history stays encrypted on your computer.
 
+[Download for Windows](https://github.com/lemonjellydev/damson/releases)
+· [Install on macOS](docs/install.md#macos)
+· [Add your first friend](docs/guide.md#connect-two-profiles)
+
+On Windows, choose `Damson-Windows-x64.zip` under **Assets**.
+[Installation instructions](docs/install.md) cover both platforms.
+
 <p align="center">
   <img src="docs/images/chat.png" width="800" alt="Damson showing a conversation beside the list of friends">
 </p>
@@ -30,18 +37,13 @@ Your chat history stays encrypted on your computer.
 | Planned | Linux support, video calls and optional game activity sharing |
 | Exploring | Self-hosted communities |
 
-## Getting started
-
-[Build Damson from source](CONTRIBUTING.md#build-the-desktop-app) on Windows
-or macOS, then [connect two profiles](docs/guide.md#connect-two-profiles).
-
 ## Privacy
 
 Messages, files, calls and screen shares are end-to-end encrypted.
 Friends, relays and discovery nodes may see your IP address, even if a
 connection fails. GitHub sees your IP address when Damson checks the
-relay list. To verify a friend's identity, compare
-verification values over a channel you already trust.
+relay list. To verify a friend's identity, compare verification values
+over a channel you already trust.
 
 Someone signed in to your computer account can open your chats. Damson has
 no backup or account recovery service.

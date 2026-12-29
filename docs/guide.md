@@ -1,18 +1,25 @@
 # Using Damson
 
-Use disposable profiles and avoid sensitive information during testing.
+[Install Damson](install.md) on both computers. You can choose your own
+display name. There is no online account to register.
 
 ## Connect two profiles
 
-1. Each person creates a profile on their own computer.
-2. Open **Add Friend** and share the invitation code privately. The other
-   person pastes the code into **Add Friend** and sends a request.
-3. Select the bell beside **Settings** and accept the request. A code
-   expires after 15 minutes or one acceptance.
+1. On each computer, enter a name under **Create your profile** and select
+   **Create**. This is the name your friend will see.
+2. One of you opens **Add Friend**, selects **Create Code**, then **Copy Code**.
+   Share the code privately and keep Damson open.
+3. The other person opens **Add Friend**, pastes the code under **Got a code?**
+   and selects **Send Request**.
+4. The person who created the code opens the bell beside **Settings** and
+   accepts the request. The chat opens on both computers.
+
+A code expires after 15 minutes or one acceptance. If Damson can't reach
+enough relays, use **Try Again** in **Add Friend**. You can still read
+saved conversations while disconnected.
 
 **Request sent** means the other app received your request. The inviter
-receives your display name and public key even if they decline. The chat
-opens when they accept.
+receives your display name and public key even if they decline.
 
 If pairing stops after approval, open **Add Friend** and choose **Try Again**
 under **Not friends yet** while both profiles are open. If both show a
@@ -86,7 +93,7 @@ size and transfer result.
 
 Select **Call** in a connected chat. Audio starts when the other person
 answers. Use headphones with two profiles on one computer. On macOS,
-microphone access requires the [app bundle](../CONTRIBUTING.md#local-macos-app).
+microphone access requires the [app bundle](install.md#macos).
 Without permission you can still listen.
 
 **Mute** turns off your microphone. **Deafen** also silences incoming
@@ -111,7 +118,7 @@ system account can read its conversations. There is no hosted backup or
 account recovery. Saving data can upgrade a profile permanently. Older
 versions may no longer be able to open it.
 
-Each invitation identifies two [relays](../CONTRIBUTING.md#desktop-routing).
+Each invitation identifies two relays, one of which serves as a backup.
 Damson checks GitHub for a signed relay list when you open
 Add Friend or start pairing. It can also check while trying to reconnect
 to a saved friend. GitHub sees your IP address and the time of the request.

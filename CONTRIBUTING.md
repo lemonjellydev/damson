@@ -1,5 +1,7 @@
 # Contributing to Damson
 
+To install Damson or build it for yourself, see [Install Damson](docs/install.md).
+
 ## Build the desktop app
 
 Install Rust 1.95 or later and the [AWS-LC build tools](https://aws.github.io/aws-lc-rs/requirements/).
@@ -22,7 +24,9 @@ the [networking patches](relay/patches/BUILD.md) and stops at startup.
 
 Use the `x86_64-pc-windows-gnullvm` Rust target, Clang and NASM. Supply
 the MinGW-w64 headers and the directory containing the Windows x64
-import libraries, including `libwindows.a`. Use paths without spaces.
+import libraries. The x64 build uses MinGW-w64 14.0.0 headers and
+`libwindows.a` from [windows_x86_64_gnullvm 0.52.6](https://crates.io/crates/windows_x86_64_gnullvm/0.52.6).
+Use paths without spaces.
 The cross-build uses Rust's LLD to create COFF archives and link the
 static runtime. The app and its two x64 media helpers go in `target/Damson`.
 
@@ -30,7 +34,9 @@ static runtime. The app and its two x64 media helpers go in `target/Damson`.
 sh desktop/windows/cross.sh "$headers" "$libraries"
 ```
 
-For Windows on Arm, also include the [native media helpers](#media-previews).
+The cross-build script only produces x64 files. For Windows on Arm, build
+the [native media helpers](#media-previews) separately and include them
+alongside the x64 files.
 
 ## Build and test
 

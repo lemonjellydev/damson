@@ -7,14 +7,22 @@ fail() {
     exit 1
 }
 
-[ "$#" -eq 0 ] && [ -f desktop/preview/Cargo.toml ] ||
-    fail "Run sh desktop/build.sh from the repository root."
+[ "$#" -eq 0 ] || fail "Run build.sh without arguments."
+# Finder can supply the full script path from any working directory.
+CDPATH=
+cd -P "$(dirname "$0")/.." || fail "Could not open the Damson source folder."
+[ -f desktop/preview/Cargo.toml ] && [ -f relay/patches/prepare.sh ] ||
+    fail "Extract the complete Damson source archive before running build.sh."
+command -v cargo >/dev/null && command -v rustc >/dev/null ||
+    fail "Install Rust from https://rust-lang.org/tools/install/ and reopen your terminal."
 host=$(rustc -vV) || exit 1
 host=$(printf '%s\n' "$host" | awk '$1 == "host:" {print $2}')
 platform=${CARGO_BUILD_TARGET:-$host}
 case "$platform" in
     aarch64-apple-darwin|x86_64-apple-darwin)
         [ "$platform" = "$host" ] || fail "Build on the target Mac."
+        xcode-select -p >/dev/null 2>&1 ||
+            fail "Install Apple's Command Line Tools with xcode-select --install and try again."
         output=target/Damson.app
         MACOSX_DEPLOYMENT_TARGET=$(plutil -extract LSMinimumSystemVersion raw -o - desktop/macos/Info.plist)
         export MACOSX_DEPLOYMENT_TARGET
@@ -59,4 +67,4 @@ else
     cp "$binaries/damson.exe" "$binaries/damson-preview.exe" "$binaries/damson-clip.exe" \
         LICENSE NOTICE.md desktop/fonts/OFL-Scada.txt "$output/"
 fi
-printf 'Built %s\n' "$output"
+printf 'Built %s/%s\n' "$PWD" "$output"
