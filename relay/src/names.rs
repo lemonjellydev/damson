@@ -54,15 +54,13 @@ impl System {
 impl Resolver for System {
     fn lookup_ipv4(&self, host: String) -> Lookup<BoxIter<Ipv4Addr>> {
         self.lookup(host, |ip| match ip {
-            IpAddr::V4(ip) => Some(ip),
-            IpAddr::V6(_) => None,
+            IpAddr::V4(ip) if super::is_public_ipv4(ip) => Some(ip),
+            _ => None,
         })
     }
-    fn lookup_ipv6(&self, host: String) -> Lookup<BoxIter<Ipv6Addr>> {
-        self.lookup(host, |ip| match ip {
-            IpAddr::V6(ip) => Some(ip),
-            IpAddr::V4(_) => None,
-        })
+    fn lookup_ipv6(&self, _: String) -> Lookup<BoxIter<Ipv6Addr>> {
+        // Relay connections and direct address validation share the IPv4 policy.
+        Box::pin(async { Ok(Box::new(std::iter::empty()) as BoxIter<Ipv6Addr>) })
     }
     /// Only Iroh's address lookup reads TXT records, and it is disabled.
     fn lookup_txt(&self, _: String) -> Lookup<BoxIter<TxtRecordData>> {
@@ -131,7 +129,7 @@ mod tests {
     }
 
     #[test]
-    fn names_resolve_through_the_system() {
+    fn system_resolution_excludes_nonpublic_relay_addresses() {
         block_on(async {
             let names = resolver();
             let limit = Duration::from_secs(3);
@@ -140,7 +138,15 @@ mod tests {
                 .await
                 .unwrap()
                 .collect();
-            assert!(list.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)));
+            assert!(list.is_empty());
+            assert!(
+                names
+                    .lookup_ipv6("localhost", limit)
+                    .await
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
             assert!(names.lookup_txt("localhost", limit).await.is_err());
         });
     }

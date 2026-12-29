@@ -188,6 +188,27 @@ fn operator_numbers_and_destinations_are_unique() {
 }
 
 #[test]
+fn operator_additions_keep_active_admission_and_shutdown_limits() {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let original = Connector::new(rt.handle().clone(), 2, [(7, url(1)), (19, url(2))]).unwrap();
+    let held = original.pool.reserve(2).unwrap();
+    let expanded = original
+        .expanded([(7, url(1)), (19, url(2)), (40, url(3))])
+        .unwrap();
+    assert_eq!(expanded.operator_numbers().collect::<Vec<_>>(), [7, 19, 40]);
+    assert_eq!(expanded.available_slots(), 0);
+    assert!(expanded.pool.reserve(1).is_err());
+    assert!(original.expanded([(7, url(1))]).is_err());
+    assert!(original.expanded([(7, url(3)), (19, url(2))]).is_err());
+    drop(held);
+    assert_eq!(expanded.available_slots(), 2);
+    rt.block_on(expanded.close(Instant::now() + Duration::from_secs(2)))
+        .unwrap();
+    assert!(original.pool.reserve(1).is_err());
+}
+
+#[test]
 fn reject_paths_user_info_and_unencrypted_remote_hosts() {
     assert!(valid_relay(&url(1)));
     assert!(valid_relay(&"https://relay.example.org/".parse().unwrap()));

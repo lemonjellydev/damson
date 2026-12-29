@@ -33,6 +33,26 @@ const MAX_URL_BYTES: usize = 249;
 const SETUP: Duration = Duration::from_millis(6700);
 const HANDSHAKE: Duration = Duration::from_secs(5);
 
+/// Public IPv4 destinations allowed for relay DNS answers, discovery
+/// bootstrap nodes and direct routes. This excludes deprecated 6to4.
+pub fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    // The standard library has no stable predicates for these blocks.
+    let reserved = matches!(
+        ip.octets(),
+        [0 | 240..=255, ..]
+            | [100, 64..=127, ..]
+            | [192, 0, 0, _]
+            | [192, 88, 99, _]
+            | [198, 18 | 19, ..]
+    );
+    !(reserved
+        || ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_documentation()
+        || ip.is_multicast())
+}
+
 fn valid_relay(url: &RelayUrl) -> bool {
     let Some(host) = url.host_str() else {
         return false;
@@ -213,6 +233,25 @@ impl Connector {
             return Err(ErrorKind::InvalidInput.into());
         }
         let limit = limit.checked_add(extra).ok_or(ErrorKind::InvalidInput)?;
+        let approved = Self::validate(operators)?;
+        Ok(Self {
+            operators: approved,
+            pool: Arc::new(Pool {
+                runtime,
+                admission: Mutex::new(()),
+                slots: Arc::new(Semaphore::new(limit.into())),
+                limit: limit.into(),
+                path_slots: extra.into(),
+                stopped: watch::channel(false).0,
+                close_failed: AtomicBool::new(false),
+                names: names::resolver(),
+            }),
+        })
+    }
+
+    fn validate(
+        operators: impl IntoIterator<Item = (u8, RelayUrl)>,
+    ) -> io::Result<BTreeMap<u8, RelayUrl>> {
         let mut approved = BTreeMap::new();
         let mut destinations = BTreeSet::new();
         for (number, url) in operators {
@@ -226,18 +265,26 @@ impl Connector {
                 return Err(ErrorKind::InvalidInput.into());
             }
         }
+        Ok(approved)
+    }
+
+    /// Retain the same admission limits and shutdown signal for active streams.
+    /// Changes that withdraw an operator require closing the old connector.
+    pub fn expanded(
+        &self,
+        operators: impl IntoIterator<Item = (u8, RelayUrl)>,
+    ) -> io::Result<Self> {
+        let approved = Self::validate(operators)?;
+        if !self
+            .operators
+            .iter()
+            .all(|(number, url)| approved.get(number) == Some(url))
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         Ok(Self {
             operators: approved,
-            pool: Arc::new(Pool {
-                runtime,
-                admission: Mutex::new(()),
-                slots: Arc::new(Semaphore::new(limit.into())),
-                limit: limit.into(),
-                path_slots: extra.into(),
-                stopped: watch::channel(false).0,
-                close_failed: AtomicBool::new(false),
-                names: names::resolver(),
-            }),
+            pool: self.pool.clone(),
         })
     }
 
@@ -257,6 +304,11 @@ impl Connector {
             .slots
             .available_permits()
             .saturating_sub(self.pool.path_slots as usize)
+    }
+
+    /// Operator numbers are stable across list revisions and need not be consecutive.
+    pub fn operator_numbers(&self) -> impl ExactSizeIterator<Item = u8> + '_ {
+        self.operators.keys().copied()
     }
 
     /// Check both destinations before opening either endpoint.
