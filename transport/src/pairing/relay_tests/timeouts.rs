@@ -759,8 +759,7 @@ fn a_file_and_a_picture_take_turns_during_a_call() -> io::Result<()> {
     let of_file = |a: &Session| a.files.as_ref().unwrap().bulk().pause;
     assert_eq!(of_file(&a), Some(Session::CALL_FILE_INTERVAL));
     // The file has waited long enough, but its chunk is still unconfirmed.
-    pause();
-    pause();
+    std::thread::sleep(Duration::from_millis(200));
     assert_eq!(a.file_allowance(file), 0);
     b.file_written(offered, CHUNK_BYTES as u64, soon())?;
     assert!(matches!(

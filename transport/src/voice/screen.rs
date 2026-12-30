@@ -298,7 +298,10 @@ impl Sharing {
     fn next_piece(&mut self, uplink: Bulk, now: Instant) -> Option<Screen> {
         let picture = self.outgoing.as_mut()?;
         let left = &picture.bytes[picture.sent..];
-        if left.is_empty() || !uplink.admits(picture.unconfirmed, self.piece_at, now) {
+        if left.is_empty()
+            || !uplink.admits(picture.unconfirmed, self.piece_at, now)
+            || !self.pace.has_room(picture.unconfirmed, self.piece_at, now)
+        {
             return None;
         }
         let bytes = left[..left.len().min(PIECE_BYTES)].to_vec();
@@ -562,6 +565,7 @@ mod tests {
     fn a_picture_arrives_whole_with_few_pieces_on_the_way() {
         let mut now = Instant::now();
         let (mut mine, mut theirs) = (watched(now), watching(now));
+        mine.pace = Pace::known();
         for size in [1, PIECE_BYTES, PIECE_BYTES + 1, MAX_PICTURE] {
             let bytes: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
             now += PICTURE_INTERVAL;
@@ -631,6 +635,7 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut state = watched(start);
+        state.pace = Pace::known();
         let pause = |state: &Sharing| state.bulk().pause.unwrap().as_millis();
         assert!(state.queue(V, vec![1; MAX_PICTURE], start).unwrap());
         assert_eq!(pause(&state), 40);
@@ -646,6 +651,25 @@ mod tests {
         assert!(state.next_piece(state.bulk(), at(9000)).is_some());
         assert!(ignored(state.receive(Got(again), at(9020))));
         assert_eq!(pause(&state), 30);
+    }
+
+    #[test]
+    fn a_picture_waits_while_the_line_has_a_queue() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut state = watched(start);
+        state.pace = Pace::known();
+        assert!(state.queue(V, vec![1; MAX_PICTURE], start).unwrap());
+        let next = |state: &mut Sharing, ms| state.next_piece(state.bulk(), at(ms)).is_some();
+        assert!(next(&mut state, 0));
+        assert!(ignored(state.receive(Got(V), at(50))));
+        assert!(next(&mut state, 50));
+        assert!(ignored(state.receive(Got(V), at(250))));
+        assert!(next(&mut state, 250));
+        assert!(!next(&mut state, 5000), "one piece at a time");
+        assert!(ignored(state.receive(Got(V), at(550))));
+        // The second late confirmation asks for a pause of 750 ms.
+        assert!(!next(&mut state, 999) && next(&mut state, 1000));
     }
 
     #[test]

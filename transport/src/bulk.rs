@@ -55,6 +55,12 @@ pub(crate) struct Pace {
     saved: Duration,
     /// When a chunk was sent, and how many confirmations include its own.
     timed: Option<(u64, Instant)>,
+    /// Least time between chunks while this line has a queue, otherwise zero.
+    hold: Duration,
+    /// Whether the previous confirmation showed a queue.
+    queued: bool,
+    /// Whether there has been a queue at all.
+    tight: bool,
 }
 
 impl Pace {
@@ -62,6 +68,13 @@ impl Pace {
     const STEP: Duration = Duration::from_millis(5);
     /// Variation of confirmations that doesn't mean a queue.
     const SLACK: Duration = Duration::from_millis(15);
+    /// A longer delay means a queue. The receiver drops voice that is 250 ms
+    /// late, and a relay that limits its clients adds up to 100 ms by itself.
+    const QUEUE: Duration = Duration::from_millis(100);
+    /// After the first chunk. Every resynchronization costs about a second of
+    /// speech, so find out carefully what the line can take.
+    const FIRST_HOLD: Duration = Duration::from_millis(200);
+    const LONGEST_HOLD: Duration = Duration::from_secs(2);
 
     pub(crate) fn sent(&mut self, unconfirmed: u64, now: Instant) {
         self.timed.get_or_insert((unconfirmed, now));
@@ -77,13 +90,72 @@ impl Pace {
         }
         let took = now.saturating_duration_since(*at);
         self.timed = None;
-        let quickest = self.quickest.map_or(took, |q| q.min(took));
+        let first = self.quickest.is_none();
+        let mut quickest = self.quickest.map_or(took, |q| q.min(took));
+        if took > quickest + Self::QUEUE && self.hold == Self::LONGEST_HOLD {
+            // No chunk can still be queued after this pause. The route itself
+            // has become slower.
+            quickest = took;
+        }
         self.quickest = Some(quickest);
+        let queued = took > quickest + Self::QUEUE;
+        self.hold = if queued {
+            // A single late confirmation can have other reasons. After the
+            // second one, wait until the queue had time to drain.
+            let drain = match self.queued {
+                true => (took - quickest) * 3,
+                false => Duration::ZERO,
+            };
+            let longer = self.hold.max(Session::CALL_FILE_INTERVAL) * 2;
+            longer.max(drain).min(Self::LONGEST_HOLD)
+        } else if first {
+            Self::FIRST_HOLD
+        } else {
+            let shorter = match self.tight {
+                true => self.hold * 9 / 10,
+                false => self.hold / 2,
+            };
+            Some(shorter)
+                .filter(|hold| *hold > Session::CALL_FILE_INTERVAL)
+                .unwrap_or_default()
+        };
+        self.queued = queued;
+        self.tight |= queued;
         self.saved = if took > quickest + Self::SLACK {
             Duration::ZERO
         } else {
             (self.saved + Self::STEP).min(Session::CALL_FILE_INTERVAL - Self::SHORTEST)
         };
+    }
+
+    /// A line that has already confirmed chunks without a queue.
+    #[cfg(test)]
+    pub(crate) fn known() -> Self {
+        Self {
+            quickest: Some(Duration::from_secs(60)),
+            ..Self::default()
+        }
+    }
+
+    /// Whether voice on this line has room for another chunk ahead of it.
+    pub(crate) fn has_room(
+        &self,
+        unconfirmed: u64,
+        sent_at: Option<Instant>,
+        now: Instant,
+    ) -> bool {
+        if unconfirmed > 0 {
+            let known = self.quickest.is_some() && self.hold.is_zero();
+            return known && !self.overdue(Self::QUEUE, now);
+        }
+        sent_at.is_none_or(|at| now.saturating_duration_since(at) >= self.hold)
+    }
+
+    /// Without a call the window is larger, and its queue disturbs nobody.
+    pub(crate) fn release(&mut self) {
+        self.hold = Duration::ZERO;
+        self.queued = false;
+        self.tight = false;
     }
 
     /// The peer won't confirm what was sent so far.
@@ -92,15 +164,17 @@ impl Pace {
     }
 
     fn pause(&self, now: Instant) -> Duration {
-        // Don't wait for a late confirmation to learn that it is late.
-        let late = self
-            .timed
-            .zip(self.quickest)
-            .is_some_and(|((_, at), q)| now.saturating_duration_since(at) > q + Self::SLACK);
-        match late {
+        match self.overdue(Self::SLACK, now) {
             true => Session::CALL_FILE_INTERVAL,
             false => Session::CALL_FILE_INTERVAL - self.saved,
         }
+    }
+
+    /// Don't wait for a late confirmation to learn that it is late.
+    fn overdue(&self, delay: Duration, now: Instant) -> bool {
+        self.timed
+            .zip(self.quickest)
+            .is_some_and(|((_, at), q)| now.saturating_duration_since(at) > q + delay)
     }
 }
 
@@ -191,6 +265,145 @@ mod tests {
         assert_eq!(pace.pause(sent + ms(36)), ms(40));
         pace.forget();
         assert_eq!(pace.pause(sent + ms(999)), ms(35));
+    }
+
+    #[test]
+    fn a_queue_holds_back_the_next_chunk() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut pace = Pace::default();
+        let mut now = start;
+        let mut after = |pace: &mut Pace, took| {
+            pace.sent(1, now);
+            now += ms(took);
+            pace.confirmed(now);
+            pace.hold
+        };
+        assert!(pace.has_room(0, None, start));
+        assert!(!pace.has_room(1, Some(start), start + ms(5000)), "unknown");
+        for hold in [200, 100, 50, 0] {
+            assert_eq!(after(&mut pace, 50), ms(hold));
+        }
+        assert_eq!(after(&mut pace, 150), ms(0), "within the usual variation");
+        assert_eq!(after(&mut pace, 151), ms(80));
+        assert_eq!(after(&mut pace, 50), ms(72));
+        assert_eq!(after(&mut pace, 151), ms(144));
+        assert_eq!(after(&mut pace, 250), ms(600), "the queue has to drain");
+        let sent = start + ms(9000);
+        assert!(!pace.has_room(1, Some(sent), sent + ms(5000)));
+        assert!(!pace.has_room(0, Some(sent), sent + ms(599)));
+        assert!(pace.has_room(0, Some(sent), sent + ms(600)));
+        // It recovers step by step.
+        let calm = (0..40).position(|_| after(&mut pace, 60).is_zero());
+        assert_eq!(calm, Some(25));
+
+        // A route that stays slow after the longest pause is just slower.
+        while after(&mut pace, 700) < Pace::LONGEST_HOLD {}
+        assert_eq!(after(&mut pace, 700), Pace::LONGEST_HOLD * 9 / 10);
+        assert_eq!(pace.quickest, Some(ms(700)));
+        pace.release();
+        assert!(pace.has_room(1, Some(now), now));
+
+        // A missing confirmation stops the next chunk before it arrives.
+        pace.sent(1, now);
+        assert!(pace.has_room(1, Some(now), now + ms(800)));
+        assert!(!pace.has_room(1, Some(now), now + ms(801)));
+        assert!(pace.has_room(0, Some(now), now + ms(801)));
+    }
+
+    /// One direction through a relay that refills the allowance of a client
+    /// every 100 ms and reads nothing while it is used up.
+    struct Limited {
+        rate: i64,
+        left: i64,
+        refilled: i64,
+        free: i64,
+    }
+
+    impl Limited {
+        const TRAVEL: i64 = 20;
+
+        fn new(rate: i64) -> Self {
+            let left = rate / 10;
+            Self {
+                rate,
+                left,
+                refilled: 0,
+                free: 0,
+            }
+        }
+
+        /// Arrival time in milliseconds of what is sent `now`.
+        fn send(&mut self, now: i64, mut bytes: i64) -> i64 {
+            let (each, mut at) = (self.rate / 10, now.max(self.free));
+            while bytes > 0 {
+                let periods = (at - self.refilled) / 100;
+                self.left = (self.left + periods * each).min(each);
+                self.refilled += periods * 100;
+                self.left -= bytes.min(1300);
+                bytes -= 1300;
+                if self.left <= 0 {
+                    at = self.refilled + (1 - self.left / each) * 100;
+                }
+            }
+            self.free = at;
+            at + Self::TRAVEL
+        }
+    }
+
+    /// Share of voice in percent that is too late to be played while 50 chunks
+    /// are sent, and the time for them in milliseconds.
+    fn call_with_a_file(rate: i64) -> (usize, i64) {
+        let start = Instant::now();
+        let at = |ms: i64| start + Duration::from_millis(ms as u64);
+        let (mut up, mut down) = (Limited::new(rate), Limited::new(rate));
+        let (mut pace, mut sent_at) = (Pace::default(), None);
+        let (mut sent, mut confirmed, mut delays) = (0, 0, Vec::new());
+        let mut confirmations = std::collections::VecDeque::new();
+        for now in 0.. {
+            if now % 20 == 0 {
+                delays.push(up.send(now, 870) - now);
+                down.send(now, 870);
+            }
+            while confirmations.front().is_some_and(|due| *due <= now) {
+                confirmations.pop_front();
+                confirmed += 1;
+                pace.confirmed(at(now));
+            }
+            if confirmed == 50 {
+                let quickest = delays.iter().min().unwrap();
+                let late = delays.iter().filter(|d| *d - quickest > 250).count();
+                return (100 * late / delays.len(), now);
+            }
+            let open = sent - confirmed;
+            let line = Bulk::sender(true, sent_at, &pace);
+            // The worker takes its turns every few milliseconds.
+            if now % 5 == 0
+                && sent < 50
+                && line.admits(open, sent_at, at(now))
+                && pace.has_room(open, sent_at, at(now))
+            {
+                sent += 1;
+                sent_at = Some(at(now));
+                pace.sent(open + 1, at(now));
+                let written = up.send(now, 4600) + 10;
+                confirmations.push_back(down.send(written, 170) + 5);
+            }
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn a_file_leaves_room_for_voice_on_a_limited_relay() {
+        // Voice needs 43.5 kB per second.
+        for rate in [52_000, 56_000, 60_000, 68_000, 80_000] {
+            let (late, took) = call_with_a_file(rate);
+            assert!(late <= 6, "{late}% of the voice was late at {rate}");
+            let spare = 50 * 4600 * 1000 / (rate - 43_500);
+            assert!(took < 4 * spare, "{took} ms at {rate}");
+        }
+        // A quick route isn't slowed down.
+        assert!(call_with_a_file(2_000_000).1 < 3000);
     }
 
     #[test]

@@ -343,7 +343,8 @@ impl Session {
     /// Maximum unconfirmed chunks of files and pictures during a call.
     pub const CALL_FILE_CHUNKS: u64 = 2;
     /// Interval between chunks of files and pictures during a call. It gets
-    /// shorter on a line that confirms them without delay.
+    /// shorter on a line that confirms them without delay, and longer on one
+    /// with a queue.
     pub const CALL_FILE_INTERVAL: Duration = Duration::from_millis(40);
 
     /// Reserve bandwidth for a call on a different session. Clearing this flag
@@ -354,6 +355,11 @@ impl Session {
         }
     }
 
+    fn paces_files(&self) -> bool {
+        self.files.as_ref().is_some_and(|f| f.limited)
+            || self.calls.as_ref().is_some_and(|c| c.should_pace_files())
+    }
+
     /// Exact size of the next permitted chunk. Zero means wait or finish.
     pub fn file_allowance(&self, file: FileId) -> usize {
         if self.link.is_none() {
@@ -362,7 +368,6 @@ impl Session {
         let Some(files) = &self.files else {
             return 0;
         };
-        let limited = files.limited || self.calls.as_ref().is_some_and(|c| c.should_pace_files());
         files
             .outgoing
             .active
@@ -370,7 +375,9 @@ impl Session {
             .filter(|t| t.file == file && !t.stopping)
             .filter(|t| {
                 let now = Instant::now();
-                !limited || self.uplink().admits(t.unconfirmed(), t.sent_at, now)
+                !self.paces_files()
+                    || (self.uplink().admits(t.unconfirmed(), t.sent_at, now)
+                        && t.pace.has_room(t.unconfirmed(), t.sent_at, now))
             })
             .map_or(0, Transfer::allowance)
     }
@@ -384,9 +391,13 @@ impl Session {
         if self.file_allowance(file) == 0 {
             return Err(inactive());
         }
+        let paced = self.paces_files();
         let side = &mut self.files()?.outgoing;
         let transfer = side.local(file)?;
         transfer.chunk(&bytes).map_err(|_| inactive())?;
+        if !paced {
+            transfer.pace.release();
+        }
         let now = Instant::now();
         transfer.sent_at = Some(now);
         transfer.pace.sent(transfer.unconfirmed(), now);

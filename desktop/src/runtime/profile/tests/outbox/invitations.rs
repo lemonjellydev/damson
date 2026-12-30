@@ -623,31 +623,51 @@ fn files_in_other_chats_leave_less_room_during_a_call() {
     w.talks[1].session = Some(ours);
     answer_call(&mut w, &mut other, &rx, &mut store);
 
-    let mut start = |w: &mut Worker<'_>, i: usize, friend: &mut Session| {
+    let start = |w: &mut Worker<'_>, i: usize, friend: &mut Session, store: &mut Store| {
         let session = w.talks[i].session.as_mut().unwrap();
         let name = Name::new("example.bin").unwrap();
         let file = session
-            .offer_file(name, 9 * CHUNK_BYTES as u64, until())
+            .offer_file(name, 99 * CHUNK_BYTES as u64, until())
             .unwrap();
-        let offered = friend.next_event(until(), &mut store);
+        let offered = friend.next_event(until(), store);
         let Ok(Event::File(FileEvent::Offered { file: offered, .. })) = offered else {
             panic!()
         };
         friend.accept_file(offered, until()).unwrap();
         let answer = session.next_event(until(), &mut w.profile.history);
         assert!(matches!(answer, Ok(Event::File(FileEvent::Accepted(_)))));
-        file
+        (file, offered)
     };
     let room = |w: &Worker<'_>, file| w.talks[0].session.as_ref().unwrap().file_allowance(file);
-    let file = start(&mut w, 0, &mut other);
-    let session = w.talks[0].session.as_mut().unwrap();
-    session
-        .send_file_chunk(file, vec![1; CHUNK_BYTES], until())
-        .unwrap();
-    thread::sleep(Session::CALL_FILE_INTERVAL);
-    w.share_uplink(0);
-    assert_eq!(room(&w, file), CHUNK_BYTES, "a second chunk may follow");
-    start(&mut w, 1, &mut third);
+    let (file, offered) = start(&mut w, 0, &mut other, &mut store);
+    // Once quick confirmations have shown that voice isn't held up, a second
+    // chunk may follow an unconfirmed one.
+    let known = (1..50).any(|sent| {
+        wait(|| room(&w, file) > 0);
+        let session = w.talks[0].session.as_mut().unwrap();
+        session
+            .send_file_chunk(file, vec![1; CHUNK_BYTES], until())
+            .unwrap();
+        thread::sleep(Session::CALL_FILE_INTERVAL);
+        w.share_uplink(0);
+        if room(&w, file) == CHUNK_BYTES {
+            return true;
+        }
+        let chunk = other.next_event(until(), &mut store);
+        assert!(matches!(chunk, Ok(Event::File(FileEvent::Chunk { .. }))));
+        other
+            .file_written(offered, sent * CHUNK_BYTES as u64, until())
+            .unwrap();
+        let session = w.talks[0].session.as_mut().unwrap();
+        let progress = session.next_event(until(), &mut w.profile.history);
+        assert!(matches!(
+            progress,
+            Ok(Event::File(FileEvent::Progress { .. }))
+        ));
+        false
+    });
+    assert!(known, "never more than one chunk");
+    start(&mut w, 1, &mut third, &mut store);
     w.share_uplink(0);
     assert_eq!(room(&w, file), 0, "each file has one chunk on its way");
     w.talks[1].session = None;

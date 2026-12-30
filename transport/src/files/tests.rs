@@ -119,14 +119,9 @@ fn voice_reduces_the_window_even_when_a_file_was_already_going() -> io::Result<(
     assert_eq!(a.file_allowance(file), 0);
     assert!(a.send_file_chunk(file, bytes(), deadline()).is_err());
     // Advance the pacing clock without delaying the test.
-    a.files
-        .as_mut()
-        .unwrap()
-        .outgoing
-        .active
-        .as_mut()
-        .unwrap()
-        .sent_at = Some(Instant::now() - Duration::from_secs(1));
+    let sending = a.files.as_mut().unwrap().outgoing.active.as_mut().unwrap();
+    sending.sent_at = Some(Instant::now() - Duration::from_secs(1));
+    sending.pace = Pace::known();
     for i in 1..=2 {
         b.file_written(incoming, i * 4096, deadline())?;
         assert_eq!(
@@ -154,6 +149,49 @@ fn voice_reduces_the_window_even_when_a_file_was_already_going() -> io::Result<(
         next(&mut b),
         FileEvent::Chunk { offset: 16384, .. }
     ));
+    Ok(())
+}
+
+#[test]
+fn a_late_confirmation_during_a_call_holds_back_the_file() -> io::Result<()> {
+    let (mut a, mut b) = sessions()?;
+    let (file, incoming) = start(&mut a, &mut b, 65_537)?;
+    let late = || std::thread::sleep(Duration::from_millis(210));
+    let send = |a: &mut Session, b: &mut Session| {
+        a.send_file_chunk(file, vec![7; 4096], deadline()).unwrap();
+        assert!(matches!(next(b), FileEvent::Chunk { .. }));
+    };
+    let confirm = |a: &mut Session, b: &mut Session, chunks: u64| {
+        b.file_written(incoming, chunks * 4096, deadline()).unwrap();
+        assert!(matches!(next(a), FileEvent::Progress { .. }));
+    };
+    let (x, y) = call(&mut a, &mut b);
+    send(&mut a, &mut b);
+    confirm(&mut a, &mut b, 1);
+    late();
+    send(&mut a, &mut b);
+    late();
+    assert_eq!(a.file_allowance(file), 0, "one chunk at a time");
+    confirm(&mut a, &mut b, 2);
+    assert_eq!(a.file_allowance(file), 0, "the queue has to drain");
+    late();
+    assert_eq!(a.file_allowance(file), 4096);
+    send(&mut a, &mut b);
+    late();
+    confirm(&mut a, &mut b, 3);
+    assert_eq!(a.file_allowance(file), 0, "the queue has to drain");
+
+    // Without a call the full window is available at once, and the next call
+    // starts without the pause.
+    a.hang_up(x, deadline())?;
+    assert_eq!(listen(&mut b), V::Ended(y));
+    assert_eq!(listen(&mut a), V::Ignored);
+    for _ in 0..3 {
+        assert_eq!(a.file_allowance(file), 4096);
+        send(&mut a, &mut b);
+    }
+    let sending = a.files.as_ref().unwrap().outgoing.active.as_ref().unwrap();
+    assert!(sending.pace.has_room(0, sending.sent_at, Instant::now()));
     Ok(())
 }
 
