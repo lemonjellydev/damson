@@ -1299,12 +1299,16 @@ impl App {
                 tip.set_text("".into());
             }
         }
+        let ringing = Call::get(&self.main).get_asks();
         match item {
             // Recreate controls so a pending click cannot target the next call.
             Some(item) if old.is_some_and(|old| old.id == item.id) => {
                 self.calls.set_row_data(0, item);
             }
             item => self.calls.set_vec(item.into_iter().collect::<Vec<_>>()),
+        }
+        if ringing && !Call::get(&self.main).get_asks() && self.agent_requests.row_count() > 0 {
+            self.uncover_agents();
         }
         self.make_room(self.main.get_call() - before);
         self.show_keys();

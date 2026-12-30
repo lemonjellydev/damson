@@ -230,6 +230,8 @@ component ChatPane inherits Rectangle {
     function to-end() { input.set-selection-offsets(2147483647, 2147483647); }
     private property <string> whose: Talk.id;
     changed whose => { root.to-end(); }
+    private property <int> picks: Talk.picks;
+    changed picks => { root.resume(); }
     private property <bool> joined: Talk.joined;
     changed joined => { root.to-end(); }
     // Restore editor focus once both the contact card and confirmation dialog are closed.

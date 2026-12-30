@@ -108,17 +108,17 @@ export component AgentPanel inherits Rectangle {
     in property <bool> alone;
     // First row below the headings.
     in property <length> top;
-    private property <length> below: root.top + (Call.here && Call.asks ? 102px : 0px);
-    if Agents.here: Rectangle {
+    // The recipient and proposed text must be visible together with the decision.
+    if Agents.here && !Call.asks: Rectangle {
         // A new request replaces the controls so a pending click cannot reach it.
         for request in Agents.requests: Rectangle {
-            private property <length> head: request.doubt == "" ? 50px : 66px;
+            private property <length> head: warning.y + warning.height + 9px;
             private property <length> most: max(34px, min(150px, root.height - self.head - 82px));
             width: min(320px, root.width - 12px);
             height: self.head + field.height + 46px;
             x: root.alone ? round((root.width - self.width) / 2px) * 1px : root.width - self.width - 6px;
             // Leave the title bar usable.
-            y: max(30px, min(root.below, root.height - self.height - 4px));
+            y: max(30px, min(root.top, root.height - self.height - 4px));
             background: Skin.field;
             border-width: 1px;
             border-color: Skin.dim;
@@ -128,9 +128,19 @@ export component AgentPanel inherits Rectangle {
             // Consume clicks beside the controls.
             TouchArea { }
             Portrait { x: 11px; y: 9px; width: 32px; height: 32px; plain: true; initial: request.initial; }
-            Label { x: 52px; y: 8px; width: parent.width - 63px; height: 18px; text: request.title; font-size: 13px; font-weight: 700; overflow: elide; }
-            Label { x: 52px; y: 26px; width: parent.width - 63px; height: 15px; text: request.what; font-size: 11px; color: Skin.dim; overflow: elide; }
-            if request.doubt != "": Label { x: 52px; y: 41px; width: parent.width - 63px; height: 15px; text: request.doubt; font-size: 11px; color: Skin.problem; overflow: elide; }
+            recipient := Label {
+                x: 52px; y: 8px; width: parent.width - 63px; height: max(18px, self.preferred-height);
+                text: request.title; font-size: 13px; font-weight: 700; wrap: word-wrap;
+            }
+            purpose := Label {
+                x: recipient.x; y: recipient.y + recipient.height; width: recipient.width; height: 15px;
+                text: request.what; font-size: 11px; color: Skin.dim;
+            }
+            warning := Label {
+                x: recipient.x; y: purpose.y + purpose.height; width: recipient.width;
+                height: request.doubt == "" ? 0px : self.preferred-height;
+                text: request.doubt; font-size: 11px; color: Skin.problem; wrap: word-wrap;
+            }
             field := Rectangle {
                 x: 11px; y: parent.head; width: parent.width - 22px;
                 height: min(parent.most, whole.preferred-height + 14px);

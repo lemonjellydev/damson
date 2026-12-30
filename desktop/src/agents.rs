@@ -355,7 +355,6 @@ fn request(talks: &Talks) -> Option<AgentRequest> {
     let prompt = talks.agents.request()?;
     let chat = talks.chat(prompt.chat)?;
     let name = &chat.name;
-    // A long name is cut off at the end of the title.
     let (title, what, action) = match prompt.action {
         AgentAction::Read => ("Text from", "An agent wants to read this", "Allow"),
         AgentAction::Draft => ("Draft for", "An agent suggests this", "Accept"),
@@ -399,6 +398,10 @@ impl App {
     }
 
     pub fn answer_agent(&mut self, request: &str, allow: bool) {
+        // A queued click may arrive after an incoming call hid the approval.
+        if crate::Call::get(&self.main).get_asks() {
+            return;
+        }
         let request = request.parse().ok();
         if allow
             && self

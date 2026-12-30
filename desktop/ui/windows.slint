@@ -44,8 +44,9 @@ component Column inherits Rectangle {
     // Instantiate only visible rows to bound layout work for long lists.
     private property <int> top: max(0, floor(-flick.content-y / root.row-height) - 1);
     clip: true;
-    // Keep keyboard navigation aligned with the visible selection.
-    changed selected => {
+    init => { root.reveal(); }
+    changed selected => { root.reveal(); }
+    function reveal() {
         if root.selected >= 0 {
             if root.selected * root.row-height + flick.content-y < 0px {
                 flick.content-y = -root.selected * root.row-height;
@@ -208,7 +209,9 @@ component Shelf inherits Rectangle {
         flick.content-x = -round(root.wanted / root.place) * root.place;
     }
     changed fits => { root.show(root.wanted); }
-    changed selected => {
+    init => { root.reveal(); }
+    changed selected => { root.reveal(); }
+    function reveal() {
         if root.selected >= 0 {
             if root.selected * root.place < root.wanted { root.show(root.selected * root.place); }
             else if (root.selected + 1 - root.fits) * root.place > root.wanted { root.show((root.selected + 1 - root.fits) * root.place); }
@@ -315,7 +318,8 @@ export component MainWindow inherits Window {
     // at the minimum size of `ChatWindow`. Smaller pages hide their buttons.
     min-width: !root.joined ? 220px : root.layout == 2 ? 280px : 340px;
     // Reserve the strip during the whole call so another chat can't resize the window.
-    min-height: Frame.title + 2 * Frame.unit + (!root.joined ? 104px : root.layout == 2 ? 314px : 210px) + root.strip;
+    private property <bool> approval: Agents.here && Agents.requests.length > 0;
+    min-height: Frame.title + 2 * Frame.unit + (!root.joined ? (root.approval ? 250px : 104px) : root.layout == 2 ? 314px : 210px) + root.strip;
     default-font-family: "Scada";
     default-font-size: 12px;
 
@@ -339,6 +343,11 @@ export component MainWindow inherits Window {
         if !Start.open && root.joined && root.layout == 1: Rectangle { x: root.side; y: Frame.title; width: 1px; height: parent.height - Frame.title; background: Skin.line; }
         if !Start.open && root.joined && root.layout == 2: Rectangle { y: Frame.title + 103px + root.call; height: 1px; background: Skin.line; }
         if !Start.open: keys := FocusScope {
+            function choose(id: string) {
+                if !root.joined { keys.focus(); }
+                root.pick(id);
+                if root.joined { Talk.picks += 1; }
+            }
             x: 0px; y: Frame.title;
             width: root.layout == 2 ? parent.width : root.side;
             height: root.layout == 2 ? 104px + root.call : parent.height - Frame.title;
@@ -358,7 +367,7 @@ export component MainWindow inherits Window {
                 width: parent.width + 1px;
                 height: parent.height - self.y - me.height - root.call;
                 chats: root.chats; selected: root.selected; narrow: root.narrow; searching: root.searching;
-                pick(id) => { keys.focus(); root.pick(id); }
+                pick(id) => { keys.choose(id); }
             }
             for call in Call.now: Rectangle {
                 x: 0px; y: root.layout == 2 ? 104px : parent.height - me.height - root.call;
@@ -375,7 +384,7 @@ export component MainWindow inherits Window {
                 x: 0px; y: 0px; height: 104px;
                 width: parent.width - root.block - 12px;
                 chats: root.chats; selected: root.selected; searching: root.searching;
-                pick(id) => { keys.focus(); root.pick(id); }
+                pick(id) => { keys.choose(id); }
             }
             if root.layout == 2: Finder { x: parent.width - self.width - 6px; y: 60px; width: root.block; query <=> root.query; order: root.order; orders: root.orders; search(text) => { root.search(text); } add => { root.add(); } }
         }

@@ -261,6 +261,44 @@ fn a_hidden_message_list_is_not_marked_seen() {
 }
 
 #[test]
+fn send_approval_shows_the_end_of_the_recipient_name() {
+    use crate::{AgentRequest, Agents};
+
+    slint::platform::set_platform(Box::new(Offscreen)).unwrap();
+    let chat = ChatWindow::new().unwrap();
+    let window = chat.window();
+    window.set_size(LogicalSize::new(280.0, 240.0));
+    let panel = Agents::get(&chat);
+    panel.set_here(true);
+    panel.set_can_answer(true);
+    chat.show().unwrap();
+    let render = |suffix: char| {
+        let request = AgentRequest {
+            title: format!("Send to {}{suffix}", "W".repeat(31)).into(),
+            what: "An agent wrote this".into(),
+            text: "Hello".into(),
+            action: "Send".into(),
+            ..Default::default()
+        };
+        panel.set_requests(ModelRc::new(VecModel::from(vec![request])));
+        draw(window);
+        window.take_snapshot().unwrap().as_bytes().to_vec()
+    };
+    assert!(render('A') != render('B'));
+    let call = crate::Call::get(&chat);
+    call.set_here(true);
+    call.set_now(ModelRc::new(VecModel::from(vec![crate::CallItem {
+        stage: "asks".into(),
+        ..Default::default()
+    }])));
+    // No approval controls or message may remain behind the call.
+    let ringing = render('A');
+    panel.set_here(false);
+    assert!(ringing == render('B'));
+    chat.hide().unwrap();
+}
+
+#[test]
 fn switching_between_requests_with_the_same_name_resets_the_scroll() {
     use crate::Invite;
 

@@ -6,7 +6,7 @@ display name. There is no online account to register.
 ## Connect two profiles
 
 1. On each computer, enter a name under **Create your profile** and select
-   **Create**. This is the name your friend will see.
+   **Create**. Friends see this name. You can't change it later.
 2. One of you opens **Add Friend**, selects **Create Code**, then **Copy Code**.
    Share the code privately and keep Damson open.
 3. The other person opens **Add Friend**, pastes the code under **Got a code?**
@@ -47,6 +47,9 @@ pair with a saved contact. A new request you send at the limit can use up
 the other person's code even if you can't add them.
 
 ## Messages and delivery
+
+Damson shows incoming messages and calls in the app. It doesn't play an
+alert or send a system notification when the window is minimized.
 
 Damson saves unsent drafts locally. **Search** works offline and shows up
 to 50 matches in the current conversation, newest first.

@@ -4,6 +4,9 @@ Damson works on its own. Starting it through AgentHub adds **Agent Access**
 to the desktop app. The messaging protocol and local profile are the same
 in both modes. A friend can use either one.
 
+AgentHub adds the `damson_` prefix to tool names. When connecting an MCP
+client directly, use `link`, `read`, `draft` and `send`.
+
 ## Connect an agent
 
 1. Close any standalone windows, start Damson from AgentHub and open a profile.
@@ -17,7 +20,8 @@ in both modes. A friend can use either one.
    this connection and only for the actions you allowed.
 
 **Ask every time** shows one request at a time. If you leave it unanswered
-for 40 seconds, Damson declines it. After you decline a request or it expires,
+for 40 seconds, Damson declines it. While a call rings, the request stays
+hidden and its timer keeps running. After you decline a request or it expires,
 Damson refuses new requests that need approval for 10 seconds. After you
 approve one, the delay is 2 seconds. These limits apply across chats.
 
@@ -41,8 +45,8 @@ You can enable it again after the limit clears.
 
 Set an action to **Never** to withdraw that permission. **Disconnect** ends
 access for the whole connection. Grants expire when the connection or profile
-session ends. Revoking access cannot recall text already shared or cancel a
-message already queued.
+session ends. Revoking access cannot recall text already shared. A send
+that has passed its final permission check can still finish queuing.
 
 ## Native integration
 

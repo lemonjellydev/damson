@@ -220,6 +220,8 @@ export global Talk {
     // Whether the newest row is visible.
     in-out property <bool> at-end: true;
     callback looked();
+    // A repeat click on the selected chat also returns focus to the editor.
+    in-out property <int> picks;
     // A sequence number distinguishes repeated secondary clicks at the same position.
     in property <int> right-clicks;
     in-out property <string> draft;

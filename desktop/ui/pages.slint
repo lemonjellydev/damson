@@ -125,7 +125,18 @@ export component AddPage inherits Rectangle {
             }
             if Invite.code != "": HorizontalLayout {
                 spacing: 6px; alignment: start;
-                TextButton { label: "Copy Code"; on: true; clicked => { copied.text = Invite.code; copied.select-all(); copied.copy(); copied.text = ""; } }
+                TextButton {
+                    width: 76px; label: shown.running ? "Copied" : "Copy Code"; on: true;
+                    clicked => {
+                        copied.text = Invite.code;
+                        copied.select-all();
+                        copied.copy();
+                        copied.text = "";
+                        if shown.running { shown.restart(); }
+                        shown.running = true;
+                    }
+                }
+                shown := Timer { interval: 2s; running: false; triggered => { self.running = false; } }
                 TextButton { label: "Revoke"; clicked => { Invite.revoke(); } }
                 Rectangle { width: 6px; }
                 Label { text: Invite.expires; color: Skin.dim; }
@@ -633,7 +644,7 @@ export component StartPage inherits Rectangle {
                 height: 28px;
                 private property <bool> can-create: !Start.busy && Start.has-name(name.text);
                 function create() { if self.can-create { Start.create(name.text); } }
-                name := Line1 { x: 0px; width: parent.width - 86px; hint: "Your name"; label: "Your name"; accepted => { parent.create(); } }
+                name := Line1 { x: 0px; width: parent.width - 86px; hint: "Your name"; label: "Your name"; init => { if !root.some { self.write(); } } accepted => { parent.create(); } }
                 TextButton { x: parent.width - 80px; width: 80px; height: 28px; label: "Create"; on: self.enabled; enabled: parent.can-create; clicked => { parent.create(); } }
             }
             Paragraph {
