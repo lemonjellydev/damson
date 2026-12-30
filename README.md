@@ -26,6 +26,7 @@ Damson needs macOS 14.4 or later.
 - Add friends with a one-time code and connect over the Internet.
 - Connect directly when possible, with automatic relay fallback.
 - Search conversations offline and queue messages until you both reconnect.
+- Reply to messages, react with smileys and see when a friend is typing.
 - Share files up to 100 MB and view pictures, GIFs and MP4 videos in chat.
 - Make voice calls and share a window or your entire screen.
 - Open a chat in its own window and customize the layout, theme and shortcuts.

@@ -5,7 +5,7 @@ use super::devices::Devices;
 use super::screen::{Channel, Screens};
 use super::{Bond, CallEnd, CallId, CallPhase, CallState, ChatId, Tell, Ticket, Voice, Worker};
 use crate::link::Ask;
-use crate::link::Device;
+use crate::link::{Device, Speaking};
 use damson_transport::Bulk;
 use damson_transport::voice::{CallEvent, CallId as Token};
 use std::time::{Duration, Instant};
@@ -39,6 +39,7 @@ pub(super) struct Media {
     crossed: bool,
     devices: Option<Devices>,
     reported: Option<(Device, Device)>,
+    speaking: Speaking,
 }
 impl Media {
     fn matches(&self, chat: ChatId, key: Token) -> bool {
@@ -96,6 +97,7 @@ impl Worker<'_> {
             screens: Screens::default(),
             devices: None,
             reported: None,
+            speaking: Speaking::default(),
         });
         self.out.emit(Tell::Call(state));
     }
@@ -475,6 +477,11 @@ impl Worker<'_> {
                 self.end_call(call);
                 return false;
             }
+        }
+        let now = self.out.audio.speaking(call);
+        if m.speaking != now {
+            m.speaking = now;
+            self.out.emit(Tell::Speaking { call, now });
         }
         if let Some(data) = self.out.audio.outgoing(m.state.id) {
             let i = m.state.chat.0 as usize;

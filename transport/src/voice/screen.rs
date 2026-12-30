@@ -333,12 +333,9 @@ impl Call {
 impl Session {
     /// This capability is negotiated only inside the confirmed profile channel.
     pub fn supports_screen(&self) -> bool {
-        self.link.as_ref().is_some_and(|link| {
-            matches!(
-                link.protocol,
-                crate::tls::Protocol::Screen | crate::tls::Protocol::Timed
-            )
-        })
+        self.link
+            .as_ref()
+            .is_some_and(|link| link.protocol >= crate::tls::Protocol::Screen)
     }
 
     fn shared(&mut self, id: CallId) -> io::Result<(u128, &mut Sharing)> {

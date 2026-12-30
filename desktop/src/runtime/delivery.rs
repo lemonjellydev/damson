@@ -1,13 +1,13 @@
 //! Derive every displayed delivery status from the current attempt and
 //! authenticated storage. Reconciliation is a read, never another send.
-use super::{Talk, Worker, deadline};
+use super::{Talk, Worker, deadline, profile::Store, social};
 use crate::link::*;
 use damson_core::{
     MessageError, MessageKey,
     history::{Content, Entry, FileStatus, Key},
     sqlite::Error,
 };
-use damson_transport::{Event, ReceiveError};
+use damson_transport::{Event, ProfileEvent, ReceiveError, SocialEvent};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -76,6 +76,11 @@ impl<const BURST: u32> TextPace<BURST> {
         // Pairing can drain several buffered texts without pausing. Limit
         // the next wait to two turns even after that drain.
         self.finish = Some(finish.min(now + Self::TURN * (BURST + 1)));
+    }
+
+    #[cfg(test)]
+    pub(super) fn charged(&self) -> bool {
+        self.finish.is_some()
     }
 
     pub(super) fn resume(&self, now: Instant) -> Option<Instant> {
@@ -168,6 +173,19 @@ pub(super) fn body(entry: Entry, talk: &Talk) -> Body {
     }
 }
 
+fn row(store: &Store, id: RowId, entry: Entry, talk: &Talk) -> Row {
+    let quote = entry.answers.map(|key| social::quote(store, key));
+    let reactions = match entry.content {
+        Content::Text(_) => social::reactions(store, entry.key.peer(), id),
+        Content::File(_) => Reactions::default(),
+    };
+    Row {
+        quote,
+        reactions,
+        ..Row::new(id, body(entry, talk))
+    }
+}
+
 impl Worker<'_> {
     pub(super) fn page(&mut self, chat: ChatId, older: bool) {
         let t = &mut self.talks[chat.0 as usize];
@@ -198,11 +216,10 @@ impl Worker<'_> {
                         {
                             return live;
                         }
-                        let body = entry.map(|e| body(e, t)).unwrap_or(Body::Unreadable);
-                        Row {
-                            id: RowId(pos),
-                            at: None,
-                            body,
+                        let id = RowId(pos);
+                        match entry {
+                            Ok(entry) => row(&self.profile.history, id, entry, t),
+                            Err(_) => Row::new(id, Body::Unreadable),
                         }
                     })
                     .collect();
@@ -212,6 +229,7 @@ impl Worker<'_> {
                     older,
                     more: t.older.is_some(),
                 });
+                self.show_read(chat);
             }
             Err(e) => self.out.emit(Tell::NoHistory {
                 chat,
@@ -230,21 +248,15 @@ impl Worker<'_> {
         if unread && t.unread.len() < 10_000 {
             t.unread.push_back(id);
         }
-        self.out.emit(Tell::Row {
-            chat,
-            row: Row {
-                id,
-                at: None,
-                body: body(entry, t),
-            },
-        });
+        let row = row(&self.profile.history, id, entry, t);
+        self.out.emit(Tell::Row { chat, row });
         if unread || newer {
             self.chats();
         }
     }
 
     /// Display the stored entry and return its byte length if it is text.
-    fn refresh(&mut self, chat: ChatId, key: Key, unread: bool) -> Option<usize> {
+    pub(super) fn refresh(&mut self, chat: ChatId, key: Key, unread: bool) -> Option<usize> {
         let why = match self.profile.history.locate(key) {
             Ok(Some((pos, entry))) => {
                 let size = entry.text().map(str::len);
@@ -275,8 +287,15 @@ impl Worker<'_> {
         }
     }
 
-    pub(super) fn send(&mut self, chat: ChatId, ticket: Ticket, text: String) {
-        self.submit_text(chat, ticket, text, || true);
+    pub(super) fn send(
+        &mut self,
+        chat: ChatId,
+        ticket: Ticket,
+        text: String,
+        answers: Option<RowId>,
+    ) {
+        self.talks[chat.0 as usize].exchange.sent();
+        self.submit_text(chat, ticket, text, answers, || true);
     }
 
     /// Only a committed local enqueue returns true. The recipient's receipt
@@ -286,6 +305,7 @@ impl Worker<'_> {
         chat: ChatId,
         ticket: Ticket,
         text: String,
+        answers: Option<RowId>,
         allowed: impl FnOnce() -> bool,
     ) -> bool {
         let i = chat.0 as usize;
@@ -312,6 +332,20 @@ impl Worker<'_> {
             refuse(Problem::NotConnected);
             return false;
         }
+        let answers = match answers {
+            None => None,
+            Some(row) => match self.profile.history.text_key(friend.peer, row.0) {
+                Ok(Some(key)) => Some(key),
+                Ok(None) => {
+                    refuse(Problem::DamagedRecord);
+                    return false;
+                }
+                Err(e) => {
+                    refuse(problem(e));
+                    return false;
+                }
+            },
+        };
         let Ok(random) = super::vault::random() else {
             refuse(Problem::KeysUnavailable);
             return false;
@@ -325,6 +359,10 @@ impl Worker<'_> {
             self.profile
                 .history
                 .enqueue_if_authorized(key, &text, &route, allowed)
+        } else if let Some(answers) = answers {
+            self.profile
+                .history
+                .enqueue_reply(key, &text, answers, &route)
         } else {
             self.profile.history.enqueue(key, &text, &route)
         };
@@ -597,9 +635,24 @@ impl Worker<'_> {
                 self.talks[i].sending = None;
                 self.talks[i].retry_text = None;
                 self.talks[i].queued.retain(|pending| *pending != key);
+                // A reaction to this text may have waited for it.
+                self.talks[i].exchange.reacting = true;
                 self.refresh(chat, Key::Outgoing(key), false);
             }
             Ok(Some(Event::Status)) => self.chats(),
+            // A new name, reaction or read mark can write to the disk like a text.
+            Ok(Some(Event::Profile(event))) => {
+                if event == ProfileEvent::Changed {
+                    self.talks[i].incoming_text.charge(now, 0);
+                }
+                self.profile_event(i, event);
+            }
+            Ok(Some(Event::Social(event))) => {
+                if !matches!(event, SocialEvent::Typing) {
+                    self.talks[i].incoming_text.charge(now, 0);
+                }
+                self.social_event(i, event);
+            }
             Ok(Some(Event::Call(e))) => self.audio(chat, e),
             Ok(Some(Event::File(event))) => self.file_event(chat, event),
             Ok(Some(Event::IgnoredReceipt)) => {}
@@ -642,6 +695,7 @@ impl Worker<'_> {
         let Some(mut session) = t.session.take() else {
             return;
         };
+        t.exchange = Default::default();
         session.swap_ring_history(&mut t.rings);
         if !self.profile.friend(ChatId(i as u64)).can_connect() {
             session.interrupt();

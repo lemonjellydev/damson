@@ -23,6 +23,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             ),
             ("src/runtime/devices/queue.m", "queue.o", "-fobjc-arc"),
             ("src/hotkeys/mac.c", "hotkeys.o", "-std=c11"),
+            ("src/notify/mac.m", "notify.o", "-fobjc-arc"),
             ("src/runtime/screen/capture.m", "capture.o", "-fobjc-arc"),
         ] {
             println!("cargo:rerun-if-changed={source}");
@@ -51,6 +52,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             "CoreVideo",
             "ImageIO",
             "ScreenCaptureKit",
+            "AppKit",
+            "UserNotifications",
         ] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
@@ -62,7 +65,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         const ICON: &str = "logo/damson.ico";
         println!("cargo:rerun-if-changed={ICON}");
         let file = Path::new(&env::var("OUT_DIR")?).join("icon.res");
-        let resources = resources(&fs::read(ICON)?).ok_or("damaged icon file")?;
+        let mut resources = resources(&fs::read(ICON)?).ok_or("damaged icon file")?;
+        resources.extend(entry(16, 1, &version()?));
         fs::write(&file, resources)?;
         println!("cargo:rustc-link-arg-bins={}", file.display());
     }
@@ -93,6 +97,92 @@ fn resources(ico: &[u8]) -> Option<Vec<u8>> {
     }
     out.extend(entry(ICON_GROUP, 1, &group));
     Some(out)
+}
+
+/// Version information. Windows shows the description as the name of the program,
+/// for example in banners, Task Manager and firewall questions.
+fn version() -> Result<Vec<u8>, Box<dyn Error>> {
+    let version = env::var("CARGO_PKG_VERSION")?;
+    let parts = ["MAJOR", "MINOR", "PATCH"].map(|n| env::var(format!("CARGO_PKG_VERSION_{n}")));
+    let [major, minor, patch] = parts.map(|n| n.map(|n| n.parse::<u16>()));
+    let [major, minor, patch] = [major??, minor??, patch??].map(u32::from);
+    let number = [major << 16 | minor, patch << 16];
+    // VS_FIXEDFILEINFO: signature, structure version, file and product version,
+    // flag mask, flags, NT, application, no subtype and no date.
+    let [high, low] = number;
+    let fixed = [
+        0xFEEF_04BD,
+        0x1_0000,
+        high,
+        low,
+        high,
+        low,
+        0x3F,
+        0,
+        0x4_0004,
+        1,
+        0,
+        0,
+        0,
+    ];
+    let strings = [
+        ("FileDescription", "Damson"),
+        ("FileVersion", &version),
+        ("ProductName", "Damson"),
+        ("ProductVersion", &version),
+    ];
+    let strings: Vec<_> = strings
+        .iter()
+        .flat_map(|(key, text)| {
+            let text: Vec<_> = text
+                .encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            block(key, true, &text, &[])
+        })
+        .collect();
+    // American English in Unicode, as text for the table and as numbers for the list.
+    let table = block(
+        "StringFileInfo",
+        true,
+        &[],
+        &block("040904B0", true, &[], &strings),
+    );
+    let list = [0x0409, 0x04B0].map(u16::to_le_bytes).concat();
+    let list = block(
+        "VarFileInfo",
+        true,
+        &[],
+        &block("Translation", false, &list, &[]),
+    );
+    let fixed = fixed.map(u32::to_le_bytes).concat();
+    Ok(block(
+        "VS_VERSION_INFO",
+        false,
+        &fixed,
+        &[table, list].concat(),
+    ))
+}
+
+/// One nested part of the version information, aligned to 4 bytes.
+fn block(key: &str, text: bool, value: &[u8], children: &[u8]) -> Vec<u8> {
+    // The length of a text counts UTF-16 units.
+    let length = if text { value.len() / 2 } else { value.len() };
+    let mut out = vec![0; 2];
+    out.extend((length as u16).to_le_bytes());
+    out.extend(u16::from(text).to_le_bytes());
+    out.extend(key.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    out.resize(out.len().next_multiple_of(4), 0);
+    out.extend(value);
+    if !children.is_empty() {
+        out.resize(out.len().next_multiple_of(4), 0);
+        out.extend(children);
+    }
+    let length = out.len() as u16;
+    out[..2].copy_from_slice(&length.to_le_bytes());
+    out.resize(out.len().next_multiple_of(4), 0);
+    out
 }
 
 fn entry(kind: u16, number: u16, data: &[u8]) -> Vec<u8> {

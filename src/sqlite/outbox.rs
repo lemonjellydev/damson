@@ -204,7 +204,18 @@ impl SqliteHistory<EncryptedRecords> {
         text: &str,
         secret: &[u8; 32],
     ) -> Result<bool, Error> {
-        self.enqueue_text(key, text, secret, true, || true)
+        self.enqueue_text(key, text, None, secret, true, || true)
+    }
+
+    /// Like `enqueue`, for a text that answers an earlier one with this peer.
+    pub fn enqueue_reply(
+        &mut self,
+        key: MessageKey,
+        text: &str,
+        answers: Key,
+        secret: &[u8; 32],
+    ) -> Result<bool, Error> {
+        self.enqueue_text(key, text, Some(answers), secret, true, || true)
     }
 
     /// Enqueue text independently of the user's draft. Evaluate the authority
@@ -217,13 +228,14 @@ impl SqliteHistory<EncryptedRecords> {
         secret: &[u8; 32],
         authorized: impl FnOnce() -> bool,
     ) -> Result<bool, Error> {
-        self.enqueue_text(key, text, secret, false, authorized)
+        self.enqueue_text(key, text, None, secret, false, authorized)
     }
 
     fn enqueue_text(
         &mut self,
         key: MessageKey,
         text: &str,
+        answers: Option<Key>,
         secret: &[u8; 32],
         consume_draft: bool,
         authorized: impl FnOnce() -> bool,
@@ -232,6 +244,7 @@ impl SqliteHistory<EncryptedRecords> {
         let entry = Entry {
             key: Key::Outgoing(key),
             content: Content::Text(text.to_owned()),
+            answers,
             confirmation: None,
         };
         let previous = self.insert_with(entry, consume_draft, |tx, p, position| {
@@ -309,6 +322,10 @@ impl SqliteHistory<EncryptedRecords> {
         };
         validate::<()>(&text).map_err(|_| Error::DamagedRecord)?;
         tx.commit()?;
-        Ok(Some(QueuedText { key, text }))
+        Ok(Some(QueuedText {
+            key,
+            text,
+            answers: entry.answers,
+        }))
     }
 }

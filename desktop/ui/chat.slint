@@ -1,8 +1,8 @@
 // Renders conversation history, transfer actions and the draft editor.
 // Scroll and focus state belong to the window hosting the conversation.
 import { ListView } from "std-widgets.slint";
-import { Agents, Art, Bell, Call, Clip, Line, Lookup, Menu, Mine, Person, Question, Shortcuts, Shown, Skin, Talk, Tip } from "shared.slint";
-import { Glyph, GlyphButton, Label, Portrait, TextButton, ThinBar } from "parts.slint";
+import { Agents, Art, Bell, Call, Clip, Line, Lookup, Menu, Mine, Person, Question, Shortcuts, Shown, Skin, Smile, Smileys, Talk, Tip } from "shared.slint";
+import { Glyph, GlyphButton, Label, Portrait, Reel, Smiley, TextButton, ThinBar } from "parts.slint";
 import { CallPanel } from "call.slint";
 import { Player, PlayMark } from "player.slint";
 import { Head, Well } from "head.slint";
@@ -21,6 +21,91 @@ component Mark inherits Rectangle {
         }
     }
     Glyph { width: root.size; height: root.size; kind: root.kind; ink: Skin.dim; }
+}
+
+// What can be done with a text, in its corner while the mouse is on it. The
+// buttons stay inside the row, or the row above would take the mouse.
+component Actions inherits Rectangle {
+    callback react(length, length);
+    callback reply();
+    callback menu(length, length);
+    width: 72px; height: 24px;
+    background: Skin.field;
+    border-width: 1px;
+    border-color: Skin.line;
+    border-radius: 5px;
+    face := GlyphButton { x: 2px; y: 1px; small: true; smiley: 0; above: true; label: "React"; clicked => { root.react(face.absolute-position.x, face.absolute-position.y + 26px); } }
+    GlyphButton { x: 25px; y: 1px; small: true; glyph: "reply"; above: true; label: "Reply"; clicked => { root.reply(); } }
+    more := GlyphButton { x: 48px; y: 1px; small: true; glyph: "more"; above: true; label: "More"; clicked => { root.menu(more.absolute-position.x - 60px, more.absolute-position.y + 26px); } }
+}
+
+// The smileys under a message. As many as fit, then how many more there are.
+component Reactions inherits HorizontalLayout {
+    in property <[Smile]> all;
+    in property <int> most;
+    callback toggle(int);
+    height: 24px;
+    spacing: 4px;
+    alignment: start;
+    for one[i] in root.all: chip := Rectangle {
+        private property <string> label: one.name + (one.mine && one.theirs ? " from you and " + Talk.name : one.mine ? " from you" : " from " + Talk.name);
+        visible: i < root.most;
+        width: i < root.most ? count.preferred-width + 34px : 0px;
+        border-radius: 5px;
+        border-width: 1px;
+        border-color: one.mine ? Skin.accent : Skin.line;
+        background: one.mine ? Skin.accent.transparentize(0.82) : over.has-hover ? Skin.line.transparentize(0.4) : Skin.line.transparentize(0.7);
+        accessible-role: button;
+        accessible-label: self.label;
+        accessible-checkable: true;
+        accessible-checked: one.mine;
+        accessible-enabled: !Talk.read-only;
+        accessible-action-default => { root.toggle(one.id); }
+        over := TouchArea {
+            enabled: !Talk.read-only;
+            clicked => { Tip.text = ""; root.toggle(one.id); }
+            changed has-hover => {
+                if self.has-hover { Tip.show(chip.label, chip.absolute-position.x + chip.width / 2, chip.absolute-position.y - 26px); }
+                else if Tip.text == chip.label { Tip.text = ""; }
+            }
+        }
+        Smiley { x: 6px; y: 4px; width: 16px; height: 16px; smiley: one.id; }
+        count := Label { x: 27px; y: 0px; height: 23px; text: one.count; color: one.mine ? Skin.accent-text : Skin.dim; }
+    }
+    if root.all.length > root.most: Label { height: 23px; text: "+" + (root.all.length - root.most); color: Skin.dim; }
+}
+
+// All smileys, to write one or to put one under a message.
+component SmileyPanel inherits Rectangle {
+    // Smileys that are already chosen, as bits
+    in property <int> mine;
+    in property <string> note;
+    in property <int> columns: 6;
+    callback pick(int);
+    private property <[Smile]> chosen: Smileys.under(root.mine, 0);
+    width: root.columns * 38px + 16px;
+    height: ceil(Smileys.all.length / root.columns) * 38px + 16px + (root.note != "" ? 22px : 0px);
+    background: Skin.field;
+    border-width: 1px;
+    border-color: Skin.dim;
+    border-radius: 6px;
+    TouchArea { }
+    for one in root.chosen: Rectangle {
+        x: 8px + mod(one.id, root.columns) * 38px; y: 8px + floor(one.id / root.columns) * 38px; width: 38px; height: 38px;
+        border-radius: 5px; border-width: 1px; border-color: Skin.accent;
+        background: Skin.accent.transparentize(0.82);
+    }
+    for one in Smileys.all: Rectangle {
+        x: 8px + mod(one.id, root.columns) * 38px; y: 8px + floor(one.id / root.columns) * 38px; width: 38px; height: 38px;
+        border-radius: 5px;
+        background: area.has-hover ? Skin.touch : transparent;
+        accessible-role: button;
+        accessible-label: one.name;
+        accessible-action-default => { root.pick(one.id); }
+        area := TouchArea { clicked => { root.pick(one.id); } }
+        Smiley { x: 5px; y: 5px; width: 28px; height: 28px; smiley: one.id; }
+    }
+    if root.note != "": Label { x: 12px; y: parent.height - 24px; height: 15px; width: parent.width - 24px; text: root.note; font-size: 11px; color: Skin.dim; overflow: elide; }
 }
 
 // Elide the middle of long file names to keep the extension visible.
@@ -136,39 +221,58 @@ component Shot inherits Rectangle {
 // reserves a sender column instead of an avatar.
 component Post inherits Rectangle {
     in property <Line> line;
+    // Marked after a jump from its answer
+    in property <bool> found;
     callback menu(length, length);
+    callback react(length, length);
+    callback reply();
+    callback toggle(int);
+    callback look(string);
     private property <bool> compact: Talk.compact;
     private property <length> names: root.width < 440px ? 66px : 84px;
     private property <length> left: root.compact ? root.names + 14px : 66px;
     // Reserve trailing space for timestamps and delivery indicators.
     private property <length> edge: root.compact ? 78px : 40px;
     private property <length> room: root.width - root.left - root.edge;
-    private property <length> top: line.space + (line.first && !root.compact ? 21px : 0px);
+    private property <length> quote: line.quote != "" ? 20px : 0px;
+    private property <length> top: line.space + root.quote + (line.first && !root.compact ? 21px : 0px);
+    private property <bool> words: line.kind == "text" || line.kind == "smileys";
+    private property <[Smile]> smileys: Smileys.under(line.my-smileys, line.their-smileys);
+    private property <length> below: root.smileys.length > 0 ? 29px : 0px;
     private property <bool> file: line.kind == "file";
     private property <bool> shot: line.kind == "picture";
     private property <length> shot-most: min(line.wide, root.compact ? 240px : 320px);
     private property <length> shot-width: min(root.shot-most, root.room);
-    private property <length> body: root.file ? 52px : root.shot ? max(24px, round(line.high * (root.shot-width / max(line.wide, 1px)) / 1px) * 1px) : max(18px, ceil(text.preferred-height / 1px) * 1px);
-    height: root.top + root.body + (root.file || root.shot ? 4px : 1px) + (line.note != "" ? 18px : 0px);
+    private property <length> body: root.file ? 52px : line.kind == "smileys" ? 40px : root.shot ? max(24px, round(line.high * (root.shot-width / max(line.wide, 1px)) / 1px) * 1px) : max(18px, ceil(text.preferred-height / 1px) * 1px);
+    height: root.top + root.body + (root.file || root.shot ? 4px : 1px) + root.below + (line.note != "" ? 18px : 0px);
     accessible-role: list-item;
-    accessible-label: line.name + ": " + line.label + (line.detail != "" ? ", " + line.detail : "") + (line.mark != "" ? ", " + line.mark : "") + (line.note != "" && line.mark != "queued" ? ", " + line.note : "");
+    accessible-label: line.name + (line.quote != "" ? ", answering " + quoted.text : "") + ": " + line.label + (line.detail != "" ? ", " + line.detail : "") + (line.mark != "" ? ", " + line.mark : "") + (line.note != "" && line.mark != "queued" ? ", " + line.note : "");
+    accessible-action-default => { root.menu(root.absolute-position.x + root.left, root.absolute-position.y + root.top); }
     // Forward the window's secondary click because selectable text consumes the pointer event.
     private property <int> right-clicks: Talk.right-clicks;
     changed right-clicks => { if over.has-hover { root.menu(over.absolute-position.x + over.mouse-x, over.absolute-position.y + over.mouse-y); } }
     over := TouchArea {
         if over.has-hover: Rectangle { x: 6px; y: line.space - 3px; width: parent.width - 12px; height: parent.height - line.space + 5px; border-radius: 5px; background: Skin.touch; }
-        if line.first && !root.compact: Portrait { x: 16px; y: line.space + 1px; width: 38px; height: 38px; plain: true; initial: line.mine ? Mine.initial : Talk.initial; }
-        if line.first && !root.compact: Label { x: root.left; y: line.space; height: 19px; width: min(self.preferred-width, root.room); text: line.name; font-size: 14px; font-weight: 700; color: line.mine ? Skin.accent-text : Skin.text; overflow: elide; }
-        if line.first && !root.compact: Label { x: root.left + min(name.preferred-width, root.room) + 9px; y: line.space + 2px; height: 17px; text: line.clock; font-size: 11px; color: Skin.dim; }
+        if root.found: Rectangle { x: 6px; y: line.space - 3px; width: parent.width - 12px; height: parent.height - line.space + 5px; border-radius: 5px; background: Skin.accent.transparentize(0.82); }
+        if line.quote != "": Rectangle {
+            x: root.compact ? root.left : 34px; y: line.space; height: 18px; width: root.left + root.room - self.x;
+            Path { x: 0px; y: 8px; width: root.compact ? 14px : 26px; height: 10px; viewbox-width: root.compact ? 14 : 26; viewbox-height: 10; commands: root.compact ? "M1 10V5C1 2 3 1 5 1H13" : "M1 10V5C1 2 3 1 5 1H25"; stroke: Skin.line.mix(Skin.dim, 0.5); stroke-width: 1.5px; }
+            Label { x: root.compact ? 19px : 32px; y: 0px; height: 16px; width: parent.width - self.x; text: quoted.text; color: jump.has-hover && jump.enabled ? Skin.text : Skin.dim; overflow: elide; }
+            jump := TouchArea { enabled: line.quote-id != ""; mouse-cursor: self.enabled ? pointer : default; clicked => { root.look(line.quote-id); } }
+        }
+        quoted := Label { visible: false; width: 0px; text: (line.quote-known ? (line.quote-mine ? Mine.name : Talk.name) + ": " : "") + line.quote; }
+        if line.first && !root.compact: Portrait { x: 16px; y: line.space + root.quote + 1px; width: 38px; height: 38px; plain: true; initial: line.mine ? Mine.initial : Talk.initial; face: line.mine ? Mine.face : Talk.face; frame: line.mine ? Mine.frame : Talk.frame; }
+        if line.first && !root.compact: Label { x: root.left; y: line.space + root.quote; height: 19px; width: min(self.preferred-width, root.room); text: line.name; font-size: 14px; font-weight: 700; color: line.mine ? Skin.accent-text : Skin.text; overflow: elide; }
+        if line.first && !root.compact: Label { x: root.left + min(name.preferred-width, root.room) + 9px; y: line.space + root.quote + 2px; height: 17px; text: line.clock; font-size: 11px; color: Skin.dim; }
         name := Label { visible: false; text: line.name; font-size: 14px; font-weight: 700; }
         if line.first && !line.mine: who := TouchArea {
-            x: root.compact ? 6px : 16px; y: root.compact ? root.top : line.space;
+            x: root.compact ? 6px : 16px; y: root.compact ? root.top : line.space + root.quote;
             width: root.compact ? root.names : 50px + min(name.preferred-width, root.room); height: root.compact ? 18px : 19px;
             clicked => { Person.show(Talk.id, who.absolute-position.x + (root.compact ? root.names : 44px), who.absolute-position.y + 22px); }
             mouse-cursor: pointer;
         }
         if line.first && root.compact: Label { x: 6px; y: root.top; height: 18px; width: root.names; horizontal-alignment: right; text: line.name; font-size: 13px; font-weight: 700; color: line.mine ? Skin.accent-text : Skin.text; overflow: elide; }
-        if line.first && root.compact: Label { x: parent.width - self.width - 32px; y: root.top; height: 18px; text: line.clock; font-size: 11px; color: Skin.dim; }
+        if line.first && root.compact && !(over.has-hover && root.words): Label { x: parent.width - self.width - 32px; y: root.top; height: 18px; text: line.clock; font-size: 11px; color: Skin.dim; }
         if root.file: FileCard { x: root.left; y: root.top; width: min(line.view ? 340px : 290px, root.room); height: root.body; line: line; }
         if root.shot: Shot { x: root.left; y: root.top; width: root.shot-width; height: root.body; most: root.shot-most; line: line; }
         text := StyledText {
@@ -182,9 +286,15 @@ component Post inherits Rectangle {
             default-font-size: 13px;
             default-color: line.mark == "sending" || line.mark == "queued" ? Skin.dim : Skin.text;
         }
+        if line.kind == "smileys": HorizontalLayout {
+            x: root.left; y: root.top; height: 40px; spacing: 6px; alignment: start;
+            for one in Smileys.alone(line.label): Smiley { width: 40px; height: 40px; smiley: one; }
+        }
+        if root.smileys.length > 0: Reactions { x: root.left; y: root.top + root.body + (root.file || root.shot ? 4px : 1px) + 3px; width: root.room; most: max(1, floor((root.room - 24px) / 48px)); all: root.smileys; toggle(id) => { root.toggle(id); } }
         if line.mark == "delivered": Mark { x: root.width - 28px; y: root.top + root.body - 17px; kind: "check"; label: "Delivered"; size: 12px; }
         if line.note != "" && !line.calm: Glyph { x: root.left; y: parent.height - 16px; width: 13px; height: 13px; kind: "warn"; ink: Skin.problem; }
         if line.note != "": Label { x: root.left + (line.calm ? 0px : 18px); y: parent.height - 17px; height: 15px; width: root.room; text: line.note; font-size: 11px; color: line.calm ? Skin.dim : Skin.problem; overflow: elide; }
+        if over.has-hover && root.words && !Talk.read-only: Actions { x: parent.width - self.width - 32px; y: root.top - (line.first && !root.compact ? 24px : 3px); react(x, y) => { root.react(x, y); } reply => { root.reply(); } menu(x, y) => { root.menu(x, y); } }
     }
 }
 
@@ -229,7 +339,40 @@ component ChatPane inherits Rectangle {
     // Restore the caret after the current draft.
     function to-end() { input.set-selection-offsets(2147483647, 2147483647); }
     private property <string> whose: Talk.id;
-    changed whose => { root.to-end(); }
+    changed whose => { root.smileys = ""; root.found = ""; root.to-end(); }
+    // The panel is open to "write" a smiley or to "react" to the aimed message.
+    private property <string> smileys;
+    private property <length> smileys-x;
+    private property <length> smileys-y;
+    function choose-reaction(x: length, y: length) {
+        root.smileys-x = x - root.absolute-position.x;
+        root.smileys-y = y - root.absolute-position.y;
+        root.smileys = "react";
+        // The editor handles Escape for the panel.
+        input.focus();
+    }
+    function choose-smiley(id: int) {
+        if root.smileys == "react" { Smileys.react(root.aim-chat, root.aim-id, id); }
+        else {
+            input.focus();
+            root.caret = Smileys.write(id, min(input.anchor-position-byte-offset, input.cursor-position-byte-offset), max(input.anchor-position-byte-offset, input.cursor-position-byte-offset));
+            input.set-selection-offsets(root.caret, root.caret);
+        }
+        root.smileys = "";
+    }
+    private property <int> caret;
+    // Row that is marked for a moment after a jump to it
+    private property <string> found;
+    Timer { interval: 1.5s; running: root.found != ""; triggered => { root.found = ""; } }
+    function look(id: string) {
+        root.place = Talk.place(id);
+        if root.place >= 0 {
+            log.ensure-row-visible(root.place, ScrollBehavior.instant);
+            root.follow-from-here();
+            root.found = id;
+        }
+    }
+    private property <int> place;
     private property <int> picks: Talk.picks;
     changed picks => { root.resume(); }
     private property <bool> joined: Talk.joined;
@@ -243,11 +386,12 @@ component ChatPane inherits Rectangle {
     changed notified => { if !root.notified && !Bell.focused { root.resume(); } }
     // Scroll long drafts inside the editor before they displace the header or notice.
     private property <length> preferred-writer: max(22px, min(110px, input.preferred-height + 4px));
-    private property <length> available: root.height - 48px - root.call - root.tray - 20px - (root.notice ? 42px : 0px);
+    private property <length> available: root.height - 48px - root.call - root.tray - root.answers - 20px - (root.notice ? 42px : 0px);
     private property <length> writer: min(root.preferred-writer, max(22px, root.available - 36px));
     private property <bool> tight: root.available < 62px;
     private property <length> tray: Talk.parcel ? 62px : 0px;
-    private property <length> foot: root.writer + 20px + root.tray;
+    private property <length> answers: Talk.answers != "" ? 30px : 0px;
+    private property <length> foot: root.writer + 20px + root.tray + root.answers;
     // Preserve the draft when the conversation becomes read-only.
     private property <bool> closed: Talk.read-only;
     // Refocus the editor so the input method picks up changes to read-only state.
@@ -263,6 +407,7 @@ component ChatPane inherits Rectangle {
     private property <string> aim-chat;
     private property <string> aim-id;
     private property <bool> aim-kept;
+    private property <int> aim-smileys;
     private property <int> times: Menu.times;
     changed times => {
         if Menu.from == "write" {
@@ -271,14 +416,21 @@ component ChatPane inherits Rectangle {
             if Menu.picked == "Paste" { input.paste(); }
             if Menu.picked == "Select All" { input.select-all(); }
         }
-        if Menu.from == "message" && Menu.picked != "Copy" && Menu.picked != "Copy Name" {
+        if Menu.from == "message" && Menu.picked == "React…" { root.choose-reaction(Menu.x, Menu.y); }
+        else if Menu.from == "message" && Menu.picked == "Reply" { root.reply(); }
+        else if Menu.from == "message" && Menu.picked != "Copy" && Menu.picked != "Copy Name" {
             if root.aim-kept { Talk.export(root.aim-chat, Menu.picked, root.aim-id); }
             else { Talk.file(root.aim-chat, Menu.picked, root.aim-id); }
         }
         else if Menu.from == "message" { clipboard.text = root.aim; clipboard.select-all(); clipboard.copy(); clipboard.text = ""; }
     }
+    function reply() { Smileys.reply(root.aim-chat, root.aim-id); input.focus(); }
     // Use a hidden text field for native clipboard operations.
     clipboard := TextInput { visible: false; width: 1px; height: 1px; }
+
+    // The same person appears many times in a chat, so all of these share a reel.
+    Reel { face: Talk.face; frame <=> Talk.frame; }
+    Reel { face: Mine.face; frame <=> Mine.frame; }
 
     Head {
         person: true;
@@ -288,7 +440,7 @@ component ChatPane inherits Rectangle {
     }
 
     // A watched screen leaves room for the heading, the editor and some messages.
-    private property <length> room: max(162px, root.height - 48px - root.preferred-writer - root.tray - 20px - 110px);
+    private property <length> room: max(162px, root.height - 48px - root.preferred-writer - root.tray - root.answers - 20px - 110px);
     private property <length> screen: Call.tall > 0px ? Call.tall : min(root.height * 0.55, (root.width - 24px) / max(0.5, Call.shape) + 62px);
     // Pictures and controls share one row in a low window. A finished call only
     // leaves its result.
@@ -328,9 +480,15 @@ component ChatPane inherits Rectangle {
                         line: line;
                         init => { tall = self.height; }
                         changed height => { tall = self.height; }
+                        function aim() { root.aim = line.label; root.aim-chat = Talk.id; root.aim-id = line.id; root.aim-kept = line.kept; root.aim-smileys = line.my-smileys; }
+                        found: root.found != "" && root.found == line.id;
+                        react(x, y) => { self.aim(); root.choose-reaction(x, y); }
+                        reply => { self.aim(); root.reply(); }
+                        toggle(id) => { Smileys.react(Talk.id, line.id, id); }
+                        look(id) => { root.look(id); }
                         menu(x, y) => {
-                            root.aim = line.label; root.aim-chat = Talk.id; root.aim-id = line.id; root.aim-kept = line.kept;
-                            Menu.show("message", x, y, line.kind == "text" ? ["Copy"]
+                            self.aim();
+                            Menu.show("message", x, y, line.kind == "text" || line.kind == "smileys" ? (Talk.read-only ? ["Copy"] : ["React…", "Reply", "-", "Copy"])
                                 : line.moving ? ["Copy Name", "-", "Stop"]
                                 : line.kept && !line.answered ? (Talk.can-choose ? ["Save", "Save In…", "Copy Name"] : ["Save", "Copy Name"])
                                 : !line.offer || line.answered ? ["Copy Name"]
@@ -422,7 +580,7 @@ component ChatPane inherits Rectangle {
             if Talk.draft == "": Label {
                 x: writing.x; y: writing.y; height: 20px;
                 width: writing.width;
-                text: Talk.hint;
+                text: Talk.answers != "" && Talk.plain ? Talk.name + " won't see the quote before updating." : Talk.hint;
                 font-size: 13px;
                 color: Skin.dim;
                 overflow: elide;
@@ -437,9 +595,16 @@ component ChatPane inherits Rectangle {
                     }
                 }
             }
+            if Talk.answers != "": Rectangle {
+                x: 1px; y: 1px; width: parent.width - 2px; height: 29px;
+                Glyph { x: 13px; y: 7px; kind: "reply"; ink: Skin.accent-text; }
+                Label { x: 40px; y: 0px; height: 29px; width: parent.width - 80px; text: (Talk.answers-mine ? Mine.name : Talk.name) + ": " + Talk.answers; color: Skin.dim; overflow: elide; }
+                GlyphButton { x: parent.width - 32px; y: 1px; glyph: "close"; above: true; label: "Don't reply"; clicked => { Talk.stop-answering(); input.focus(); } }
+                Rectangle { y: 29px; height: 1px; background: Skin.line; }
+            }
             // Retain the staged attachment until an explicit send or removal.
             if Talk.parcel: Rectangle {
-                x: 10px; y: 9px; width: min(290px, parent.width - 20px); height: 52px;
+                x: 10px; y: root.answers + 9px; width: min(290px, parent.width - 20px); height: 52px;
                 border-radius: 5px; border-width: 1px; border-color: Skin.line; background: Skin.page;
                 accessible-role: text;
                 accessible-label: Talk.parcel-file + Talk.parcel-end + ", " + Talk.parcel-detail;
@@ -449,8 +614,8 @@ component ChatPane inherits Rectangle {
             }
             if !root.closed && Talk.can-choose: GlyphButton { x: 6px; y: parent.height - 35px; glyph: "plus"; above: true; label: "Add a file"; clicked => { Talk.choose(Talk.id); } }
             writing := Flickable {
-                x: Talk.can-choose && !root.closed ? 42px : 12px; y: root.tray + 10px;
-                width: parent.width - self.x - 44px;
+                x: Talk.can-choose && !root.closed ? 42px : 12px; y: root.answers + root.tray + 10px;
+                width: parent.width - self.x - 76px;
                 height: root.writer;
                 interactive: false;
                 content-width: self.width;
@@ -494,10 +659,13 @@ component ChatPane inherits Rectangle {
                             if Talk.can-submit { Talk.submit(); }
                             return accept;
                         }
+                        if event.text == Key.Escape && root.smileys != "" { root.smileys = ""; return accept; }
+                        if event.text == Key.Escape && Talk.answers != "" { Talk.stop-answering(); return accept; }
                         reject
                     }
                 }
             }
+            if !root.closed: GlyphButton { x: parent.width - 66px; y: parent.height - 35px; smiley: 0; above: true; label: "Smileys"; on: root.smileys == "write"; clicked => { root.smileys = "write"; input.focus(); } }
             if !root.closed: GlyphButton {
                 x: parent.width - 34px; y: parent.height - 35px;
                 glyph: "send"; above: true; label: "Send"; ink: Skin.accent-text;
@@ -510,6 +678,19 @@ component ChatPane inherits Rectangle {
                 Label { x: 12px; width: parent.width - 24px; height: 20px; horizontal-alignment: center; text: Talk.dropping; font-size: 13px; overflow: elide; }
             }
         }
+    }
+
+    if root.smileys != "": TouchArea { clicked => { root.smileys = ""; } }
+    if root.smileys != "": SmileyPanel {
+        private property <bool> reacting: root.smileys == "react";
+        columns: root.width < 252px ? 4 : 6;
+        x: max(4px, min(root.width - self.width - 4px, self.reacting ? root.smileys-x : root.width - self.width - 14px));
+        // Below the message, or above it where there is no room.
+        y: max(4px, !self.reacting ? root.height - root.foot - self.height - 18px
+            : root.smileys-y + self.height <= root.height - 4px ? root.smileys-y : root.smileys-y - self.height - 30px);
+        mine: self.reacting ? root.aim-smileys : 0;
+        note: self.reacting && Talk.plain ? Talk.name + " won't see it before updating." : "";
+        pick(id) => { root.choose-smiley(id); }
     }
 }
 

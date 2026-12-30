@@ -6,9 +6,10 @@ use super::{
     vault::{self, Result, Secret, disk, hex, private_directory, random},
 };
 use crate::link::{
-    Appearance, Bond, ChatId, Downloads, KeyEntry, Layout, ManageProblem, Management,
-    MediaSettings, Problem, Profile, ProfileId,
+    Alerts, Appearance, Bond, ChatId, Downloads, KeyEntry, Layout, ManageProblem, Management,
+    MediaSettings, Order, Problem, Profile, ProfileId,
     ProfileProblem::{self, *},
+    Shares, note, same_name,
 };
 use aws_lc_rs::signature::{ML_DSA_65_SIGNING, PqdsaKeyPair};
 use damson_core::{
@@ -45,12 +46,23 @@ pub(super) struct Friend {
     /// None while a first pairing is waiting for mutual persistence.
     pub bond: Option<Bond>,
     nickname: Option<String>,
+    /// Alerts about this friend are suppressed on this computer.
+    pub muted: bool,
+    pub favorite: bool,
+    pub online_alert: bool,
+    /// Stays with the history after the friendship ends.
+    pub note: String,
 }
 
 /// A retained key can reuse its own history even if pairing was interrupted
 /// before the contact became visible in the list.
 pub(super) fn has_room_for(friends: &[Friend], public: &[u8]) -> bool {
-    friends.len() < MAX_FRIENDS || friends.iter().any(|f| f.public == public)
+    contacts(friends) < MAX_FRIENDS || friends.iter().any(|f| f.public == public)
+}
+
+/// Contacts that take one of the limited places in the profile.
+pub(super) fn contacts(friends: &[Friend]) -> usize {
+    friends.iter().filter(|f| !f.vacant()).count()
 }
 
 impl Friend {
@@ -58,8 +70,20 @@ impl Friend {
         self.nickname.as_deref().unwrap_or(&self.name)
     }
 
+    /// A current friend whose name or nickname looks like this one.
+    pub fn is_called(&self, name: &str) -> bool {
+        self.bond == Some(Bond::Friend)
+            && (same_name(&self.name, name) || same_name(self.display(), name))
+    }
+
+    /// A dismissed pairing leaves an empty entry, because a ChatId is a position in
+    /// this list. It is never saved, and the next new contact takes its place.
+    pub fn vacant(&self) -> bool {
+        self.public.is_empty()
+    }
+
     pub fn can_connect(&self) -> bool {
-        matches!(self.bond, None | Some(Bond::Friend))
+        !self.vacant() && matches!(self.bond, None | Some(Bond::Friend))
     }
 
     fn flags(&self, preserve_verification: bool) -> u8 {
@@ -72,6 +96,14 @@ impl Friend {
         state
             | u8::from(preserve_verification && self.verified)
             | (u8::from(self.nickname.is_some()) << 4)
+            | (u8::from(self.muted) << 5)
+            | (u8::from(self.favorite) << 6)
+            | (u8::from(self.online_alert) << 7)
+    }
+
+    /// Whether earlier versions can't keep something about this contact.
+    fn recent(&self) -> bool {
+        self.muted || self.favorite || self.online_alert || !self.note.is_empty()
     }
 }
 
@@ -80,6 +112,8 @@ struct Book {
     status: String,
     keys: Vec<KeyEntry>,
     media: MediaSettings,
+    alerts: Alerts,
+    shares: Shares,
     name: String,
     signing: Zeroizing<Vec<u8>>,
     history: Secret,
@@ -127,18 +161,22 @@ fn field(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
 impl Book {
     fn encode(&self, preserve_verification: bool) -> Result<Zeroizing<Vec<u8>>> {
         let mut buf = Zeroizing::new(Vec::with_capacity(
-            MAX_DER + 256 + self.friends.len() * (MAX_DER + 300),
+            MAX_DER + 256 + self.friends.len() * (MAX_DER + 1400),
         ));
         // Older clients must not interpret a retired contact as a pending
         // pairing. Upgrade only when the new fields are actually needed.
+        let friends = || self.friends.iter().filter(|f| !f.vacant());
         let custom_media = self.media != MediaSettings::default();
+        let recent = !self.media.smileys
+            || self.alerts != Alerts::default()
+            || self.shares != Shares::default()
+            || self.appearance.order != Order::default()
+            || friends().any(Friend::recent);
         let extended = custom_media
+            || recent
             || !self.keys.is_empty()
             || !self.status.is_empty()
-            || self
-                .friends
-                .iter()
-                .any(|f| f.nickname.is_some() || !f.can_connect());
+            || friends().any(|f| f.nickname.is_some() || !f.can_connect());
         if !extended && self.appearance == Appearance::default() {
             buf.push(1);
         } else {
@@ -146,7 +184,9 @@ impl Book {
             let flags = u8::from(a.dark)
                 | (u8::from(a.compact) << 1)
                 | (u8::from(a.layout == Layout::Shelf) << 2);
-            let version = if custom_media {
+            let version = if recent {
+                7
+            } else if custom_media {
                 6
             } else if !self.keys.is_empty() {
                 5
@@ -167,7 +207,7 @@ impl Book {
                 buf.extend_from_slice(&(self.status.len() as u16).to_be_bytes());
                 buf.extend_from_slice(self.status.as_bytes());
             }
-            if version == 6 {
+            if version >= 6 {
                 let downloads = match self.media.downloads {
                     Downloads::Never => 0,
                     Downloads::Images => 1,
@@ -179,6 +219,26 @@ impl Book {
                         | (u8::from(!self.keys.is_empty()) << 3),
                 );
             }
+            if version == 7 {
+                buf.push(
+                    u8::from(self.alerts.quiet)
+                        | (u8::from(self.alerts.banners) << 1)
+                        | (u8::from(self.alerts.sounds) << 2)
+                        | (u8::from(self.alerts.previews) << 3)
+                        | (u8::from(!self.shares.picture) << 4)
+                        | (u8::from(!self.shares.status) << 5)
+                        | (match a.order {
+                            Order::Newest => 0,
+                            Order::Connected => 1,
+                            Order::Name => 2,
+                        } << 6),
+                );
+                buf.push(
+                    u8::from(!self.shares.typing)
+                        | (u8::from(self.shares.read) << 1)
+                        | (u8::from(!self.media.smileys) << 2),
+                );
+            }
             if !self.keys.is_empty() {
                 shortcuts::write(&mut buf, &self.keys)?;
             }
@@ -186,8 +246,8 @@ impl Book {
         field(&mut buf, self.name.as_bytes())?;
         field(&mut buf, &self.signing)?;
         buf.extend_from_slice(&self.history[..]);
-        buf.extend_from_slice(&(self.friends.len() as u16).to_be_bytes());
-        for f in &self.friends {
+        buf.extend_from_slice(&(contacts(&self.friends) as u16).to_be_bytes());
+        for f in friends() {
             buf.extend_from_slice(&f.peer.0.to_be_bytes());
             field(&mut buf, f.name.as_bytes())?;
             field(&mut buf, &f.public)?;
@@ -197,6 +257,10 @@ impl Book {
                 if let Some(label) = &f.nickname {
                     field(&mut buf, label.as_bytes())?;
                 }
+            }
+            if recent {
+                buf.extend_from_slice(&(f.note.len() as u16).to_be_bytes());
+                buf.extend_from_slice(f.note.as_bytes());
             }
             // Removed and blocked contacts retain only public identity,
             // display labels and the stable key for their local history.
@@ -215,9 +279,9 @@ impl Book {
     fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = Reader(bytes);
         let [version] = r.array()?;
-        let appearance = match version {
+        let mut appearance = match version {
             1 => Appearance::default(),
-            2..=6 => {
+            2..=7 => {
                 let [flags] = r.array()?;
                 if flags & !7 != 0 {
                     return Err(IncompleteHistory);
@@ -231,6 +295,7 @@ impl Book {
                         Layout::Shelf
                     },
                     zoom: u16::from_be_bytes(r.array()?),
+                    order: Order::default(),
                 }
                 .normalized()
             }
@@ -251,7 +316,7 @@ impl Book {
         };
         let mut media = MediaSettings::default();
         let mut has_keys = version == 5;
-        if version == 6 {
+        if version >= 6 {
             let [flags] = r.array()?;
             if flags & !15 != 0 {
                 return Err(IncompleteHistory);
@@ -263,6 +328,33 @@ impl Book {
                 1 => Downloads::Images,
                 2 => Downloads::All,
                 _ => return Err(IncompleteHistory),
+            };
+        }
+        let mut alerts = Alerts::default();
+        let mut shares = Shares::default();
+        if version == 7 {
+            let [flags, social] = r.array()?;
+            if social & !7 != 0 {
+                return Err(IncompleteHistory);
+            }
+            media.smileys = social & 4 == 0;
+            appearance.order = match flags >> 6 {
+                0 => Order::Newest,
+                1 => Order::Connected,
+                2 => Order::Name,
+                _ => return Err(IncompleteHistory),
+            };
+            alerts = Alerts {
+                quiet: flags & 1 != 0,
+                banners: flags & 2 != 0,
+                sounds: flags & 4 != 0,
+                previews: flags & 8 != 0,
+            };
+            shares = Shares {
+                picture: flags & 16 == 0,
+                status: flags & 32 == 0,
+                typing: social & 1 == 0,
+                read: social & 2 != 0,
             };
         }
         let keys = if has_keys {
@@ -288,6 +380,13 @@ impl Book {
             } else {
                 None
             };
+            let note = if version == 7 {
+                let len = r.number()?;
+                let text = std::str::from_utf8(r.take(len)?).map_err(|_| IncompleteHistory)?;
+                note(text).filter(|n| n == text).ok_or(IncompleteHistory)?
+            } else {
+                String::new()
+            };
             let mut secret = || {
                 if flags & (4 | 8) == 0 {
                     r.array().map(Zeroizing::new)
@@ -304,7 +403,12 @@ impl Book {
                     return Err(IncompleteHistory);
                 }
             }
-            let bond = match flags & !16 {
+            // Only a friend has these choices. Earlier versions never set the bits.
+            let choices = flags & (32 | 64 | 128);
+            if choices != 0 && (version < 7 || flags & 2 == 0) {
+                return Err(IncompleteHistory);
+            }
+            let bond = match flags & !(16 | choices) {
                 0 if nickname.is_none() => None,
                 2 | 3 => Some(Bond::Friend),
                 4 => Some(Bond::Removed),
@@ -327,6 +431,10 @@ impl Book {
                 verified: flags & 1 != 0,
                 bond,
                 nickname,
+                muted: flags & 32 != 0,
+                favorite: flags & 64 != 0,
+                online_alert: flags & 128 != 0,
+                note,
             });
         }
         if !r.0.is_empty() {
@@ -337,6 +445,8 @@ impl Book {
             status,
             keys,
             media,
+            alerts,
+            shares,
             name,
             signing,
             history,
@@ -507,7 +617,7 @@ impl Catalog {
     }
 
     pub fn create(&mut self, name: &str) -> Result<(ProfileId, Opened)> {
-        if !valid_name(name) {
+        if !valid_name(name) || same_name(name, "") {
             return Err(NameNotValid);
         }
         if self.ids.len() >= MAX_PROFILES {
@@ -526,6 +636,8 @@ impl Catalog {
             status: String::new(),
             keys: Vec::new(),
             media: MediaSettings::default(),
+            alerts: Alerts::default(),
+            shares: Shares::default(),
             name: name.to_owned(),
             signing: Zeroizing::new(signing.as_ref().to_vec()),
             history: Zeroizing::new(random()?),
@@ -721,6 +833,90 @@ impl Opened {
         Ok(())
     }
 
+    pub fn alerts(&self) -> Alerts {
+        self.book.alerts
+    }
+
+    pub fn set_alerts(&mut self, value: Alerts) -> Result<()> {
+        let previous = std::mem::replace(&mut self.book.alerts, value);
+        if let Err(why) = self.save() {
+            self.book.alerts = previous;
+            return Err(why);
+        }
+        Ok(())
+    }
+
+    pub fn shares(&self) -> Shares {
+        self.book.shares
+    }
+
+    pub fn set_shares(&mut self, value: Shares) -> Result<()> {
+        let previous = std::mem::replace(&mut self.book.shares, value);
+        if let Err(why) = self.save() {
+            // Show no more than was allowed before and after the change.
+            self.book.shares = Shares {
+                picture: previous.picture && value.picture,
+                status: previous.status && value.status,
+                typing: previous.typing && value.typing,
+                read: previous.read && value.read,
+            };
+            return Err(why);
+        }
+        Ok(())
+    }
+
+    /// The bio as friends see it.
+    pub fn shown_status(&self) -> &str {
+        if self.book.shares.status {
+            &self.book.status
+        } else {
+            ""
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.book.name
+    }
+
+    /// The key pair stays the same. Friends know this profile by it, not by the name.
+    pub fn set_name(&mut self, value: &str) -> Result<String> {
+        let name = value.trim();
+        if !valid_name(name) || same_name(name, "") {
+            return Err(NameNotValid);
+        }
+        let identity =
+            Identity::from_pkcs8(&self.book.signing, name).map_err(|_| KeysUnavailable)?;
+        let previous = std::mem::replace(&mut self.book.name, name.to_owned());
+        if let Err(why) = self.save() {
+            self.book.name = previous;
+            return Err(why);
+        }
+        self.identity = identity;
+        Ok(self.book.name.clone())
+    }
+
+    /// Take over the name that a friend uses now. A local nickname stays.
+    /// Nobody can take a name that shows nothing, or that of another friend.
+    /// If the write fails, the next one of this file includes it.
+    pub fn adopt_name(&mut self, id: ChatId, name: &str) -> bool {
+        let index = id.0 as usize;
+        if self.book.friends[index].name == name || !valid_name(name) || same_name(name, "") {
+            return false;
+        }
+        let mut others = self.book.friends.iter().enumerate();
+        if others.any(|(i, other)| i != index && other.is_called(name)) {
+            return false;
+        }
+        let friend = &mut self.book.friends[index];
+        name.clone_into(&mut friend.name);
+        let _ = self.save();
+        true
+    }
+
+    pub(super) fn portrait_key(&self) -> Secret {
+        self.key.clone()
+    }
+
     pub fn keys(&self) -> &[KeyEntry] {
         &self.book.keys
     }
@@ -808,10 +1004,17 @@ impl Opened {
             Management::Remove if state == Bond::Friend => next.bond = Some(Bond::Removed),
             Management::Block if state != Bond::Blocked => next.bond = Some(Bond::Blocked),
             Management::Unblock if state == Bond::Blocked => next.bond = Some(Bond::Removed),
+            Management::Mute(on) if state == Bond::Friend => next.muted = on,
+            Management::Favorite(on) if state == Bond::Friend => next.favorite = on,
+            Management::OnlineAlert(on) if state == Bond::Friend => next.online_alert = on,
+            Management::Note(text) => {
+                next.note = note(&text).ok_or(ManageProblem::NoteNotValid)?;
+            }
             _ => return Err(ManageProblem::NotAllowed),
         }
         if !next.can_connect() {
             next.verified = false;
+            (next.muted, next.favorite, next.online_alert) = (false, false, false);
             next.local.fill(0);
             next.remote.fill(0);
             next.route.fill(0);
@@ -834,6 +1037,44 @@ impl Opened {
         Ok(())
     }
 
+    /// Drop a first pairing that was never confirmed. It has no chat or history.
+    /// Returns the dropped contact and whether the change is known to be durable.
+    pub fn dismiss(&mut self, id: ChatId) -> Result<(Friend, bool)> {
+        let index = usize::try_from(id.0).map_err(|_| IncompleteHistory)?;
+        let entry = self
+            .book
+            .friends
+            .get_mut(index)
+            .filter(|f| f.bond.is_none() && !f.vacant())
+            .ok_or(IncompleteHistory)?;
+        let empty = Friend {
+            peer: entry.peer,
+            name: String::new(),
+            public: Vec::new(),
+            local: Zeroizing::new([0; 32]),
+            remote: Zeroizing::new([0; 32]),
+            route: Zeroizing::new([0; 32]),
+            verified: false,
+            bond: None,
+            nickname: None,
+            muted: false,
+            favorite: false,
+            online_alert: false,
+            note: String::new(),
+        };
+        let previous = std::mem::replace(entry, empty);
+        let mut replaced = false;
+        match self.save_change(&mut replaced) {
+            Ok(()) => Ok((previous, true)),
+            // The new file is in place. Only its directory entry may not be durable.
+            Err(_) if replaced => Ok((previous, false)),
+            Err(e) => {
+                self.book.friends[index] = previous;
+                Err(e)
+            }
+        }
+    }
+
     pub fn stage(&mut self, contact: &Contact) -> Result<(ChatId, Option<Friend>)> {
         let public = contact.public_key();
         if self.identity.public_key() == public || !valid_name(contact.name()) {
@@ -845,7 +1086,9 @@ impl Opened {
             return Err(IncompleteHistory);
         }
         let visible = previous.filter(|f| f.bond.is_some());
-        let index = existing.unwrap_or(self.friends().len());
+        let index = existing
+            .or_else(|| self.friends().iter().position(Friend::vacant))
+            .unwrap_or(self.friends().len());
         if index >= MAX_FRIENDS {
             return Err(StorageUnavailable);
         }
@@ -864,6 +1107,10 @@ impl Opened {
             verified: false,
             bond: None,
             nickname: visible.and_then(|f| f.nickname.clone()),
+            muted: visible.is_some_and(|f| f.muted),
+            favorite: visible.is_some_and(|f| f.favorite),
+            online_alert: visible.is_some_and(|f| f.online_alert),
+            note: visible.map(|f| f.note.clone()).unwrap_or_default(),
         };
         if self
             .friends()
@@ -880,8 +1127,8 @@ impl Opened {
             self.save()?;
             return Ok((ChatId(index as u64), Some(friend)));
         }
-        let previous = if let Some(i) = existing {
-            Some(std::mem::replace(&mut self.book.friends[i], friend))
+        let previous = if let Some(entry) = self.book.friends.get_mut(index) {
+            Some(std::mem::replace(entry, friend))
         } else {
             self.book.friends.push(friend);
             None
@@ -911,8 +1158,12 @@ impl Opened {
             if friend.public != original.public || friend.peer != original.peer {
                 return Err(IncompleteHistory);
             }
-            // The local alias may have changed during the readiness exchange.
+            // Local choices may have changed during the readiness exchange.
             friend.nickname = original.nickname.clone();
+            friend.muted = original.muted;
+            friend.favorite = original.favorite;
+            friend.online_alert = original.online_alert;
+            friend.note = original.note.clone();
             friend.bond = Some(Bond::Friend);
             let old = std::mem::replace(&mut self.book.friends[id.0 as usize], friend);
             let mut replaced = false;
@@ -1045,6 +1296,10 @@ mod tests {
             verified: false,
             bond: None,
             nickname: None,
+            muted: false,
+            favorite: false,
+            online_alert: false,
+            note: String::new(),
         }
     }
 
@@ -1075,6 +1330,8 @@ mod tests {
             status: String::new(),
             keys: Vec::new(),
             media: MediaSettings::default(),
+            alerts: Alerts::default(),
+            shares: Shares::default(),
             name: "Local".into(),
             signing: Zeroizing::new(signing.as_ref().to_vec()),
             history: Zeroizing::new(random().unwrap()),
@@ -1136,6 +1393,7 @@ mod tests {
             wake: Box::new(|| {}),
         };
         let mut worker = Worker {
+            portraits: super::super::portraits::Portraits::none(),
             clips: Default::default(),
             access: Default::default(),
             media: None,
@@ -1217,6 +1475,8 @@ mod tests {
             status: String::new(),
             keys: Vec::new(),
             media: MediaSettings::default(),
+            alerts: Alerts::default(),
+            shares: Shares::default(),
             name: "Local".into(),
             signing: Zeroizing::new(random::<32>().unwrap().to_vec()),
             history: Zeroizing::new(random().unwrap()),
@@ -1237,6 +1497,7 @@ mod tests {
                             layout,
                             compact,
                             zoom,
+                            order: Order::Newest,
                         };
                         let bytes = book.encode(false).unwrap();
                         let restored = Book::decode(&bytes).unwrap();
@@ -1262,6 +1523,194 @@ mod tests {
         assert!(matches!(Book::decode(&raw), Err(NewerHistory)));
     }
 
+    #[test]
+    fn recent_choices_need_a_newer_format_only_while_they_are_used() {
+        let (root, account, dir, key, mut book) = profile_with_friend();
+        book.friends.push(friend(9));
+        let plain = book.encode(true).unwrap();
+        assert!(plain[0] < 7);
+        let orders = [Order::Newest, Order::Connected, Order::Name];
+        let notes = ["", "Two words"];
+        for bits in 0..192u8 {
+            book.shares = Shares {
+                picture: bits & 16 == 0,
+                status: bits & 32 == 0,
+                ..Shares::default()
+            };
+            book.alerts = Alerts {
+                quiet: bits & 1 != 0,
+                banners: bits & 2 != 0,
+                sounds: bits & 4 != 0,
+                previews: bits & 8 != 0,
+            };
+            book.appearance.order = orders[usize::from(bits >> 6)];
+            for choices in 0..16u8 {
+                let f = &mut book.friends[0];
+                f.muted = choices & 1 != 0;
+                f.favorite = choices & 2 != 0;
+                f.online_alert = choices & 4 != 0;
+                f.note = notes[usize::from(choices >> 3)].into();
+                let bytes = book.encode(true).unwrap();
+                let new = choices != 0
+                    || book.appearance.order != Order::Newest
+                    || book.shares != Shares::default()
+                    || book.alerts != Alerts::default();
+                assert_eq!(bytes[0] == 7, new);
+                assert!(new || *bytes == *plain);
+                let read = Book::decode(&bytes).unwrap();
+                assert_eq!((read.alerts, read.shares), (book.alerts, book.shares));
+                assert_eq!(read.appearance, book.appearance);
+                let [kept, other] = &read.friends[..] else {
+                    panic!("two contacts were saved");
+                };
+                let seen = (kept.muted, kept.favorite, kept.online_alert, &*kept.note);
+                let f = &book.friends[0];
+                assert_eq!(seen, (f.muted, f.favorite, f.online_alert, &*f.note));
+                assert!(kept.verified && !other.recent());
+                assert!(
+                    (0..bytes.len())
+                        .step_by(397)
+                        .all(|n| Book::decode(&bytes[..n]).is_err())
+                );
+            }
+        }
+        // The last combination is one that doesn't exist.
+        let mut bytes = book.encode(true).unwrap();
+        assert_eq!(bytes[7], 191);
+        bytes[7] = 255;
+        assert!(matches!(Book::decode(&bytes), Err(IncompleteHistory)));
+        let before = book.shares;
+        for bits in 0..8u8 {
+            book.shares.typing = bits & 1 == 0;
+            book.shares.read = bits & 2 != 0;
+            book.media.smileys = bits & 4 == 0;
+            let mut bytes = book.encode(true).unwrap();
+            assert_eq!((bytes[8], bytes[0]), (bits, 7));
+            let read = Book::decode(&bytes).unwrap();
+            assert_eq!((read.shares, read.media), (book.shares, book.media));
+            for unknown in 3..8 {
+                bytes[8] = bits | 1 << unknown;
+                assert!(matches!(Book::decode(&bytes), Err(IncompleteHistory)));
+            }
+        }
+        book.shares = before;
+        book.media.smileys = true;
+        // Notes are read only the way they are written.
+        let long = "x".repeat(257);
+        for text in ["two  spaces", " ", "line\nline", "nul\0", &long] {
+            book.friends[0].note = text.into();
+            let bytes = book.encode(true).unwrap();
+            assert!(matches!(Book::decode(&bytes), Err(IncompleteHistory)));
+        }
+        // Someone who isn't a friend has a note, but none of the other choices.
+        book.friends[0].note = "x".repeat(256);
+        book.friends[1].bond = Some(Bond::Blocked);
+        book.friends[1].note = "Spam".into();
+        let read = Book::decode(&book.encode(true).unwrap()).unwrap();
+        assert_eq!(read.friends[0].note.len(), 256);
+        assert_eq!(read.friends[1].note, "Spam");
+        for set in [
+            |f: &mut Friend| f.muted = true,
+            |f: &mut Friend| f.favorite = true,
+            |f: &mut Friend| f.online_alert = true,
+        ] {
+            let mut wrong = friend(9);
+            wrong.bond = Some(Bond::Blocked);
+            set(&mut wrong);
+            book.friends[1] = wrong;
+            let bytes = book.encode(true).unwrap();
+            assert!(matches!(Book::decode(&bytes), Err(IncompleteHistory)));
+        }
+        // The format before it refuses the choices.
+        book.friends = vec![friend(8)];
+        book.friends[0].bond = Some(Bond::Friend);
+        (book.shares, book.alerts) = Default::default();
+        book.appearance.order = Order::Newest;
+        book.media.autoplay_gifs ^= true;
+        let mut older = book.encode(true).unwrap();
+        assert!(older[0] == 6 && Book::decode(&older).is_ok());
+        book.friends[0].verified = true;
+        let verified = book.encode(true).unwrap();
+        let flags = (0..older.len())
+            .find(|i| older[*i] != verified[*i])
+            .unwrap();
+        for bit in [32, 64, 128] {
+            older[flags] ^= bit;
+            assert!(matches!(Book::decode(&older), Err(IncompleteHistory)));
+            older[flags] ^= bit;
+        }
+        book.friends.push(friend(9));
+
+        let lock = lock(&dir).unwrap();
+        let mut profile =
+            Opened::start(account, dir.clone(), lock, key.clone(), book, true).unwrap();
+        let (friend, pending) = (ChatId(0), ChatId(1));
+        let mute = |profile: &mut Opened, on| profile.manage(friend, Management::Mute(on));
+        mute(&mut profile, false).unwrap();
+        let (kept, wanted) = (
+            profile.alerts(),
+            Alerts {
+                quiet: true,
+                ..Alerts::default()
+            },
+        );
+        // A failed save changes nothing.
+        let real = std::mem::replace(&mut profile.dir, root.join("absent"));
+        assert!(profile.set_alerts(wanted).is_err() && profile.alerts() == kept);
+        assert!(mute(&mut profile, true).is_err() && !profile.friend(friend).muted);
+        profile.dir = real;
+        profile.set_alerts(wanted).unwrap();
+        mute(&mut profile, true).unwrap();
+        assert!(profile.manage(pending, Management::Mute(true)).is_err());
+        let saved = read_book(&dir, &account, &key).unwrap();
+        assert!(saved.alerts == wanted && saved.friends[0].muted);
+        let note = |profile: &mut Opened, text: &str| {
+            profile.manage(friend, Management::Note(text.into()))
+        };
+        let real = std::mem::replace(&mut profile.dir, root.join("absent"));
+        for change in [
+            Management::Favorite(true),
+            Management::OnlineAlert(true),
+            Management::Note("Lost".into()),
+        ] {
+            assert!(profile.manage(friend, change).is_err());
+        }
+        let f = profile.friend(friend);
+        assert!(!f.favorite && !f.online_alert && f.note.is_empty());
+        profile.dir = real;
+        profile.manage(friend, Management::Favorite(true)).unwrap();
+        profile
+            .manage(friend, Management::OnlineAlert(true))
+            .unwrap();
+        note(&mut profile, " Met in\n Porto ").unwrap();
+        for text in ["nul\0".into(), "x".repeat(257)] {
+            let refused = note(&mut profile, &text);
+            assert!(refused == Err(ManageProblem::NoteNotValid));
+        }
+        let saved = read_book(&dir, &account, &key).unwrap();
+        let f = &saved.friends[0];
+        assert!(f.favorite && f.online_alert && f.muted && f.note == "Met in Porto");
+        // Someone who is added again later starts without the choices. The note
+        // belongs to the history and stays, also for someone who is blocked.
+        for end in [Management::Remove, Management::Block] {
+            profile.manage(friend, end).unwrap();
+            let f = profile.friend(friend);
+            assert!(!f.muted && !f.favorite && !f.online_alert && f.note == "Met in Porto");
+            for change in [
+                Management::Mute(true),
+                Management::Favorite(true),
+                Management::OnlineAlert(true),
+            ] {
+                assert!(profile.manage(friend, change).is_err());
+            }
+        }
+        note(&mut profile, "").unwrap();
+        let saved = read_book(&dir, &account, &key).unwrap();
+        assert!(saved.friends[0].note.is_empty());
+        drop(profile);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn profile_with_friend() -> (PathBuf, Id, PathBuf, Secret, Book) {
         let root = std::env::temp_dir()
             .canonicalize()
@@ -1284,6 +1733,8 @@ mod tests {
             status: String::new(),
             keys: Vec::new(),
             media: MediaSettings::default(),
+            alerts: Alerts::default(),
+            shares: Shares::default(),
             name: "Local".into(),
             signing: Zeroizing::new(signing.as_ref().to_vec()),
             history: Zeroizing::new(random().unwrap()),
@@ -1447,6 +1898,7 @@ mod tests {
             wake: Box::new(|| {}),
         };
         let mut worker = Worker {
+            portraits: super::super::portraits::Portraits::none(),
             clips: Default::default(),
             access: Default::default(),
             media: None,
@@ -1531,6 +1983,7 @@ mod tests {
             chat,
             ticket: Ticket(2),
             text: "hello".into(),
+            answers: None,
         });
         assert!(matches!(
             rx.try_recv(),
@@ -1593,6 +2046,7 @@ mod tests {
             wake: Box::new(|| {}),
         };
         let mut worker = Worker {
+            portraits: super::super::portraits::Portraits::none(),
             clips: Default::default(),
             access: Default::default(),
             media: None,
@@ -1736,6 +2190,15 @@ mod tests {
         let (chat, replacement) = profile.stage(&contact).unwrap();
         assert_eq!(chat, ChatId(0));
         assert!(replacement.is_some());
+        // Chosen while the other side still has to confirm.
+        for change in [
+            Management::Mute(true),
+            Management::Favorite(true),
+            Management::OnlineAlert(true),
+            Management::Note("Old friend".into()),
+        ] {
+            profile.manage(chat, change).unwrap();
+        }
         profile.activate(chat, replacement).unwrap();
         profile.close().unwrap();
         drop(profile);
@@ -1744,7 +2207,8 @@ mod tests {
         let friend = again.friend(chat);
         assert_eq!(friend.peer, peer);
         assert_eq!(friend.name, "Saved name");
-        assert!(friend.bond == Some(Bond::Friend) && !friend.verified);
+        assert!(friend.bond == Some(Bond::Friend) && !friend.verified && friend.muted);
+        assert!(friend.favorite && friend.online_alert && friend.note == "Old friend");
         again.close().unwrap();
         drop(again);
         fs::remove_dir_all(root).unwrap();
@@ -1773,6 +2237,7 @@ mod tests {
             wake: Box::new(|| {}),
         };
         let mut worker = Worker {
+            portraits: super::super::portraits::Portraits::none(),
             clips: Default::default(),
             access: Default::default(),
             media: None,
@@ -2054,6 +2519,7 @@ mod tests {
                     wake: Box::new(|| {}),
                 };
                 let mut worker = Worker {
+                    portraits: super::super::portraits::Portraits::none(),
                     clips: Default::default(),
                     access: Default::default(),
                     media: None,
@@ -2109,6 +2575,7 @@ mod tests {
                 drop(profile);
                 let again = start(read_book(&dir, &account, &secret).unwrap(), false);
                 let mut worker = Worker {
+                    portraits: super::super::portraits::Portraits::none(),
                     profile: again,
                     ..worker
                 };
@@ -2131,6 +2598,7 @@ mod tests {
                     chat,
                     ticket: sent,
                     text: " ".into(),
+                    answers: None,
                 });
                 worker.command(keep(4, " again"));
                 assert!(matches!(
@@ -2182,6 +2650,7 @@ mod tests {
             wake: Box::new(|| {}),
         };
         let mut worker = Worker {
+            portraits: super::super::portraits::Portraits::none(),
             clips: Default::default(),
             access: Default::default(),
             media: None,
@@ -2207,6 +2676,7 @@ mod tests {
             zoom: 125,
             layout: Layout::Shelf,
             compact: false,
+            order: Order::Name,
         };
         worker.command(Ask::SetAppearance {
             ticket: Ticket(1),
@@ -2268,6 +2738,8 @@ mod tests {
             status: String::new(),
             keys: Vec::new(),
             media: MediaSettings::default(),
+            alerts: Alerts::default(),
+            shares: Shares::default(),
             name: String::from("Local"),
             signing: Zeroizing::new(random::<32>().unwrap().to_vec()),
             history: Zeroizing::new(random().unwrap()),

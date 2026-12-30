@@ -1,6 +1,6 @@
 // Anchors a contact card to the originating control in either window.
-import { Menu, Mine, Person, Question, Skin } from "shared.slint";
-import { GlyphButton, Label, Line1, Portrait, TextButton } from "parts.slint";
+import { Menu, Mine, Person, Question, Skin, Talk } from "shared.slint";
+import { GlyphButton, Label, Line1, Portrait, Reel, TextButton, ThinBar } from "parts.slint";
 import { Paragraph } from "head.slint";
 
 // Display the local comparison value and accept the peer's value for verification.
@@ -40,8 +40,40 @@ component Nickname inherits VerticalLayout {
     function save() { if !Person.saving { Person.rename(name.text); } }
 }
 
+// Private note. The field grows with the text.
+component Note inherits VerticalLayout {
+    spacing: 8px;
+    field := Rectangle {
+        height: max(28px, input.preferred-height + 13px);
+        border-radius: 4px; border-width: 1px;
+        border-color: input.has-focus ? Skin.accent : Skin.dim.mix(Skin.line, 0.35);
+        clip: true;
+        if input.text == "": Label { x: 9px; y: 6px; height: 15px; text: "Note, only for you"; color: Skin.dim; }
+        input := TextInput {
+            x: 9px; y: 6px; width: parent.width - 18px; height: self.preferred-height;
+            text <=> Person.note;
+            font-size: 12px; color: Skin.text;
+            selection-background-color: Skin.accent; selection-foreground-color: white;
+            single-line: false; wrap: word-wrap;
+            accessible-role: text-input;
+            accessible-label: "Note about " + Person.name + ", only for you";
+            edited => { Person.write-note(self.text); }
+            key-pressed(event) => {
+                if event.text == Key.Return { if Person.note-edited && !Person.saving { Person.save-note(); } return accept; }
+                reject
+            }
+        }
+    }
+    if Person.note-problem != "": Paragraph { text: Person.note-problem; color: Skin.problem; }
+    if Person.note-edited: HorizontalLayout {
+        alignment: start;
+        TextButton { label: "Save Note"; enabled: !Person.saving; clicked => { Person.save-note(); } }
+    }
+}
+
 component Card inherits Rectangle {
-    out property <bool> plain: !Person.comparing && !Person.naming;
+    // Height that the window has for the card. A longer card scrolls.
+    in property <length> room;
     private property <int> times: Menu.times;
     changed times => {
         if Menu.from == "person" {
@@ -49,7 +81,7 @@ component Card inherits Rectangle {
         }
     }
     width: 288px;
-    height: all.preferred-height;
+    height: min(all.preferred-height + 2px, root.room);
     background: Skin.field;
     border-width: 1px;
     border-color: Skin.dim;
@@ -58,41 +90,51 @@ component Card inherits Rectangle {
     accessible-label: Person.name + ", " + Skin.connection(Person.bond, Person.state);
     // Consume clicks inside the card so they cannot activate the underlying conversation.
     TouchArea { }
-    all := VerticalLayout {
-        padding: 16px;
-        spacing: 12px;
-        Rectangle {
-            height: 64px;
-            Portrait { x: 0px; y: 0px; width: 64px; height: 64px; rim: 3px; border-radius: 6px; initial: Person.initial; state: Person.state; }
-            Label { x: 78px; y: Person.standing == "" ? 20px : 6px; height: 24px; width: parent.width - 78px - (Person.bond == "friend" ? 28px : 0px); text: Person.name; font-size: 18px; font-weight: 700; overflow: elide; }
-            Label { x: 78px; y: 34px; height: 17px; width: parent.width - 78px; text: Person.standing; color: Skin.dim; overflow: elide; }
-            if Person.bond == "friend" && root.plain: more := GlyphButton {
-                x: parent.width - 24px; y: -4px; glyph: "more"; label: "More";
-                clicked => { Menu.show("person", more.absolute-position.x - 80px, more.absolute-position.y + 32px, ["Nickname…", "-", "Block…", "Remove…"], ""); }
+    // Leaves the border of the card visible.
+    body := Flickable {
+        x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px;
+        interactive: false;
+        content-width: self.width;
+        content-height: all.preferred-height;
+        all := VerticalLayout {
+            padding: 15px;
+            spacing: 12px;
+            Rectangle {
+                height: 64px;
+                reel := Reel { face: Person.face; }
+                Portrait { x: 0px; y: 0px; width: 64px; height: 64px; rim: 3px; border-radius: 6px; initial: Person.initial; face: Person.face; frame: reel.frame; state: Person.state; }
+                Label { x: 78px; y: Person.standing == "" ? 20px : 6px; height: 24px; width: parent.width - 78px - (Person.bond == "friend" ? 28px : 0px); text: Person.name; font-size: 18px; font-weight: 700; overflow: elide; }
+                Label { x: 78px; y: 34px; height: 17px; width: parent.width - 78px; text: Person.standing; color: Skin.dim; overflow: elide; }
+                if Person.bond == "friend" && Person.plain: more := GlyphButton {
+                    x: parent.width - 24px; y: -4px; glyph: "more"; label: "More";
+                    clicked => { Menu.show-friend("person", more.absolute-position.x - 80px, more.absolute-position.y + 32px, ["Nickname…", "-", "Keep on Top", "Tell me when they connect", Menu.mute(Person.muted), "-", "Block…", "Remove…"], Person.favorite, Person.online-alert); }
+                }
+            }
+            if !Person.naming && Person.name != Person.given: Label { height: 15px; text: "Calls themselves " + Person.given; color: Skin.dim; overflow: elide; }
+            if Person.bio != "": Text { text: Person.bio; color: Skin.text; font-size: 13px; wrap: word-wrap; }
+            if Person.doing != "": Label { height: 17px; text: Person.doing; color: Skin.play; overflow: elide; }
+            if Person.comparing: Compare { }
+            if Person.naming: Nickname { }
+            if Person.plain: Note { }
+            if Person.plain && Person.bond == "removed": HorizontalLayout {
+                spacing: 6px; alignment: start;
+                TextButton { label: "Add Friend"; on: true; clicked => { Person.open = false; Person.do("Add Friend"); } }
+                TextButton { label: "Block…"; clicked => { Person.open = false; Person.do("Block…"); } }
+            }
+            if Person.plain && Person.bond == "blocked": HorizontalLayout {
+                alignment: start;
+                TextButton { label: "Unblock"; enabled: !Person.saving; clicked => { Person.do("Unblock"); } }
+            }
+            if Person.plain && Person.bond == "friend": HorizontalLayout {
+                spacing: 6px; alignment: start;
+                TextButton { label: "Message"; on: true; clicked => { Person.open = false; Person.do("Write"); } }
+                if Person.state != "offline": TextButton { label: "Call"; enabled: Person.can-call; clicked => { Person.open = false; Person.do("Call"); } }
+                TextButton { label: Person.verified ? "Verify Again…" : "Verify…"; clicked => { Person.compare(); } }
+                if Person.state == "offline" && Mine.standing == "Online": TextButton { label: "Connect Again"; clicked => { Person.do("Connect Again"); } }
             }
         }
-        if !Person.naming && Person.name != Person.given: Label { height: 15px; text: "Calls themselves " + Person.given; color: Skin.dim; overflow: elide; }
-        if Person.bio != "": Text { text: Person.bio; color: Skin.text; font-size: 13px; wrap: word-wrap; }
-        if Person.doing != "": Label { height: 17px; text: Person.doing; color: Skin.play; overflow: elide; }
-        if Person.comparing: Compare { }
-        if Person.naming: Nickname { }
-        if root.plain && Person.bond == "removed": HorizontalLayout {
-            spacing: 6px; alignment: start;
-            TextButton { label: "Add Friend"; on: true; clicked => { Person.open = false; Person.do("Add Friend"); } }
-            TextButton { label: "Block…"; clicked => { Person.open = false; Person.do("Block…"); } }
-        }
-        if root.plain && Person.bond == "blocked": HorizontalLayout {
-            alignment: start;
-            TextButton { label: "Unblock"; enabled: !Person.saving; clicked => { Person.do("Unblock"); } }
-        }
-        if root.plain && Person.bond == "friend": HorizontalLayout {
-            spacing: 6px; alignment: start;
-            TextButton { label: "Message"; on: true; clicked => { Person.open = false; Person.do("Write"); } }
-            if Person.state != "offline": TextButton { label: "Call"; enabled: Person.can-call; clicked => { Person.open = false; Person.do("Call"); } }
-            TextButton { label: Person.verified ? "Verify Again…" : "Verify…"; clicked => { Person.compare(); } }
-            if Person.state == "offline" && Mine.standing == "Online": TextButton { label: "Connect Again"; clicked => { Person.do("Connect Again"); } }
-        }
     }
+    ThinBar { x: parent.width - 9px; y: 6px; height: parent.height - 12px; content: all.preferred-height; view: body.height; offset: -body.content-y; scroll-to(to) => { body.content-y = -to; } }
 }
 
 export component PersonLayer inherits Rectangle {
@@ -107,11 +149,12 @@ export component PersonLayer inherits Rectangle {
             reject
         }
         // Preserve Escape handling after focus moves to an input or confirmation dialog.
-        private property <bool> plain: card.plain;
+        private property <bool> plain: Person.plain;
         changed plain => { if self.plain { self.focus(); } }
         private property <bool> asking: Question.open;
         changed asking => { if !self.asking { self.focus(); } }
         card := Card {
+            room: parent.height - 40px;
             x: max(6px, min(Person.x, parent.width - self.width - 6px));
             y: max(34px, min(Person.y, parent.height - self.height - 6px));
         }

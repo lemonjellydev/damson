@@ -108,7 +108,7 @@ impl PartialEq for Request {
 }
 impl Eq for Request {}
 
-enum Reply {
+pub(super) enum Reply {
     Code(String),
     Read(String, Weak<()>),
     Draft,
@@ -294,27 +294,7 @@ fn hides_text(text: &str) -> bool {
             // An emoji with a presentation selector can be joined to the next one.
             '\u{200d}' if last == Some('\u{fe0f}') => false,
             c if joins(c) => last.is_none_or(joins),
-            // Default_Ignorable_Code_Point of Unicode, line and paragraph
-            // separators, and annotation characters.
-            '\u{ad}'
-            | '\u{34f}'
-            | '\u{61c}'
-            | '\u{115f}'..='\u{1160}'
-            | '\u{17b4}'..='\u{17b5}'
-            | '\u{180b}'..='\u{180f}'
-            | '\u{200b}'
-            | '\u{200e}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0d}'
-            | '\u{feff}'
-            | '\u{ffa0}'
-            | '\u{fff0}'..='\u{fffb}'
-            | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e0fff}' => true,
-            _ => false,
+            c => crate::link::invisible(c),
         }
     })
 }
@@ -500,6 +480,27 @@ impl Worker<'_> {
         true
     }
 
+    /// Queue text for an agent. `allowed` runs after all writes, directly before the
+    /// commit. A withdrawal it notices rolls back every write, so nothing was queued.
+    /// A later withdrawal applies to the next request.
+    pub(super) fn agent_send(
+        &mut self,
+        chat: ChatId,
+        text: String,
+        allowed: impl FnOnce() -> bool,
+    ) -> Reply {
+        let mut withdrawn = false;
+        let queued = self.submit_text(chat, Ticket(0), text, None, || {
+            withdrawn = !allowed();
+            !withdrawn
+        });
+        match (queued, withdrawn) {
+            (true, _) => Reply::Queued,
+            (false, true) => Reply::Denied,
+            (false, false) => Reply::Unconfirmed,
+        }
+    }
+
     fn complete_agent(&mut self, p: Pending, required: AgentPermission) {
         let AgentPrompt {
             chat, action, text, ..
@@ -535,8 +536,9 @@ impl Worker<'_> {
                 Reply::Draft
             }
             AgentAction::Send => {
-                if !self.submit_text(chat, Ticket(0), text, || p.request.live()) {
-                    p.request.answer(Reply::Unconfirmed);
+                let reply = self.agent_send(chat, text, || p.request.live());
+                if !matches!(reply, Reply::Queued) {
+                    p.request.answer(reply);
                     return;
                 }
                 if required == AgentPermission::Always {

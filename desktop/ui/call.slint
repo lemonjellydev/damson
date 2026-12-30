@@ -1,6 +1,6 @@
 // Presents a call in the window that shows it.
 import { Art, Call, CallItem, Menu, Mine, Person, Skin, Talk, Tip } from "shared.slint";
-import { Glyph, GlyphButton, Label, Portrait, SplitButton, TextButton } from "parts.slint";
+import { Glyph, GlyphButton, Label, Portrait, Speaker, SplitButton, TextButton } from "parts.slint";
 
 // Pop-up for an unanswered call. It never takes the keyboard focus, so typing
 // cannot answer or decline, and the rest of the window stays usable.
@@ -12,7 +12,7 @@ export component IncomingCall inherits Rectangle {
     // A new call replaces the controls so a pending click cannot reach it.
     if Call.here: Rectangle {
         for call in Call.now: Rectangle {
-            if call.stage == "asks": Rectangle {
+            if call.stage == "asks" && !Call.quiet: Rectangle {
                 width: min(260px, root.width - 12px); height: 96px;
                 x: root.alone ? round((root.width - self.width) / 2px) * 1px : root.width - self.width - 6px;
                 y: min(root.top, root.height - self.height - 4px);
@@ -26,7 +26,7 @@ export component IncomingCall inherits Rectangle {
                 TouchArea { }
                 // Keep the buttons fixed while making room for the entire caller name.
                 private property <bool> wide: name.preferred-width > name.width;
-                if !wide: Portrait { x: 11px; y: 11px; width: 40px; height: 40px; initial: call.initial; state: call.state; }
+                if !wide: Portrait { x: 11px; y: 11px; width: 40px; height: 40px; initial: call.initial; face: call.face; state: call.state; }
                 name := Label { visible: !wide; x: 62px; y: 13px; width: parent.width - 73px; height: 19px; text: call.name; font-size: 15px; font-weight: 700; }
                 full := Label {
                     visible: wide; x: 11px; y: 4px; width: parent.width - 22px;
@@ -101,7 +101,8 @@ component ShareButton inherits GlyphButton {
 component HangUpButton inherits GlyphButton {
     in property <CallItem> call;
     glyph: "hangup";
-    label: call.stage == "calling" ? "Cancel" : "Hang Up";
+    label: call.stage == "asks" ? "Decline" : call.stage == "calling" ? "Cancel" : "Hang Up";
+    faded: call.stage == "asks" && !call.ready;
     ink: Skin.stop;
     clicked => { Call.do(call.id, "End"); }
 }
@@ -119,6 +120,8 @@ export component SoundButtons inherits HorizontalLayout {
     width: self.preferred-width; height: 28px;
     if call.stage == "on": MuteButton { call: call; above: true; }
     if call.stage == "on": DeafenButton { call: call; above: true; }
+    // Only a call that may not interrupt is answered here.
+    if call.stage == "asks": GlyphButton { above: true; glyph: "phone"; label: "Answer"; faded: !call.ready; clicked => { Call.do(call.id, "Answer"); } }
     if call.stage == "over": GlyphButton { above: true; glyph: "phone"; label: "Call Again"; faded: !call.ready || !call.again; clicked => { Call.do(call.id, "Call Again"); } }
 }
 
@@ -126,7 +129,7 @@ export component SoundButtons inherits HorizontalLayout {
 export component EndButtons inherits HorizontalLayout {
     in property <CallItem> call;
     width: self.preferred-width; height: 28px;
-    if call.stage == "calling" || call.stage == "starting" || call.stage == "on": HangUpButton { call: call; above: true; }
+    if call.stage == "asks" || call.stage == "calling" || call.stage == "starting" || call.stage == "on": HangUpButton { call: call; above: true; }
     if call.stage == "over": CloseButton { call: call; above: true; }
 }
 
@@ -144,7 +147,7 @@ component ScreenTile inherits Rectangle {
         if root.able { Tip.text = ""; Call.watch(call.id, root.large ? "inline" : "apart"); }
     }
     border-radius: 4px;
-    background: Skin.sign(call.state);
+    background: Skin.line;
     accessible-role: button;
     accessible-enabled: root.able;
     accessible-label: root.label;
@@ -256,9 +259,9 @@ export component CallPanel inherits Rectangle {
         accessible-role: button;
         accessible-label: call.name + ", Profile";
         accessible-action-default => { self.clicked(); }
-        Portrait { width: root.face; height: root.face; initial: call.initial; state: call.state; }
+        Speaker { width: root.face; height: root.face; initial: call.initial; face: call.face; speaks: call.speaks; state: call.state; }
     }
-    if !root.over: Portrait { x: root.from + root.step; y: root.top + (root.tall ? 14px : 6px); width: root.face; height: root.face; initial: Mine.initial; state: Mine.standing == "Online" ? "online" : "offline"; }
+    if !root.over: Speaker { x: root.from + root.step; y: root.top + (root.tall ? 14px : 6px); width: root.face; height: root.face; initial: Mine.initial; face: Mine.face; speaks: call.i-speak; state: Mine.standing == "Online" ? "online" : "offline"; }
     if root.tall: Label { x: root.from - 14px; y: 82px; width: root.face + 28px; height: 16px; text: call.name; font-weight: 700; horizontal-alignment: center; overflow: elide; }
     if root.tall: Label { x: root.from + root.step - 14px; y: 82px; width: root.face + 28px; height: 16px; text: Mine.name; font-weight: 700; horizontal-alignment: center; overflow: elide; }
     if root.tile: ScreenTile { x: root.from + 2 * root.step; y: root.tall ? 14px : 6px; width: root.tile-width; height: root.face; call: call; large: root.tall; }

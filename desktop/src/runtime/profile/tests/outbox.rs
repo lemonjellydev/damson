@@ -9,10 +9,12 @@ use std::sync::mpsc::{Receiver, sync_channel};
 mod agenthub;
 mod approval;
 mod invitations;
+mod portraits;
 mod recovery;
 mod registry;
 mod relay;
 mod routes;
+mod social;
 
 struct Profiles {
     root: PathBuf,
@@ -30,6 +32,7 @@ fn send(ticket: u64, text: &str) -> Ask {
         chat: ChatId(0),
         ticket: Ticket(ticket),
         text: text.into(),
+        answers: None,
     }
 }
 impl Profiles {
@@ -249,12 +252,14 @@ fn media_permissions_round_trip_without_changing_shortcuts() {
         MediaSettings {
             downloads: Downloads::Never,
             autoplay_gifs: true,
+            ..MediaSettings::default()
         }
     );
     for downloads in [Downloads::Images, Downloads::All, Downloads::Never] {
         let value = MediaSettings {
             downloads,
             autoplay_gifs: false,
+            ..MediaSettings::default()
         };
         w.command(Ask::SetMedia {
             ticket: Ticket(1),
@@ -292,7 +297,8 @@ fn media_permissions_round_trip_without_changing_shortcuts() {
         w.profile
             .set_media(MediaSettings {
                 downloads: Downloads::All,
-                autoplay_gifs: true
+                autoplay_gifs: true,
+                ..MediaSettings::default()
             })
             .is_err()
     );
@@ -1176,14 +1182,40 @@ fn a_live_call_needs_an_answer_and_hangup_keeps_the_chat() {
     );
     let mut mic = Microphone::new(pair.out.audio.clone(), call).unwrap();
     let samples = [71; damson_core::voice::SAMPLES];
-    assert_eq!(mic.heard(&samples), Callback::Complete);
+    // The device threads of the call may hold the line for a moment.
+    let mut heard = || loop {
+        match mic.heard(&samples) {
+            Callback::Busy => assert!(Instant::now() < limit),
+            result => return result,
+        }
+    };
+    assert_eq!(heard(), Callback::Complete);
     assert!(worker.pump_audio());
     assert!(
         matches!(other.next_event(until(),&mut store),Ok(Event::Call(CallEvent::Playback(i,block))) if i==id && *block==samples)
     );
+    // Blocks this quiet are no speech.
+    assert!(!rx.try_iter().any(|e| matches!(e, Tell::Speaking { .. })));
+    for _ in 0..3 {
+        let loud = Box::new([4000; damson_core::voice::SAMPLES]);
+        other.voice(id, loud, until()).unwrap();
+        receive(&mut worker);
+    }
+    assert!(worker.pump_audio());
+    let speaking = |rx: &std::sync::mpsc::Receiver<Tell>| {
+        let mut all = rx.try_iter().filter_map(|e| match e {
+            Tell::Speaking { call: i, now } if i == call => Some((now.mine, now.friend)),
+            _ => None,
+        });
+        (all.next(), all.next())
+    };
+    assert_eq!(speaking(&rx), (Some((false, true)), None));
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(worker.pump_audio());
+    assert_eq!(speaking(&rx), (Some((false, false)), None));
     let end = Ask::EndCall(call);
     pair.out.audio.stop_if_needed(&end);
-    assert_eq!(mic.heard(&samples), Callback::Retired);
+    assert_eq!(heard(), Callback::Retired);
     worker.command(end);
     assert!(
         rx.try_iter()

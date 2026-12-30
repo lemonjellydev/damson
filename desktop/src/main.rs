@@ -2,6 +2,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod agents;
+mod alerts;
 mod app;
 mod art;
 mod calls;
@@ -9,14 +10,17 @@ mod choose;
 mod clips;
 mod clock;
 mod dock;
+mod faces;
 mod hotkeys;
 mod keys;
 mod link;
 mod media;
+mod notify;
 #[path = "../preview/src/lib.rs"]
 pub mod picture;
 mod runtime;
 mod screens;
+mod smileys;
 use runtime::routing;
 #[cfg(test)]
 mod scrolling;
@@ -24,10 +28,11 @@ mod talks;
 mod view;
 mod windows;
 
-use app::{APP, App, Item, Page, item, soon, with_app};
+use app::{APP, App, Item, Page, ask_app, item, soon, with_app};
 use link::Ask;
 use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, Global, ModelRc, VecModel};
+use std::cell::RefCell;
 use std::rc::Rc;
 use windows::{Ending, Which, center, finish, listen, show_scale};
 
@@ -77,8 +82,23 @@ fn previews_supported() -> bool {
     false
 }
 
-fn connect_art(art: Art) {
-    let pixels = |size: f32, scale: f32| (size * scale).round().max(0.0) as u32;
+fn pixels(size: f32, scale: f32) -> u32 {
+    (size * scale).round().max(0.0) as u32
+}
+
+fn connect_art(art: Art, faces: &Rc<RefCell<faces::Faces>>) {
+    let shown = faces.clone();
+    art.on_face(move |number, size, radius, gray, frame, scale| {
+        let (size, radius) = (pixels(size, scale), pixels(radius, scale));
+        let cut = faces::Cut { size, radius, gray };
+        shown.borrow_mut().image(number, frame, cut)
+    });
+    let shown = faces.clone();
+    art.on_frames(move |number| shown.borrow().frames(number));
+    let shown = faces.clone();
+    art.on_next(move |number, frame| shown.borrow().next(number, frame).0);
+    let shown = faces.clone();
+    art.on_delay(move |number, frame| shown.borrow().next(number, frame).1);
     art.on_logo(move |size, scale| art::logo(pixels(size, scale)));
     art.on_person(move |size, scale| art::person(pixels(size, scale)));
 }
@@ -107,6 +127,35 @@ fn connect_invite(invite: Invite, internet: bool) {
     invite.on_open(|id| with_app(|app| app.pick(&id)));
     invite.on_answer(|accept| with_app(|app| app.answer(accept)));
     invite.on_resume(|id| with_app(|app| app.resume(&id)));
+    invite.on_dismiss(|id| with_app(|app| app.dismiss(&id)));
+}
+
+fn connect_smileys(all: Smileys) {
+    let model = |list: Vec<Smile>| ModelRc::from(Rc::new(VecModel::from(list)));
+    let names = smileys::names().enumerate().map(|(id, name)| Smile {
+        id: id as i32,
+        name: name.into(),
+        ..Default::default()
+    });
+    let names: Vec<_> = names.collect();
+    all.set_all(model(names.clone()));
+    all.on_under(move |mine, theirs| {
+        let chosen = smileys::under(mine, theirs);
+        let shown = chosen.map(|(id, mine, theirs)| Smile {
+            count: i32::from(mine) + i32::from(theirs),
+            mine,
+            theirs,
+            ..names[id as usize].clone()
+        });
+        model(shown.collect())
+    });
+    all.on_alone(|text| ModelRc::from(Rc::new(VecModel::from(smileys::alone(&text)))));
+    all.on_picture(|number, size, scale| smileys::picture(number, pixels(size, scale)));
+    all.on_react(|chat, id, smiley| soon(move |app| app.react(&chat, &id, smiley)));
+    all.on_reply(|chat, id| with_app(|app| app.reply(&chat, &id)));
+    all.on_write(|smiley, from, to| {
+        ask_app(|app| app.write_smiley(smiley, from, to)).unwrap_or(to)
+    });
 }
 
 fn connect_lookup(lookup: Lookup) {
@@ -134,6 +183,8 @@ fn connect_talk(talk: Talk, lines: &Rc<VecModel<Line>>) {
     talk.on_typed(|draft, from, to, cursor| {
         with_app(|app| app.typed(&draft, (from, to), cursor));
     });
+    talk.on_stop_answering(|| with_app(App::stop_answering));
+    talk.on_place(|id| ask_app(|app| app.place_of(&id)).unwrap_or(-1));
     talk.on_split_or_join(|| soon(App::split_or_join));
     talk.on_grab(|| with_app(App::grab_talk));
     talk.on_older(|| soon(App::older));
@@ -162,6 +213,8 @@ fn connect_person(person: Person, window: Which) {
     person.on_compare(|| soon(App::compare));
     person.on_verify(|value| soon(move |app| app.verify(&value)));
     person.on_rename(|name| soon(move |app| app.rename(&name)));
+    person.on_write_note(|text| with_app(|app| app.write_note(&text)));
+    person.on_save_note(|| with_app(App::save_note));
     person.on_do(|what| {
         soon(move |app| {
             if let Some((chat, window)) = app.looking {
@@ -207,13 +260,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (main, chat, screen) = (MainWindow::new()?, ChatWindow::new()?, ScreenWindow::new()?);
     let (list, lines) = (Rc::default(), Rc::default());
     main.set_chats(ModelRc::from(Rc::clone(&list)));
-    connect_art(Art::get(&main));
-    connect_art(Art::get(&chat));
-    connect_art(Art::get(&screen));
+    let faces = Rc::default();
+    connect_art(Art::get(&main), &faces);
+    connect_art(Art::get(&chat), &faces);
+    connect_art(Art::get(&screen), &faces);
     connect_talk(Talk::get(&main), &lines);
     connect_talk(Talk::get(&chat), &lines);
     connect_invite(Invite::get(&main), true);
     connect_invite(Invite::get(&chat), true);
+    connect_smileys(Smileys::get(&main));
+    connect_smileys(Smileys::get(&chat));
     connect_lookup(Lookup::get(&main));
     connect_lookup(Lookup::get(&chat));
     connect_person(Person::get(&main), Which::Main);
@@ -225,6 +281,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         mine.on_do(|what| soon(move |app| app.my_menu(&what)));
         mine.on_write(|text| with_app(|app| app.write_status(&text)));
         mine.on_save(|| with_app(App::save_status));
+        mine.on_rename(|text| with_app(|app| app.write_name(&text)));
+        mine.on_save_name(|| with_app(App::save_name));
+        mine.on_pick_picture(|| soon(App::pick_portrait));
+        mine.on_remove_picture(|| soon(|app| app.change_portrait(None)));
     }
     Question::get(&main).on_yes(|| soon(|app| app.confirm(Which::Main)));
     Question::get(&chat).on_yes(|| soon(|app| app.confirm(Which::Chat)));
@@ -246,8 +306,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     main.on_pick(|id| with_app(|app| app.pick(&id)));
     main.on_step(|by| with_app(|app| app.step(by)));
     main.on_settings(|| soon(App::settings));
-    main.set_orders(ModelRc::from(view::ORDERS.map(Into::into)));
-    main.set_order(view::ORDERS[0].into());
+    main.set_orders(ModelRc::from(view::ORDERS.map(|(name, _)| name.into())));
+    main.set_order(view::ORDERS[0].0.into());
     main.on_sort(|order| soon(move |app| app.sort(&order)));
     main.on_friend(|id, what| {
         soon(move |app| {
@@ -264,6 +324,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         options.set_video_downloads(clips_supported());
         options.on_choose(|what, value| soon(move |app| app.choose(&what, value)));
         options.on_media(|what, value| soon(move |app| app.choose_media(&what, value)));
+        options.on_alerts(|what, on| soon(move |app| app.choose_alerts(&what, on)));
+        options.on_shares(|what, on| soon(move |app| app.choose_shares(&what, on)));
         options.on_unblock(move |id| {
             soon(move |app| {
                 if let Some(Item::Chat(chat)) = item(&id) {
@@ -305,7 +367,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(instance) = &mut instance {
         instance.listen(&core)?;
     }
-    let app = App::new(main, chat, screen, list, lines, core);
+    let mut app = App::new(main, chat, screen, list, lines, core);
+    app.talks.faces = faces;
     for talk in app.talks() {
         let previews = Rc::clone(&app.talks.previews);
         talk.on_picture(move |id, at, _| view::shown(&previews.borrow(), &id, at));
@@ -346,6 +409,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         agents.set_requests(ModelRc::from(Rc::clone(&app.agent_requests)));
     }
     APP.set(Some(app));
+    notify::start();
     with_app(App::listen_to_core);
     soon(|app| {
         show_scale(app);
@@ -354,7 +418,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     slint::run_event_loop_until_quit()?;
     let hidden = match APP.take() {
-        Some(app) => {
+        Some(mut app) => {
+            app.end_alerts();
             let _ = app.screen_window.hide();
             app.chat.hide().and(app.main.hide())
         }

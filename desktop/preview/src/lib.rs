@@ -4,6 +4,8 @@
 use std::io::{self, ErrorKind, Read, Write};
 
 pub mod playing;
+mod shape;
+pub use shape::portrait_kind;
 
 pub const MAX_INPUT: usize = 12 * 1024 * 1024;
 pub const MAX_WIDTH: u32 = 640;
@@ -15,6 +17,13 @@ pub const MAX_DELAY_MS: u32 = 5_000;
 pub const MAX_OUTPUT: usize = 32 * 1024 * 1024;
 const REQUEST: [u8; 4] = *b"DMR1";
 const REPLY: [u8; 4] = *b"DMP1";
+/// Longest side of a profile picture.
+pub const PORTRAIT_SIDE: u32 = 256;
+/// Encoded profile picture.
+pub const MAX_PORTRAIT: usize = 1024 * 1024;
+/// Decoded frames of an animated profile picture, which stay in memory.
+pub const MAX_PORTRAIT_PIXELS: usize = 4 * 1024 * 1024;
+const PORTRAIT_REPLY: [u8; 4] = *b"DMA1";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -23,6 +32,8 @@ pub enum Kind {
     Jpeg = 2,
     Gif = 3,
     Screen = 4,
+    /// PNG, JPEG or GIF of any shape. The reply is a new file, see [`read_portrait`].
+    Portrait = 5,
 }
 
 fn invalid() -> io::Error {
@@ -68,6 +79,7 @@ pub fn read_request(mut source: impl Read) -> io::Result<(Kind, Vec<u8>)> {
         2 => Kind::Jpeg,
         3 => Kind::Gif,
         4 => Kind::Screen,
+        5 => Kind::Portrait,
         _ => return Err(invalid()),
     };
     let len = u32::from_be_bytes(bytes(&mut source)?) as usize;
@@ -76,6 +88,32 @@ pub fn read_request(mut source: impl Read) -> io::Result<(Kind, Vec<u8>)> {
     source.read_exact(&mut data)?;
     end(&mut source)?;
     Ok((kind, data))
+}
+
+pub fn write_portrait(mut out: impl Write, kind: Kind, data: &[u8]) -> io::Result<()> {
+    if !matches!(kind, Kind::Png | Kind::Gif) || !(1..=MAX_PORTRAIT).contains(&data.len()) {
+        return Err(invalid());
+    }
+    out.write_all(&PORTRAIT_REPLY)?;
+    out.write_all(&[kind as u8])?;
+    out.write_all(&(data.len() as u32).to_be_bytes())?;
+    out.write_all(data)?;
+    out.flush()
+}
+
+/// An encoded PNG or GIF. Check it like one from a friend before it is used.
+pub fn read_portrait(mut source: impl Read) -> io::Result<Vec<u8>> {
+    if bytes::<4>(&mut source)? != PORTRAIT_REPLY || !matches!(bytes::<1>(&mut source)?, [1 | 3]) {
+        return Err(invalid());
+    }
+    let len = u32::from_be_bytes(bytes(&mut source)?) as usize;
+    if !(1..=MAX_PORTRAIT).contains(&len) {
+        return Err(invalid());
+    }
+    let mut data = vec![0; len];
+    source.read_exact(&mut data)?;
+    end(&mut source)?;
+    Ok(data)
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -185,7 +223,7 @@ mod tests {
             assert!(read_request(&buf[..n]).is_err());
         }
         let mut wrong = buf.clone();
-        for value in (0..=u8::MAX).filter(|v| !(1..=4).contains(v)) {
+        for value in (0..=u8::MAX).filter(|v| !(1..=5).contains(v)) {
             wrong[4] = value;
             assert!(read_request(wrong.as_slice()).is_err());
         }
@@ -197,6 +235,23 @@ mod tests {
             ErrorKind::InvalidData
         );
         assert!(request(Vec::new(), Kind::Png, &[]).is_err());
+    }
+
+    #[test]
+    fn a_portrait_reply_is_complete_and_bounded() {
+        let mut buf = vec![];
+        write_portrait(&mut buf, Kind::Gif, &[1, 2, 3]).unwrap();
+        assert_eq!(read_portrait(buf.as_slice()).unwrap(), [1, 2, 3]);
+        assert!((0..buf.len()).all(|n| read_portrait(&buf[..n]).is_err()));
+        for (byte, value) in [(0, 0), (4, 2), (5, 1), (8, 0), (8, 4)] {
+            let mut wrong = buf.clone();
+            wrong[byte] = value;
+            assert!(read_portrait(wrong.as_slice()).is_err());
+        }
+        buf.push(0);
+        assert!(read_portrait(buf.as_slice()).is_err());
+        assert!(write_portrait(Vec::new(), Kind::Jpeg, &[1]).is_err());
+        assert!(write_portrait(Vec::new(), Kind::Png, &[0; MAX_PORTRAIT + 1]).is_err());
     }
 
     #[test]

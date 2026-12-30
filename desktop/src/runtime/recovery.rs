@@ -80,7 +80,7 @@ impl Worker<'_> {
             .zip(&mut self.talks)
             .enumerate()
         {
-            if f.bond.is_some() {
+            if f.bond.is_some() || f.vacant() {
                 t.recovery = None;
                 continue;
             }
@@ -137,6 +137,43 @@ impl Worker<'_> {
             self.refresh_relays(true);
         }
         self.incomplete(Some(action));
+    }
+
+    /// Forget a pending contact. An attempt that is still running has to end first,
+    /// since it can turn the contact into a friend.
+    pub(super) fn dismiss_pairing(&mut self, row: u64) {
+        let Some(i) = self.talks.iter().position(|t| {
+            t.recovery
+                .as_ref()
+                .is_some_and(|r| r.id == row && r.until.is_none() && r.state != Resume::Trying)
+        }) else {
+            return;
+        };
+        let id = ChatId(i as u64);
+        let public = &self.profile.friend(id).public;
+        if self.commits.reserved(id, public) {
+            return;
+        }
+        let full = profile::contacts(self.profile.friends()) == profile::MAX_FRIENDS;
+        match self.profile.dismiss(id) {
+            Ok((old, durable)) => {
+                self.talks[i] = Talk::new();
+                // An older profile can return after a power loss. Keep what it needs.
+                if durable {
+                    self.retire_route(&old);
+                }
+                if full {
+                    self.out.emit(Tell::ContactLimit(None));
+                }
+                self.refresh_requests();
+            }
+            Err(_) => {
+                if let Some(record) = &mut self.talks[i].recovery {
+                    record.reset(Resume::Unavailable);
+                }
+            }
+        }
+        self.incomplete(None);
     }
 
     // Offline and quit may retain a finished readiness exchange. Neither

@@ -65,7 +65,7 @@ export component AgentAccess inherits VerticalLayout {
             for person in Agents.chats: VerticalLayout {
                 Rectangle {
                     height: 38px;
-                    Portrait { x: 7px; y: 5px; width: 28px; height: 28px; plain: true; initial: person.initial; }
+                    Portrait { x: 7px; y: 5px; width: 28px; height: 28px; plain: true; initial: person.initial; face: person.face; }
                     Label { x: 44px; y: 4px; height: 16px; width: change.x - 52px; text: person.name; font-size: 13px; overflow: elide; }
                     Label { x: 44px; y: 20px; height: 14px; width: change.x - 52px; text: person.summary; font-size: 11px; color: Skin.dim; overflow: elide; }
                     change := TextButton {
@@ -127,7 +127,7 @@ export component AgentPanel inherits Rectangle {
             accessible-label: request.title + ". " + request.what;
             // Consume clicks beside the controls.
             TouchArea { }
-            Portrait { x: 11px; y: 9px; width: 32px; height: 32px; plain: true; initial: request.initial; }
+            Portrait { x: 11px; y: 9px; width: 32px; height: 32px; plain: true; initial: request.initial; face: request.face; }
             recipient := Label {
                 x: 52px; y: 8px; width: parent.width - 63px; height: max(18px, self.preferred-height);
                 text: request.title; font-size: 13px; font-weight: 700; wrap: word-wrap;

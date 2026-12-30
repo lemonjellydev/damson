@@ -7,12 +7,14 @@ use crate::link::{
     AgentState,
 };
 use crate::runtime::agenthub::ipc::{TOOLS, read_packet, serve, write_packet};
+use crate::runtime::agenthub::{Authority, Reply};
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, DuplexStream};
 
 struct Hub {
     client: DuplexStream,
     queue: Receiver<Ask>,
+    authority: Authority,
     server: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
@@ -20,11 +22,13 @@ impl Hub {
     async fn start() -> Self {
         let (mut client, stream) = tokio::io::duplex(8192);
         let (tx, queue) = sync_channel(2);
-        let server = tokio::spawn(serve(stream, tx, Default::default()));
+        let authority = Authority::default();
+        let server = tokio::spawn(serve(stream, tx, authority.clone()));
         client.write_u8(TOOLS).await.unwrap();
         Self {
             client,
             queue,
+            authority,
             server,
         }
     }
@@ -289,6 +293,80 @@ fn revoked_send_rolls_back_history_and_outbox_together() {
     );
     drop(w);
     fs::remove_dir_all(pair.root).unwrap();
+}
+
+#[test]
+fn a_withdrawal_around_the_commit_is_reported_as_it_happened() {
+    run(async {
+        let (pair, book, events) = Profiles::new();
+        let mut w = pair.open(Some(book));
+        let peer = w.profile.friend(CHAT).peer;
+        let route = w.profile.friend(CHAT).route.clone();
+        let mut hub = Hub::start().await;
+        let session = hub.link(&mut w, &events).await;
+        let set = |permission| {
+            Ask::Agent(Set {
+                session,
+                chat: CHAT,
+                action: Send,
+                permission,
+            })
+        };
+        let never = set(crate::link::AgentPermission::Never);
+        w.command(set(Always));
+        let handle = state(&events).grants.remove(0).handle;
+        let texts = |w: &Worker<'_>| {
+            let rows = w.profile.history.ordered_page(peer, None).unwrap().rows;
+            rows.into_iter()
+                .map(|(_, e)| e.unwrap().text().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        // Withdrawn before the last check. Nothing is queued and the reply says so.
+        let reply = w.agent_send(CHAT, "too late".into(), || false);
+        assert!(matches!(reply, Reply::Denied));
+        assert!(texts(&w).is_empty());
+        assert!(w.profile.history.pending(peer, &route).unwrap().is_empty());
+        // The user can write at once.
+        w.command(Ask::Send {
+            chat: CHAT,
+            ticket: Ticket(1),
+            text: "mine".into(),
+            answers: None,
+        });
+        assert!(events.try_iter().any(|e| matches!(
+            e,
+            Tell::Saved {
+                chat: CHAT,
+                ticket: Ticket(1)
+            }
+        )));
+
+        // Withdrawn between the last check and the commit. The text is queued once.
+        let reply = w.agent_send(CHAT, "just in time".into(), || {
+            hub.authority.hold(&never);
+            true
+        });
+        assert!(matches!(reply, Reply::Queued));
+        assert_eq!(texts(&w), ["mine", "just in time"]);
+        // The next request is refused even before the worker hears of the change.
+        let msg = json!({"name":"send","arguments":{"chat":handle,"text":"another"}});
+        hub.submit(&mut w, msg.clone()).await;
+        assert!(hub.reply().await["isError"] == true);
+        hub.authority
+            .submit(never, |ask| {
+                w.command(ask);
+                Ok(())
+            })
+            .unwrap();
+        hub.submit(&mut w, msg).await;
+        assert!(hub.reply().await["isError"] == true);
+        assert_eq!(texts(&w), ["mine", "just in time"]);
+        assert_eq!(w.profile.history.pending(peer, &route).unwrap().len(), 2);
+        hub.close().await;
+        drop(w);
+        fs::remove_dir_all(pair.root).unwrap();
+    });
 }
 
 #[test]

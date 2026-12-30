@@ -7,6 +7,7 @@ use damson_core::{
 use damson_transport::{Event, Identity, Role};
 use std::fs;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
@@ -157,7 +158,10 @@ impl Side {
     }
     fn send(&mut self, path: &Path) {
         self.run(|f, c| {
-            f.select(c, Ticket(7), path.to_path_buf());
+            match attachment(c.root, path) {
+                Ok(source) => f.select(c, Ticket(7), source),
+                Err(why) => c.refused(Ticket(7), why),
+            }
             Ok(())
         });
     }
@@ -801,6 +805,139 @@ fn source_changes_during_consent_stop_the_transfer() {
     assert!(a.reopen() == [FileStatus::Stopped]);
     assert!(b.reopen() == [FileStatus::Stopped]);
     assert_eq!(out.count(), 0);
+}
+
+impl Side {
+    fn send_selected(&mut self, source: &Selection) {
+        self.run(|f, c| {
+            f.select(c, Ticket(7), source.clone());
+            Ok(())
+        });
+    }
+    fn outcome(&self) -> Option<Result<(), FileProblem>> {
+        self.events.try_iter().find_map(|e| match e {
+            Tell::FileSent { .. } => Some(Ok(())),
+            Tell::FileRefused { why, .. } => Some(Err(why)),
+            _ => None,
+        })
+    }
+}
+
+#[test]
+fn a_file_replaced_or_edited_after_selection_is_never_offered() {
+    let changes: [fn(&Path); 4] = [
+        |path| {
+            let other = path.with_extension("new");
+            fs::write(&other, b"a different file").unwrap();
+            fs::rename(other, path).unwrap();
+        },
+        |path| {
+            fs::rename(path, path.with_extension("old")).unwrap();
+            fs::write(path, b"chosen").unwrap();
+        },
+        |path| fs::write(path, b"chosen and edited").unwrap(),
+        |path| fs::remove_file(path).unwrap(),
+    ];
+    for (i, change) in changes.into_iter().enumerate() {
+        let (mut a, mut b) = pair();
+        let source = Folder::new();
+        let path = source.0.join("file");
+        fs::write(&path, b"chosen").unwrap();
+        let selection = measure(&path).unwrap();
+        change(&path);
+        a.send_selected(&selection);
+        drive(&mut a, &mut b, all_done);
+        assert!(matches!(a.outcome(), Some(Err(_))), "change {i}");
+        assert!(b.events.try_recv().is_err(), "change {i}");
+        assert!(a.reopen().is_empty() && b.reopen().is_empty(), "change {i}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_change_of_permissions_alone_keeps_the_selection() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut a, mut b) = pair();
+    let (source, out) = (Folder::new(), Folder::new());
+    let path = source.0.join("file");
+    fs::write(&path, b"chosen").unwrap();
+    let selection = measure(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    a.send_selected(&selection);
+    drive(&mut a, &mut b, |a, b| {
+        b.files.incoming.is_some() || a.idle()
+    });
+    assert!(b.files.incoming.is_some(), "refused: {:?}", a.outcome());
+    b.accept(&out.0);
+    drive(&mut a, &mut b, all_done);
+    assert_eq!(fs::read(out.0.join("file")).unwrap(), b"chosen");
+}
+
+#[test]
+fn one_selection_can_be_sent_again_from_its_beginning() {
+    let (mut a, mut b) = pair();
+    let (source, first, second) = (Folder::new(), Folder::new(), Folder::new());
+    let path = source.0.join("file");
+    let data: Vec<u8> = (0..1_000_000u32).map(|n| (n % 251) as u8).collect();
+    fs::write(&path, &data).unwrap();
+    let selection = measure(&path).unwrap();
+    a.send_selected(&selection);
+    drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+    assert_eq!(a.outcome(), Some(Ok(())));
+    // A busy transfer refuses the same selection without spoiling it.
+    a.send_selected(&selection);
+    assert_eq!(a.outcome(), Some(Err(FileProblem::Busy)));
+    b.accept(&first.0);
+    drive(&mut a, &mut b, |a, _| {
+        a.files.upload.as_ref().unwrap().written > 0
+    });
+    let row = a.files.upload.as_ref().unwrap().receipt.id;
+    a.run(|f, c| f.stop(c, row));
+    drive(&mut a, &mut b, all_done);
+    assert_eq!(first.count(), 0);
+    a.send_selected(&selection);
+    drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+    b.accept(&second.0);
+    drive(&mut a, &mut b, all_done);
+    assert!(fs::read(second.0.join("file")).unwrap() == data);
+}
+
+/// Ask the system which files this process still has open.
+#[cfg(target_os = "macos")]
+#[test]
+fn stopping_or_disconnecting_closes_the_source() {
+    use std::os::unix::fs::MetadataExt;
+    for disconnect in [false, true] {
+        let (mut a, mut b) = pair();
+        let source = Folder::new();
+        let path = source.0.join("file");
+        fs::write(&path, b"chosen").unwrap();
+        let meta = path.metadata().unwrap();
+        let open = || {
+            let files = fs::read_dir("/dev/fd").unwrap().flatten();
+            // Opening an entry duplicates the descriptor, so this sees the file itself.
+            let file = |f: fs::DirEntry| fs::File::open(f.path())?.metadata();
+            let mut files = files.filter_map(|f| file(f).ok());
+            files.any(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()))
+        };
+        let selection = measure(&path).unwrap();
+        a.send_selected(&selection);
+        drop(selection);
+        drive(&mut a, &mut b, |_, b| b.files.incoming.is_some());
+        assert!(open());
+        if disconnect {
+            a.disconnect();
+        } else {
+            let row = a.files.upload.as_ref().unwrap().receipt.id;
+            a.run(|f, c| f.stop(c, row));
+            drive(&mut a, &mut b, all_done);
+        }
+        let end = Instant::now() + Duration::from_secs(5);
+        while open() {
+            assert!(Instant::now() < end, "still open, disconnect {disconnect}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 #[test]

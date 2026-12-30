@@ -2,13 +2,13 @@
   "spec": 1,
   "id": "damson",
   "name": "Damson",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "A desktop messenger with encrypted chats, file transfers and voice calls.",
   "license": "GPL-3.0-only",
   "source": {
     "type": "github",
     "repo": "lemonjellydev/damson",
-    "tag": "v0.1.2",
+    "tag": "v0.2.0",
     "sha256": "TO_BE_FILLED_BY_REGISTRY_BUILD"
   },
   "runtime": {

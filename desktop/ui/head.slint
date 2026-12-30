@@ -28,7 +28,7 @@ export component Head inherits Rectangle {
         mouse-cursor: move;
     }
     if root.can-go-back: GlyphButton { x: 6px; y: 9px; glyph: "back"; label: "Back"; clicked => { Talk.back(); } }
-    if root.portrait: Portrait { x: root.can-go-back ? 40px : 21px; y: 6px; width: 35px; height: 35px; initial: Talk.initial; state: Talk.state; }
+    if root.portrait: Portrait { x: root.can-go-back ? 40px : 21px; y: 6px; width: 35px; height: 35px; initial: Talk.initial; face: Talk.face; frame: Talk.frame; state: Talk.state; }
     name := Label {
         x: root.from + (root.portrait && root.can-go-back ? 19px : 0px);
         y: root.under == "" ? 13px : 5px;
@@ -60,7 +60,7 @@ export component Head inherits Rectangle {
         if root.person: GlyphButton { glyph: "search"; label: "Search"; clicked => { Lookup.begin(); } }
         if root.person: more := GlyphButton {
             glyph: "more"; label: "More";
-            clicked => { Menu.show("chat", more.absolute-position.x - 80px, more.absolute-position.y + 32px, Menu.friend(Talk.bond, Talk.state), ""); }
+            clicked => { Menu.show-friend("chat", more.absolute-position.x - 80px, more.absolute-position.y + 32px, Menu.friend(Talk.bond, Talk.state, Talk.muted), Talk.favorite, Talk.online-alert); }
         }
         VerticalLayout { alignment: center; SplitButton { joined: Talk.joined; clicked => { Talk.split-or-join(); } } }
     }

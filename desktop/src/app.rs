@@ -5,6 +5,7 @@
 //! because the selection can change before a callback runs.
 
 use crate::agents;
+use crate::alerts;
 use crate::calls::Stage;
 use crate::choose;
 use crate::dock::Rect;
@@ -12,11 +13,12 @@ use crate::hotkeys::{self, Hold, Hotkeys};
 use crate::keys::{Action, Chord, Editor, GLOBAL, Keys, LOCAL, Press, Refusal};
 use crate::link::ManageProblem::DurabilityUnknown;
 use crate::link::{
-    AgentCommand, Answered, Ask, Bond, CallEnd, ChatId, CodeProblem, Connection, Device,
-    FileAnswer, FileProblem, Layout, Management, OfferId, Profile, ProfileId, RequestId,
+    AgentCommand, Answered, Appearance, Ask, Bond, CallEnd, ChatId, CodeProblem, Connection,
+    Device, FileAnswer, FileProblem, Layout, Management, OfferId, Profile, ProfileId, RequestId,
     RequestMatch, RowId, Tell,
 };
 use crate::media::Need;
+use crate::notify;
 use crate::runtime::{self, Handle};
 use crate::screens::View;
 use crate::talks::{Change, Compared, Finding, Inviting, Joining, Talks, too_long};
@@ -25,7 +27,7 @@ use crate::windows::{Drag, Place, Which, show_scale};
 use crate::{
     AgentChat, AgentRequest, Bell, Call, CallItem, ChatItem, ChatWindow, Invite, Line, Lookup,
     MainWindow, Menu, Mine, Options, Person, ProfileItem, Question, ScreenWindow, ShortcutItem,
-    Shortcuts, Skin, Start, Talk, Tip, clock, view,
+    Shortcuts, Skin, Start, Talk, Tip, clock, smileys, view,
 };
 use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::keyboard::ModifiersState;
@@ -226,6 +228,8 @@ pub struct App {
     pub pictured: i32,
     /// Windows that are covered or minimized, in the order of `Which`.
     pub away: [bool; 3],
+    /// What the user was already alerted to.
+    watch: alerts::Watch,
 }
 
 impl App {
@@ -285,6 +289,7 @@ impl App {
             screen_at: None,
             pictured: 0,
             away: [false; 3],
+            watch: alerts::Watch::default(),
         }
     }
 }
@@ -586,6 +591,11 @@ impl App {
         if change.status {
             self.show_status();
         }
+        if change.mine {
+            let ask = self.talks.next_shares();
+            self.ask(ask);
+            self.show_mine();
+        }
         if change.keys {
             let ask = self.talks.next_keys();
             self.ask(ask);
@@ -598,6 +608,18 @@ impl App {
             let ask = self.talks.next_media();
             self.ask(ask);
             self.show_media();
+        }
+        if change.alerts {
+            let ask = self.talks.next_alerts();
+            self.ask(ask);
+            self.show_alerts();
+            self.show_call();
+        }
+        if let Some(chat) = change.caption {
+            let ask = self.talks.next_caption(chat);
+            self.ask(ask);
+            // Edits made while the file was checked must outlast this submission.
+            self.keep_drafts();
         }
         if change.pictures {
             self.next_picture();
@@ -633,13 +655,13 @@ impl App {
                 self.question("Restart Damson", "An audio device may still be on. Quit Damson and open it again before the next call.", "");
             }
         }
-        if change.call || change.chats {
+        if change.call || change.chats || change.speaking {
             self.show_call();
         }
         self.show_talk();
         self.show_person();
         // A typing indicator can change without a new message.
-        if change.chats || (change.talk.is_some() && change.talk == self.current) {
+        if change.chats || change.me || (change.talk.is_some() && change.talk == self.current) {
             self.show_lines(change.older);
             if change.sent {
                 self.show_newest();
@@ -653,6 +675,9 @@ impl App {
         }
         if let Some(chat) = change.unmanaged {
             self.show_unmanaged(chat);
+        }
+        if change.chats || change.offers || change.invite || change.call || change.alerts {
+            self.alert();
         }
         self.look();
     }
@@ -760,15 +785,21 @@ impl App {
         self.look();
     }
 
-    /// Mark a conversation seen only when its latest messages are visible in the focused window.
-    pub fn look(&mut self) {
+    /// The conversation whose latest messages are visible in the focused window.
+    fn watched(&self) -> Option<ChatId> {
         let (which, talk) = match self.place {
             Place::Inside => (Which::Main, Talk::get(&self.main)),
             Place::Outside => (Which::Chat, Talk::get(&self.chat)),
-            Place::Closed => return,
+            Place::Closed => return None,
         };
         let on_screen = self.focused == Some(which) && talk.get_at_end();
-        if let (true, Page::Talk, Some(chat)) = (on_screen, self.page, self.current) {
+        self.current
+            .filter(|_| on_screen && self.page == Page::Talk)
+    }
+
+    /// Mark a conversation seen only when its latest messages are visible.
+    pub fn look(&mut self) {
+        if let Some(chat) = self.watched() {
             if self.talks.see_offer(chat) {
                 self.show_list();
             }
@@ -812,6 +843,57 @@ impl App {
             .talk(chat)
             .edit(draft.into(), selected, at(cursor));
         self.keep_soon();
+        let ask = self.talks.typing(chat, Instant::now());
+        self.ask(ask);
+    }
+
+    /// Write a smiley in place of the selected bytes. Returns the new caret.
+    pub fn write_smiley(&mut self, number: i32, from: i32, to: i32) -> i32 {
+        let place = |at: i32| usize::try_from(at).unwrap_or(0);
+        let Some(chat) = self.current else { return to };
+        self.keep_draft();
+        let draft = self.talks.talk(chat).draft();
+        let Some((draft, caret)) = smileys::insert(draft, place(from), place(to), number) else {
+            return to;
+        };
+        let caret = caret as i32;
+        self.typed(&draft, (from, to), caret);
+        for talk in self.talks() {
+            talk.set_draft(draft.as_str().into());
+        }
+        caret
+    }
+
+    /// Put a smiley under a text or take it back.
+    pub fn react(&mut self, chat: &str, id: &str, smiley: i32) {
+        let (Some(Item::Chat(chat)), Ok(id)) = (item(chat), id.parse()) else {
+            return;
+        };
+        let smiley = u32::try_from(smiley).unwrap_or(u32::MAX);
+        let ask = self.talks.react(chat, RowId(id), smiley);
+        self.ask(ask);
+        self.show_talk();
+    }
+
+    /// Answer a text with the next one.
+    pub fn reply(&mut self, chat: &str, id: &str) {
+        if let (Some(Item::Chat(chat)), Ok(id)) = (item(chat), id.parse()) {
+            self.talks.answer_text(chat, RowId(id));
+            self.show_talk();
+        }
+    }
+
+    pub fn stop_answering(&mut self) {
+        if let Some(chat) = self.current {
+            self.talks.talk(chat).stop_answering();
+            self.show_talk();
+        }
+    }
+
+    /// Where a row stands in the open conversation, or -1.
+    pub fn place_of(&self, id: &str) -> i32 {
+        let place = self.lines.iter().position(|line| line.id == id);
+        place.map_or(-1, |at| at as i32)
     }
 
     /// Store the drafts after a pause in writing.
@@ -913,14 +995,20 @@ impl App {
     }
 
     pub fn sort(&mut self, order: &str) {
-        self.main.set_order(order.into());
-        self.show_list();
+        if let Some((_, order)) = view::ORDERS.iter().find(|(name, _)| *name == order) {
+            let look = Appearance {
+                order: *order,
+                ..self.talks.look.now
+            };
+            let ask = self.talks.choose_look(look);
+            self.ask(ask);
+            self.show_look();
+        }
     }
 
     pub fn show_list(&self) {
-        let order = self.main.get_order();
         self.list
-            .set_vec(view::list(&self.talks, &self.main.get_query(), &order));
+            .set_vec(view::list(&self.talks, &self.main.get_query()));
         self.show_selected();
     }
 
@@ -945,6 +1033,19 @@ impl App {
             "Remove…" => self.ask_about(window, chat, Management::Remove),
             "Block…" => self.ask_about(window, chat, Management::Block),
             view::UNBLOCK => self.manage(chat, Management::Unblock),
+            view::MUTE => self.manage(chat, Management::Mute(true)),
+            view::UNMUTE => self.manage(chat, Management::Mute(false)),
+            view::KEEP_ON_TOP | view::ONLINE_ALERT => {
+                let Some(now) = self.talks.chat(chat) else {
+                    return;
+                };
+                let change = if what == view::KEEP_ON_TOP {
+                    Management::Favorite(!now.favorite)
+                } else {
+                    Management::OnlineAlert(!now.online_alert)
+                };
+                self.manage(chat, change);
+            }
             view::ADD_FRIEND => self.show_page(Page::Add),
             "Call" => self.call(chat),
             _ => self.ask(Ask::Reconnect(chat)),
@@ -984,18 +1085,22 @@ impl App {
         self.show_person();
     }
 
-    /// Report a rejected rename inline while the name editor is open.
+    /// Report a rejected name or note inline while its editor is open.
     /// An uncertain save still requires an explicit warning.
     fn show_unmanaged(&mut self, id: ChatId) {
         let Some((change, why)) = self.talks.talk(id).unmanaged.clone() else {
             return;
         };
-        let naming = |(chat, window)| {
+        let editing = |(chat, window)| {
             let person = self.person(window);
-            chat == id && person.get_open() && person.get_naming()
+            let editor = match change {
+                Management::Rename(_) => person.get_naming(),
+                Management::Note(_) => person.get_plain(),
+                _ => false,
+            };
+            chat == id && person.get_open() && editor
         };
-        let unnamed = matches!(change, Management::Rename(_)) && why != DurabilityUnknown;
-        if unnamed && self.looking.is_some_and(naming) {
+        if why != DurabilityUnknown && self.looking.is_some_and(editing) {
             return;
         }
         let Some(chat) = self.talks.chat(id) else {
@@ -1024,6 +1129,11 @@ impl App {
         let (mut draft, mut more, mut loading) = (String::new(), false, false);
         let (mut notice, mut ready) = (view::Notice::default(), false);
         let bond = chat.as_ref().map_or("friend", view::bond);
+        let muted = chat.as_ref().is_some_and(|c| c.muted);
+        let favorite = chat.as_ref().is_some_and(|c| c.favorite);
+        let online_alert = chat.as_ref().is_some_and(|c| c.online_alert);
+        let plain = chat.as_ref().is_some_and(|c| c.plain);
+        let mut answers = None;
         let mut parcel = None;
         let (mut parcel_wrong, mut parcel_sending) = (false, false);
         if let Some(chat) = &chat {
@@ -1032,6 +1142,8 @@ impl App {
             let talk = self.talks.talk(chat.id);
             talk.draft().clone_into(&mut draft);
             (more, loading) = (talk.more, talk.loading);
+            let answered = talk.answers().filter(|_| !view::read_only(chat));
+            answers = answered.and_then(view::beginning);
             notice = view::notice(self.broken, connection, chat, talk);
             ready = view::ready(self.broken, connection, chat, talk);
             if let Some(file) = &talk.parcel {
@@ -1045,6 +1157,7 @@ impl App {
             }
         }
         let read_only = chat.as_ref().is_some_and(view::read_only);
+        let mut face = chat.as_ref().map_or(0, |c| c.face);
         let can_call = self.current.is_some_and(|c| self.talks.can_call(c));
         let hint = if state == "offline" && parcel.is_some() {
             "Files need a connection. Remove the file to queue text.".to_owned()
@@ -1059,7 +1172,7 @@ impl App {
             Page::Add => page = "add",
             Page::Settings => page = "settings",
             Page::Request(id) => {
-                (page, state) = ("request", "asks");
+                (page, state, face) = ("request", "asks", 0);
                 if let Some(asks) = self.talks.displayed_request(id) {
                     name.clone_from(&asks.name);
                 }
@@ -1071,13 +1184,21 @@ impl App {
             talk.set_page(page.into());
             talk.set_id(self.current.map_or("".into(), |c| view::chat_id(c).into()));
             talk.set_initial(view::initial(&name).into());
+            talk.set_face(face);
             talk.set_name(name.as_str().into());
             talk.set_state(state.into());
             talk.set_bond(bond.into());
             talk.set_read_only(read_only);
             talk.set_doing(doing.as_str().into());
             talk.set_verified(verified);
+            talk.set_muted(muted);
+            talk.set_favorite(favorite);
+            talk.set_online_alert(online_alert);
             talk.set_typing(typing);
+            talk.set_plain(plain);
+            let (mine, beginning) = answers.clone().unwrap_or_default();
+            talk.set_answers(beginning.into());
+            talk.set_answers_mine(mine);
             talk.set_ready(ready);
             talk.set_can_call(can_call);
             talk.set_parcel(parcel.is_some());
@@ -1118,6 +1239,11 @@ impl App {
         let friend = friend.unwrap_or_default();
         let talk = self.talks.talk(chat);
         let mut new = view::lines(&talk.rows, clock::now(), &chrono::Local);
+        view::read(&mut new, &talk.rows, talk.read);
+        if self.talks.media.now.smileys {
+            view::draw_smileys(&mut new);
+        }
+        let talk = self.talks.talk(chat);
         new.extend(talk.offer.as_ref().map(view::offered));
         let (previews, clips) = (self.talks.previews.borrow(), self.talks.clips.borrow());
         view::kept(&mut new, chat, &previews, &clips);
@@ -1179,10 +1305,12 @@ impl App {
             ) {
                 return;
             }
-            // Queue the caption first. Text and file delivery are confirmed independently.
-            let ask = self.talks.submit(chat);
-            self.ask(ask);
-            let ask = self.talks.submit_file(chat);
+            // A caption waits for its file. Their deliveries are confirmed independently.
+            let ask = if self.talks.talk(chat).parcel.is_some() {
+                self.talks.submit_file(chat)
+            } else {
+                self.talks.submit(chat)
+            };
             self.ask(ask);
             self.show_talk();
         }
@@ -1274,6 +1402,11 @@ impl App {
         self.hold_keys();
         self.show_screen();
         let before = self.main.get_call();
+        let quiet = alerts::silenced(&self.talks);
+        let moved = quiet != Call::get(&self.main).get_quiet();
+        for call in self.phones() {
+            call.set_quiet(quiet);
+        }
         let call = self.talks.calls.now.as_ref();
         let item = call.and_then(|call| {
             let chat = self.talks.chat(call.chat)?;
@@ -1283,7 +1416,7 @@ impl App {
             Some(view::call(call, chat, again, talk))
         });
         let old = self.calls.row_data(0);
-        if item == old {
+        if item == old && !moved {
             return;
         }
         if item.as_ref().map(|c| &c.id) != old.as_ref().map(|c| &c.id) {
@@ -1318,22 +1451,24 @@ impl App {
 
     /// Stage an attachment in the originating chat even if the selection has changed.
     pub fn attach(&mut self, chat: ChatId, path: PathBuf) {
-        if self.broken || !self.talks.attach(chat, path.clone()) {
+        if self.broken {
             return;
         }
+        let Some(selection) = self.talks.attach(chat, &path) else {
+            return;
+        };
         self.show_talk();
-        // Inspect file metadata off the UI thread.
-        let source = path.clone();
+        // Open the file off the UI thread. The chat then holds this exact file.
         let started = std::thread::Builder::new().spawn(move || {
-            let size = runtime::measure(&source);
+            let source = runtime::attachment(&path);
             soon(move |app| {
-                app.talks.measured(chat, &source, size);
+                app.talks.measured(chat, selection, source);
                 app.show_talk();
             });
         });
         if started.is_err() {
-            self.talks
-                .measured(chat, &path, Err(crate::link::FileProblem::Read));
+            let why = crate::link::FileProblem::Read;
+            self.talks.measured(chat, selection, Err(why));
             self.show_talk();
         }
     }
@@ -1545,8 +1680,9 @@ impl App {
     fn show_found(&self) {
         let search = &self.talks.search;
         let friend = search.chat.and_then(|id| self.talks.chat(id));
-        let friend = friend.map_or("", |c| &c.name);
-        let (me, now) = (self.my_name(), clock::now());
+        let friend = friend.map_or(("", 0), |c| (c.name.as_str(), c.face));
+        let mine = self.talks.faces.borrow().number(None);
+        let (me, now) = ((self.my_name(), mine), clock::now());
         let hits = view::hits(search, me, friend, now, &chrono::Local);
         let hits = ModelRc::from(Rc::new(VecModel::from(hits)));
         for lookup in [Lookup::get(&self.main), Lookup::get(&self.chat)] {
@@ -1598,6 +1734,21 @@ impl App {
         }
     }
 
+    pub fn write_note(&mut self, text: &str) {
+        if let Some((chat, _)) = self.looking {
+            self.talks.write_note(chat, text);
+            self.show_person();
+        }
+    }
+
+    pub fn save_note(&mut self) {
+        if let Some((chat, _)) = self.looking {
+            let ask = self.talks.save_note(chat);
+            self.ask(ask);
+            self.show_person();
+        }
+    }
+
     pub fn verify(&mut self, value: &str) {
         if let Some((chat, _)) = self.looking {
             let ask = self.talks.verify(chat, value);
@@ -1613,14 +1764,15 @@ impl App {
         let Some(chat) = self.talks.chat(id).cloned() else {
             return self.person(window).set_open(false);
         };
+        let (note, note_edited) = (self.talks.note(id).to_owned(), self.talks.note_edited(id));
         let talk = self.talks.talk(id);
         let (value, compared) = (talk.value.clone(), talk.compared);
         let saving = talk.managing();
-        let problem = match &talk.unmanaged {
-            Some((Management::Rename(_), why)) if *why != DurabilityUnknown => {
-                view::manage_problem(*why)
-            }
-            _ => "",
+        let (problem, note_problem) = match &talk.unmanaged {
+            Some((_, DurabilityUnknown)) => ("", ""),
+            Some((Management::Rename(_), why)) => (view::manage_problem(*why), ""),
+            Some((Management::Note(_), why)) => ("", view::manage_problem(*why)),
+            _ => ("", ""),
         };
         let person = self.person(window);
         let saved = person.get_saving() && !saving && problem.is_empty();
@@ -1635,6 +1787,15 @@ impl App {
         person.set_given(chat.given.as_str().into());
         person.set_bond(view::bond(&chat).into());
         person.set_can_call(self.talks.can_call(id));
+        person.set_muted(chat.muted);
+        person.set_favorite(chat.favorite);
+        person.set_online_alert(chat.online_alert);
+        // Setting the text again would move the cursor.
+        if person.get_note() != note {
+            person.set_note(note.into());
+        }
+        person.set_note_edited(note_edited);
+        person.set_note_problem(note_problem.into());
         // A successful comparison is reflected by the verification indicator.
         if person.get_waiting() && compared == Compared::Idle {
             person.set_comparing(false);
@@ -1642,6 +1803,7 @@ impl App {
         let playing = view::state(&chat) == "play";
         person.set_name(chat.name.as_str().into());
         person.set_initial(view::initial(&chat.name).into());
+        person.set_face(chat.face);
         person.set_state(view::state(&chat).into());
         person.set_standing(view::standing(&chat).into());
         person.set_bio(view::bio(&chat).into());
@@ -1713,6 +1875,7 @@ impl App {
         let relays = self.talks.relays;
         let capacity = view::contact_limit(self.talks.contact_limit);
         let unfinished = view::unfinished(&self.talks);
+        let unfinished_advice = view::unfinished_advice(&unfinished);
         for invite in self.invites() {
             // The invitation countdown refreshes this page every second. Replacing
             // an unchanged model would recreate its buttons and lose a click.
@@ -1724,6 +1887,7 @@ impl App {
                 let list = Rc::new(VecModel::from(unfinished.clone()));
                 invite.set_unfinished(ModelRc::from(list));
             }
+            invite.set_unfinished_advice(unfinished_advice.into());
             invite.set_relays(view::relays(relays).into());
             invite.set_checking_relays(relays.checking);
             invite.set_relays_usable(relays.usable());
@@ -1808,6 +1972,19 @@ impl App {
         self.show_invite();
     }
 
+    /// The next row takes the place of a dismissed one. The second half of a double
+    /// click must not dismiss it too.
+    pub fn dismiss(&mut self, id: &str) {
+        if self.turned.elapsed() < SETTLE {
+            return;
+        }
+        let ask = id.parse().ok().and_then(|id| self.talks.dismiss(id));
+        if ask.is_some() {
+            self.turned = Instant::now();
+        }
+        self.ask(ask);
+    }
+
     /// The page can appear under the pointer that opened it. The second half of a
     /// double click must not answer the request.
     pub fn answer(&mut self, accept: bool) {
@@ -1831,6 +2008,70 @@ impl App {
         let ask = self.talks.save_status();
         self.ask(ask);
         self.show_status();
+    }
+
+    pub fn write_name(&mut self, text: &str) {
+        self.talks.name.write(text);
+        self.show_mine();
+    }
+
+    pub fn save_name(&mut self) {
+        let ask = self.talks.save_name();
+        self.ask(ask);
+        self.show_mine();
+    }
+
+    /// Pick a file for the own picture. Nothing changes before the worker stored it.
+    pub fn pick_portrait(&mut self) {
+        self.ask_system(false, |app, file| app.change_portrait(Some(file)));
+    }
+
+    pub fn change_portrait(&mut self, file: Option<PathBuf>) {
+        let ask = self.talks.choose_portrait(file);
+        self.ask(ask);
+        self.show_mine();
+    }
+
+    /// Change what friends can see, or save the choice again.
+    pub fn choose_shares(&mut self, what: &str, on: bool) {
+        let mut shares = self.talks.shares.now;
+        match what {
+            "picture" => shares.picture = on,
+            "bio" => shares.status = on,
+            "typing" => shares.typing = on,
+            "read" => shares.read = on,
+            _ => {}
+        }
+        let ask = self.talks.choose_shares(shares);
+        self.ask(ask);
+        self.show_mine();
+    }
+
+    /// Everything about the own profile except the bio.
+    fn show_mine(&self) {
+        let (name, portrait) = (&self.talks.name, &self.talks.portrait);
+        let name_problem = name.problem.map(view::name_problem);
+        let picture_problem = portrait.problem.map(view::portrait_problem);
+        let face = self.talks.faces.borrow().number(None);
+        for mine in [Mine::get(&self.main), Mine::get(&self.chat)] {
+            if mine.get_new_name() != name.text {
+                mine.set_new_name(name.text.as_str().into());
+            }
+            mine.set_can_rename(name.can_save() && !self.broken);
+            mine.set_name_problem(name_problem.as_deref().unwrap_or_default().into());
+            mine.set_face(face);
+            mine.set_drawing(portrait.waiting());
+            mine.set_picture_problem(picture_problem.as_deref().unwrap_or_default().into());
+        }
+        let shares = &self.talks.shares;
+        let problem = shares.problem.map(view::shares_not_saved);
+        for options in self.options() {
+            options.set_share_picture(shares.now.picture);
+            options.set_share_bio(shares.now.status);
+            options.set_share_typing(shares.now.typing);
+            options.set_share_read(shares.now.read);
+            options.set_share_problem(problem.as_deref().unwrap_or_default().into());
+        }
     }
 
     /// Both windows show the same editor text because the page can move between them.
@@ -2146,6 +2387,76 @@ impl App {
         self.show_look();
     }
 
+    /// Report news outside the conversation, and take back what is over.
+    pub fn alert(&mut self) {
+        let scene = alerts::Scene {
+            active: self.focused.is_some(),
+            watched: self.watched(),
+        };
+        let steps = self.watch.update(&self.talks, scene, Instant::now());
+        let unread = alerts::unread(&self.talks);
+        self.main
+            .set_unread(i32::try_from(unread).unwrap_or(i32::MAX));
+        let ring = alerts::rings(&self.talks);
+        let faces = self.talks.faces.borrow();
+        notify::apply(&steps, ring, unread, &faces, self.main.window());
+    }
+
+    /// The system decides whether banners appear at all.
+    #[cfg(target_os = "macos")]
+    pub fn alerts_permitted(&self, yes: bool) {
+        for options in self.options() {
+            options.set_alerts_denied(!yes);
+        }
+    }
+
+    pub fn end_alerts(&mut self) {
+        notify::stop(&self.watch.clear());
+    }
+
+    /// Open what a banner was about. A request or call can be over by now.
+    pub fn open_alert(&mut self, id: &str) {
+        self.main.window().set_minimized(false);
+        let _ = self.main.window().with_winit_window(|w| w.focus_window());
+        match alerts::subject(&self.talks, id) {
+            Some(alerts::Key::Chat(chat) | alerts::Key::File(chat) | alerts::Key::Online(chat)) => {
+                self.friend(chat, "Write", Which::Main)
+            }
+            Some(alerts::Key::Request(request)) => self.show_page(Page::Request(request)),
+            // The window shows a call wherever the user is.
+            Some(alerts::Key::Call(_)) | None => {}
+        }
+    }
+
+    /// Change how news is reported, or save the choice again.
+    pub fn choose_alerts(&mut self, what: &str, on: bool) {
+        let mut alerts = self.talks.alerts.now;
+        match what {
+            "quiet" => alerts.quiet = on,
+            "banners" => alerts.banners = on,
+            "sounds" => alerts.sounds = on,
+            "previews" => alerts.previews = on,
+            _ => {}
+        }
+        let ask = self.talks.choose_alerts(alerts);
+        self.ask(ask);
+        self.show_alerts();
+        self.show_call();
+        self.alert();
+    }
+
+    fn show_alerts(&self) {
+        let alerts = &self.talks.alerts;
+        let problem = alerts.problem.map(view::alerts_not_saved);
+        for options in self.options() {
+            options.set_quiet(alerts.now.quiet);
+            options.set_banners(alerts.now.banners);
+            options.set_sounds(alerts.now.sounds);
+            options.set_previews(alerts.now.previews);
+            options.set_alert_problem(problem.as_deref().unwrap_or_default().into());
+        }
+    }
+
     /// Change what downloads or plays without asking, or save the choice again.
     pub fn choose_media(&mut self, what: &str, value: i32) {
         let mut media = self.talks.media.now;
@@ -2156,11 +2467,13 @@ impl App {
                 media.downloads = chosen.copied().unwrap_or(media.downloads);
             }
             "autoplay" => media.autoplay_gifs = value == 1,
+            "smileys" => media.smileys = value == 1,
             _ => {}
         }
         let ask = self.talks.choose_media(media);
         self.ask(ask);
         self.show_media();
+        self.show_lines(false);
     }
 
     fn show_media(&self) {
@@ -2171,6 +2484,7 @@ impl App {
         let problem = media.problem.map(view::media_not_saved);
         for options in self.options() {
             options.set_downloads(downloads.unwrap_or_default() as i32);
+            options.set_smileys(media.now.smileys);
             options.set_media_problem(problem.as_deref().unwrap_or_default().into());
         }
         for talk in self.talks() {
@@ -2194,6 +2508,12 @@ impl App {
         let layout = if look.layout == Layout::Shelf { 2 } else { 1 };
         if self.main.get_layout() != layout {
             self.show_layout(layout);
+        }
+        let order = view::ORDERS.iter().find(|(_, order)| *order == look.order);
+        let order = order.map_or("", |(name, _)| name);
+        if self.main.get_order() != order {
+            self.main.set_order(order.into());
+            self.show_list();
         }
         let zoom = i32::from(look.zoom);
         if Options::get(&self.main).get_zoom() != zoom {

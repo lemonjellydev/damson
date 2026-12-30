@@ -22,8 +22,8 @@ const PERMISSIONS: [AgentPermission; 3] = [
 ];
 
 /// Index of Privacy in `Options.names`, and the page below it.
-pub const PRIVACY: i32 = 4;
-pub const PART: i32 = 6;
+pub const PRIVACY: i32 = 5;
+pub const PART: i32 = 7;
 
 /// Names listed in a warning before the rest is only counted.
 const NAMES: usize = 3;
@@ -327,6 +327,7 @@ fn chats(talks: &Talks) -> Vec<AgentChat> {
             id: view::chat_id(chat.id).into(),
             name: chat.name.as_str().into(),
             initial: view::initial(&chat.name).into(),
+            face: chat.face,
             open: agents.open == Some(chat.id),
             ambiguous: talks.has_namesake(chat),
             // The handle has a purpose only while something is allowed.
@@ -364,6 +365,7 @@ fn request(talks: &Talks) -> Option<AgentRequest> {
         id: prompt.request.to_string().into(),
         name: name.as_str().into(),
         initial: view::initial(name).into(),
+        face: chat.face,
         title: format!("{title} {name}").into(),
         what: what.into(),
         doubt: if talks.has_namesake(chat) {
@@ -617,10 +619,16 @@ mod tests {
             given: name.into(),
             bond,
             verified: false,
+            muted: false,
+            favorite: false,
+            online_alert: false,
+            note: String::new(),
             presence: Presence::Online,
             playing: None,
             status: String::new(),
             typing: false,
+            plain: false,
+            face: 0,
             unread: 0,
             route: Route::Ready,
         }

@@ -741,7 +741,7 @@ impl Worker<'_> {
         let friends = self.profile.friends();
         if let Some((_, approval)) = &self.commits.approval
             && approval.public != contact.public_key()
-            && friends.len() + 1 >= profile::MAX_FRIENDS
+            && profile::contacts(friends) + 1 >= profile::MAX_FRIENDS
             && !friends.iter().any(|f| f.public == approval.public)
             && !friends.iter().any(|f| f.public == contact.public_key())
         {
@@ -779,9 +779,10 @@ impl Worker<'_> {
             .iter()
             .find(|f| f.bond.is_none() && f.public == contact.public_key())
             .cloned();
+        let before = profile::contacts(self.profile.friends());
         let staged = self.profile.stage(contact);
         // A new pending entry can be installed before a sync failure.
-        if self.talks.len() < self.profile.friends().len() {
+        if before < profile::contacts(self.profile.friends()) {
             self.report_contact_limit();
         }
         self.talks

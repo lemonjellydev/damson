@@ -10,27 +10,38 @@ const OUTGOING_INTERVAL: Duration = Duration::from_secs(1);
 const BURST: u8 = 8;
 const WINDOW: Duration = Duration::from_secs(4);
 
+/// Limits how often a friend can change something in one session.
+#[derive(Default)]
+pub(super) struct Burst {
+    end: Option<Instant>,
+    received: u8,
+}
+
+impl Burst {
+    pub(super) fn admit(&mut self, now: Instant) -> bool {
+        if self.end.is_none_or(|end| now >= end) {
+            (self.end, self.received) = (Some(now + WINDOW), 0);
+        }
+        self.received = self.received.saturating_add(1);
+        self.received <= BURST
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Status {
     peer: String,
     sent: String,
     next: Option<Instant>,
-    window: Option<Instant>,
-    received: u8,
+    burst: Burst,
 }
 
 impl Status {
     pub(super) fn receive(&mut self, value: String, now: Instant) -> bool {
-        if self.window.is_none_or(|end| now >= end) {
-            self.window = Some(now + WINDOW);
-            self.received = 0;
+        let admitted = self.burst.admit(now);
+        if admitted {
+            self.peer = value;
         }
-        if self.received >= BURST {
-            return false;
-        }
-        self.received += 1;
-        self.peer = value;
-        true
+        admitted
     }
 }
 

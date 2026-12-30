@@ -21,6 +21,7 @@ impl SqliteHistory<EncryptedRecords> {
                 size,
                 status: FileStatus::Unconfirmed,
             }),
+            answers: None,
             confirmation: None,
         })?;
         Ok(prior.is_none())

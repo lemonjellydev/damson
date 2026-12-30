@@ -1,5 +1,5 @@
 // Shared Slint controls for both desktop windows.
-import { Agents, Art, Frame, Menu, Question, Skin, Tip } from "shared.slint";
+import { Agents, Art, Frame, Menu, Question, Skin, Smileys, Talk, Tip } from "shared.slint";
 
 export component Label inherits Text {
     // At 12 px the bold face loses the dot above a lowercase i.
@@ -19,19 +19,43 @@ export component Count inherits Rectangle {
     count := Label { width: parent.width; y: 1px; height: 14px; horizontal-alignment: center; text: root.number > 99 ? "99+" : root.number; color: white; font-weight: 700; }
 }
 
+// Plays an animated profile picture. Portraits that use the same reel stay in step.
+export component Reel inherits Rectangle {
+    in property <int> face;
+    in-out property <int> frame;
+    in property <bool> plays: true;
+    private property <int> frames: Talk.autoplay && root.face != 0 ? Art.frames(root.face) : 0;
+    width: 0px; height: 0px;
+    changed face => { root.frame = 0; }
+    changed frames => { root.frame = 0; }
+    // It stops at its first frame, not in the middle of a movement.
+    changed plays => { if (!root.plays) { root.frame = 0; } }
+    Timer {
+        running: root.frames > 1 && root.plays && !Talk.away;
+        interval: Art.delay(root.face, root.frame);
+        triggered => { root.frame = Art.next(root.face, root.frame); }
+    }
+}
+
 // Avatar with an optional presence border.
 export component Portrait inherits Rectangle {
     in property <string> initial;
     in property <string> state;
     in property <length> rim: root.plain ? 0px : 2px;
     in property <bool> plain;
+    // Radius of the picture inside the border
+    in property <length> corner: root.plain ? 4px : 2px;
     in property <int> unread;
+    // Number of the profile picture. It covers the initial.
+    in property <int> face;
+    // Comes from a `Reel` where an animated picture plays.
+    in property <int> frame;
     border-radius: 4px;
     background: root.plain ? transparent : Skin.sign(root.state);
     Rectangle {
         x: root.rim; y: root.rim;
         width: root.width - 2 * root.rim; height: root.height - 2 * root.rim;
-        border-radius: root.plain ? 4px : 2px;
+        border-radius: root.corner;
         background: Skin.dark ? #454148 : #d3d0cc;
         Label {
             width: parent.width; height: parent.height;
@@ -40,8 +64,27 @@ export component Portrait inherits Rectangle {
             font-size: round(root.height * 0.45 / 1px) * 1px;
             color: root.state == "offline" ? Skin.dim.transparentize(0.4) : Skin.dim;
         }
+        if root.face != 0: Image {
+            width: parent.width; height: parent.height;
+            source: Art.face(root.face, self.width, parent.border-radius, root.state == "offline", root.frame, Art.scale);
+            image-fit: fill;
+            image-rendering: pixelated;
+        }
     }
     if root.unread > 0: Count { x: parent.width - self.width + 5px; y: -5px; number: root.unread; }
+}
+
+// Round picture of somebody in a call. While they speak, it has a green ring and moves.
+export component Speaker inherits Portrait {
+    in property <bool> speaks;
+    background: transparent;
+    border-radius: root.width / 2;
+    border-width: root.width > 40px ? 3px : 2px;
+    border-color: root.speaks ? Skin.sign("online") : transparent;
+    rim: root.border-width + 1px;
+    corner: root.width / 2 - root.rim;
+    frame: reel.frame;
+    reel := Reel { face: root.face; plays: root.speaks; }
 }
 
 export component FrameButton inherits Rectangle {
@@ -210,6 +253,7 @@ export component Glyph inherits Rectangle {
     in property <string> kind;
     in property <color> ink;
     in property <bool> struck;
+    in property <color> strike: Skin.no;
     width: 16px;
     height: 16px;
     if root.kind != "more": Path {
@@ -223,6 +267,7 @@ export component Glyph inherits Rectangle {
         : root.kind == "hangup" ? "M1 9.4C.8 7 4 5 8 5C12 5 15.2 7 15 9.4L14.8 10.8C14.7 11.5 14.2 11.8 13.5 11.7L11.3 11.2C10.7 11.1 10.4 10.7 10.4 10.1V8.8C8.9 8.3 7.1 8.3 5.6 8.8V10.1C5.6 10.7 5.3 11.1 4.7 11.2L2.5 11.7C1.8 11.8 1.3 11.5 1.2 10.8Z"
         : root.kind == "play" ? "M4.5 2.2L13.5 8L4.5 13.8Z"
         : root.kind == "pause" ? "M4 2.6H6.7V13.4H4ZM9.3 2.6H12V13.4H9.3Z"
+        : root.kind == "star" ? "M8.00 1.40L9.70 6.05L14.66 6.24L10.76 9.30L12.11 14.06L8.00 11.30L3.89 14.06L5.24 9.30L1.34 6.24L6.30 6.05Z"
         : root.kind == "speaker" ? "M1.5 5.6H4.4L8.4 2.2V13.8L4.4 10.4H1.5Z"
         : root.kind == "send" ? "M1.5 2L15 8L1.5 14L4 8.7L10 8L4 7.3Z"
         : "";
@@ -250,13 +295,14 @@ export component Glyph inherits Rectangle {
         : root.kind == "screen" ? "M1.5 2.8H14.5V11.2H1.5ZM5 13.8H11M8 9V5.2M6.1 6.9L8 5L9.9 6.9"
         : root.kind == "speaker" && !root.struck ? "M10.6 5.6C11.9 6.9 11.9 9.1 10.6 10.4M12.6 3.6C15 6 15 10 12.6 12.4"
         : root.kind == "full" ? "M2 6V2H6M10 2H14V6M14 10V14H10M6 14H2V10"
+        : root.kind == "reply" ? "M6 3L2 7L6 11M2 7H9.2C12.4 7 14 9 14 13"
         : root.kind == "about" ? "M14.5 8A6.5 6.5 0 1 1 1.5 8A6.5 6.5 0 1 1 14.5 8M8 7.4V11.4M8 4.7V5"
         : "";
     }
     if root.kind == "more": Rectangle {
         for i in 3: Rectangle { x: 2px + i * 5px; y: 7px; width: 2px; height: 2px; background: root.ink; }
     }
-    if root.struck: Path { width: root.width; height: root.height; viewbox-width: 16; viewbox-height: 16; commands: "M2 14L14 2"; stroke: Skin.no; stroke-width: 2px; stroke-line-cap: round; }
+    if root.struck: Path { width: root.width; height: root.height; viewbox-width: 16; viewbox-height: 16; commands: "M2 14L14 2"; stroke: root.strike; stroke-width: 2px; stroke-line-cap: round; }
 }
 
 export component Field inherits Rectangle {
@@ -320,13 +366,23 @@ export component SplitButton inherits Rectangle {
     }
 }
 
+export component Smiley inherits Image {
+    in property <int> smiley;
+    source: Smileys.picture(root.smiley, root.width, Art.scale);
+    image-fit: fill;
+    image-rendering: pixelated;
+}
+
 // Icon button with a hover label.
 export component GlyphButton inherits Rectangle {
     in property <string> glyph;
+    // A picture in place of the glyph.
+    in property <int> smiley: -1;
     in property <string> label;
     in property <bool> on;
     in property <bool> faded;
     in property <bool> struck;
+    in property <color> strike: Skin.no;
     in property <bool> above;
     // Outline the button where it stands apart from a heading or a row.
     in property <bool> framed;
@@ -365,7 +421,8 @@ export component GlyphButton inherits Rectangle {
         }
     }
     if scope.has-focus: Rectangle { border-width: 1px; border-color: Skin.accent; border-radius: 4px; }
-    if root.glyph != "add": Glyph { width: root.mark; height: root.mark; x: round((parent.width - root.mark) / 2px) * 1px; y: round((parent.height - root.mark) / 2px) * 1px; kind: root.glyph; struck: root.struck; ink: root.faded ? root.ink.transparentize(0.55) : area.has-hover || root.on ? Skin.text : root.ink; }
+    if root.glyph != "add": Glyph { width: root.mark; height: root.mark; x: round((parent.width - root.mark) / 2px) * 1px; y: round((parent.height - root.mark) / 2px) * 1px; kind: root.glyph; struck: root.struck; strike: root.strike; ink: root.faded ? root.ink.transparentize(0.55) : area.has-hover || root.on ? Skin.text : root.ink; }
+    if root.smiley >= 0: Smiley { x: 3px; y: 3px; width: root.width - 6px; height: self.width; smiley: root.smiley; opacity: root.faded ? 0.45 : 1; }
     // The add-contact icon uses a rasterized image at the current display scale.
     if root.glyph == "add": Image { x: 3px; y: 3px; width: 22px; height: 22px; source: Art.person(self.width, Art.scale); image-fit: fill; image-rendering: pixelated; }
 }
@@ -493,18 +550,21 @@ export component MenuLayer inherits Rectangle {
                 height: entry == "-" ? 9px : root.each;
                 min-width: name.preferred-width + 48px;
                 private property <bool> state: entry == "Online" || entry == "Offline";
+                private property <bool> on: entry != "-" && (Menu.on == entry || Menu.also == entry);
                 border-radius: 3px;
                 background: entry != "-" && over.has-hover ? Skin.accent : transparent;
                 accessible-role: button;
                 accessible-label: entry;
+                accessible-checkable: self.on;
+                accessible-checked: self.on;
                 over := TouchArea {
                     enabled: entry != "-";
                     clicked => { Menu.picked = entry; Menu.open = false; Menu.times += 1; }
                 }
                 if entry == "-": Rectangle { x: 6px; y: 4px; width: parent.width - 12px; height: 1px; background: Skin.line; }
                 if state: Dot { x: 9px; y: 7px; on: entry == "Online"; }
-                if !state && Menu.on == entry: Path { x: 8px; y: 7px; width: 10px; height: 10px; viewbox-width: 10; viewbox-height: 10; commands: "M1 5.5L4 8.5L9 2"; stroke: over.has-hover ? white : Skin.accent-text; stroke-width: 1.8px; }
-                name := Label { x: 26px; y: 0px; height: parent.height - 1px; text: entry == "-" ? "" : entry; color: over.has-hover ? white : Skin.text; font-weight: Menu.on == entry ? 700 : 400; }
+                if !state && on: Path { x: 8px; y: 7px; width: 10px; height: 10px; viewbox-width: 10; viewbox-height: 10; commands: "M1 5.5L4 8.5L9 2"; stroke: over.has-hover ? white : Skin.accent-text; stroke-width: 1.8px; }
+                name := Label { x: 26px; y: 0px; height: parent.height - 1px; text: entry == "-" ? "" : entry; color: over.has-hover ? white : Skin.text; font-weight: parent.on ? 700 : 400; }
             }
         }
         }

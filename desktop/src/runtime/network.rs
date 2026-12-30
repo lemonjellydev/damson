@@ -438,10 +438,7 @@ fn classify<'a>(
             None => {}
         }
     }
-    let namesake = friends.iter().any(|f| {
-        f.bond == Some(Bond::Friend)
-            && (crate::link::same_name(&f.name, name) || crate::link::same_name(f.display(), name))
-    });
+    let namesake = friends.iter().any(|f| f.is_called(name));
     Some((
         if namesake {
             RequestMatch::SameName

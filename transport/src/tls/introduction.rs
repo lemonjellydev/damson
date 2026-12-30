@@ -40,10 +40,12 @@ enum RequesterTrust {
 const INTRODUCE: &[u8] = b"damson-invite/1";
 const CONFIRM: &[u8] = b"damson-confirm/1";
 // Version 2 adds routing and status. Version 3 adds screen sharing during calls.
+// Version 4 adds timed audio. Version 5 adds profile details.
 // Every version requires the same pinned credentials and channel binding.
 const CONFIRM_V2: &[u8] = b"damson-confirm/2";
 const CONFIRM_V3: &[u8] = b"damson-confirm/3";
 const CONFIRM_V4: &[u8] = b"damson-confirm/4";
+const CONFIRM_V5: &[u8] = b"damson-confirm/5";
 
 fn fingerprint(spki: &[u8]) -> [u8; 32] {
     let mut result = [0; 32];
@@ -101,6 +103,7 @@ impl Identity {
                     .dangerous()
                     .with_custom_certificate_verifier(Arc::new(pin))
                     .with_client_cert_resolver(self.key.clone());
+                config.alpn_protocols.push(CONFIRM_V5.to_vec());
                 config.alpn_protocols.push(CONFIRM_V4.to_vec());
                 config.alpn_protocols.push(CONFIRM_V3.to_vec());
                 config.alpn_protocols.push(CONFIRM_V2.to_vec());
@@ -115,6 +118,7 @@ impl Identity {
                         algorithms: pin.algorithms,
                     }))
                     .with_cert_resolver(self.server.clone());
+                config.alpn_protocols.push(CONFIRM_V5.to_vec());
                 config.alpn_protocols.push(CONFIRM_V4.to_vec());
                 config.alpn_protocols.push(CONFIRM_V3.to_vec());
                 config.alpn_protocols.push(CONFIRM_V2.to_vec());
@@ -453,6 +457,7 @@ impl Link {
         self.socket.remaining()?;
         inner.complete_io(self)?;
         let (version, protocol) = match inner.alpn_protocol() {
+            Some(CONFIRM_V5) => (Protocol::Social, CONFIRM_V5),
             Some(CONFIRM_V4) => (Protocol::Timed, CONFIRM_V4),
             Some(CONFIRM_V3) => (Protocol::Screen, CONFIRM_V3),
             Some(CONFIRM_V2) => (Protocol::Routing, CONFIRM_V2),

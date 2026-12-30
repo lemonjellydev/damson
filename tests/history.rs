@@ -23,6 +23,10 @@ mod files;
 #[path = "history/outbox.rs"]
 mod outbox;
 
+#[cfg(feature = "encrypted-history")]
+#[path = "history/social.rs"]
+mod social;
+
 const A: PeerId = PeerId(1);
 const B: PeerId = PeerId(2);
 const ID: u128 = u128::MAX;
@@ -119,6 +123,7 @@ impl Fixtures {
                 Entry {
                     key,
                     content: Content::Text(text.to_owned()),
+                    answers: None,
                     confirmation,
                 },
             ));
@@ -326,6 +331,7 @@ fn pagination_is_scoped_and_stable_across_new_arrivals() {
             Entry {
                 key: Key::Incoming(key(id)),
                 content: Content::Text(id.to_string()),
+                answers: None,
                 confirmation: None,
             },
         ));
@@ -789,6 +795,7 @@ fn stored_text_limits_apply_before_display_and_before_saving() {
         Entry {
             key: Key::Outgoing(SENT),
             content: Content::Text(invalid.clone()),
+            answers: None,
             confirmation: None,
         },
     ));

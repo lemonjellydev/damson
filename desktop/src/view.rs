@@ -9,16 +9,16 @@ use crate::keys::{Action, Chord, Refusal};
 use crate::link::{
     Answered, Body, Bond, CallEnd, CallId, CallPhase, Casting, Chat, ChatId, CodeProblem,
     Connection, Delivery, Device, Downloads, FileName, FileProblem, FileState, ManageProblem,
-    Management, MediaKind, Presence, Problem, ProfileProblem, RelayStatus, Request, RequestMatch,
-    Resume, Route, Row, RowId, StatusProblem, Unfinished, Voice, match_start, media_kind,
-    previewable, same_name,
+    Management, MediaKind, Order, Presence, Problem, ProfileProblem, Quote, RelayStatus, Request,
+    RequestMatch, Resume, Route, Row, RowId, Smileys, StatusProblem, Unfinished, Voice,
+    match_start, media_kind, previewable, same_name,
 };
 use crate::media::{Export, Previews};
 use crate::picture::{MAX_HEIGHT, MAX_WIDTH};
 use crate::talks::{
     Compared, Finding, Joining, Offer, Parcel, Relays, Search, Talk, Talks, Trouble,
 };
-use crate::{CallItem, ChatItem, Hit, Line, ShortcutItem, Shown, UnfinishedItem};
+use crate::{CallItem, ChatItem, Hit, Line, ShortcutItem, Shown, UnfinishedItem, smileys};
 use chrono::TimeZone;
 use slint::StyledText;
 
@@ -97,6 +97,7 @@ fn row(chat: &Chat) -> ChatItem {
         id: chat_id(chat.id).into(),
         name: chat.name.as_str().into(),
         initial: initial(&chat.name).into(),
+        face: chat.face,
         bond: bond(chat).into(),
         state: state(chat).into(),
         doing: doing(chat).into(),
@@ -105,6 +106,9 @@ fn row(chat: &Chat) -> ChatItem {
             _ => doing(chat).into(),
         },
         unread: i32::try_from(chat.unread).unwrap_or(i32::MAX),
+        muted: chat.muted,
+        favorite: chat.favorite,
+        online_alert: chat.online_alert,
     }
 }
 
@@ -117,7 +121,11 @@ pub fn blocked(talks: &Talks) -> Vec<ChatItem> {
 }
 
 /// The default sort preserves the worker's conversation order.
-pub const ORDERS: [&str; 3] = ["Newest first", "Connected first", "By name"];
+pub const ORDERS: [(&str, Order); 3] = [
+    ("Newest first", Order::Newest),
+    ("Connected first", Order::Connected),
+    ("By name", Order::Name),
+];
 
 /// Requests behind the notification bell.
 pub fn requests(talks: &Talks) -> Vec<ChatItem> {
@@ -138,7 +146,7 @@ pub fn requests(talks: &Talks) -> Vec<ChatItem> {
 
 /// List only conversations. Friend requests have their own list and are never
 /// affected by the filter or the sort order.
-pub fn list(talks: &Talks, find: &str, order: &str) -> Vec<ChatItem> {
+pub fn list(talks: &Talks, find: &str) -> Vec<ChatItem> {
     let find = find.trim().to_lowercase();
     let wanted = |name: &str| name.to_lowercase().contains(&find);
     let mut chats: Vec<_> = talks.chats.iter().map(row).collect();
@@ -146,11 +154,12 @@ pub fn list(talks: &Talks, find: &str, order: &str) -> Vec<ChatItem> {
         item.unread += i32::from(talks.has_new_offer(chat.id));
     }
     // Stable sorting preserves the worker's order for ties.
-    if order == ORDERS[1] {
-        chats.sort_by_key(|c| c.state == "offline");
-    } else if order == ORDERS[2] {
-        chats.sort_by_cached_key(|c| c.name.to_lowercase());
+    match talks.look.now.order {
+        Order::Newest => {}
+        Order::Connected => chats.sort_by_key(|c| c.state == "offline"),
+        Order::Name => chats.sort_by_cached_key(|c| c.name.to_lowercase()),
     }
+    chats.sort_by_key(|c| !c.favorite);
     chats.retain(|c| wanted(&c.name));
     chats
 }
@@ -222,8 +231,18 @@ pub fn lines(rows: &[Row], now: i64, zone: &impl TimeZone) -> Vec<Line> {
             }
             _ => ("", ""),
         };
+        let quote = row.quote.as_ref().map(|quote| quoted(quote, rows));
+        let (quote, quote_id) = quote.unwrap_or_default();
+        let set = |smileys: Smileys| smileys.known().0 as i32;
         lines.push(Line {
             kind: "text".into(),
+            id: row.id.0.to_string().into(),
+            quote: quote.into(),
+            quote_id: quote_id.into(),
+            quote_mine: row.quote.as_ref().is_some_and(|q| q.mine),
+            quote_known: row.quote.as_ref().is_some_and(|q| q.found.is_some()),
+            my_smileys: set(row.reactions.mine),
+            their_smileys: set(row.reactions.theirs),
             // Render peer-provided text literally to prevent markup interpretation.
             text: StyledText::from_plain_text(text),
             label: text.as_str().into(),
@@ -237,6 +256,55 @@ pub fn lines(rows: &[Row], now: i64, zone: &impl TimeZone) -> Vec<Line> {
         });
     }
     lines
+}
+
+/// What a reply shows of the text it answers, and the row to jump to if it is loaded.
+fn quoted(quote: &Quote, rows: &[Row]) -> (String, String) {
+    let Some((id, text)) = &quote.found else {
+        return ("This message isn't available.".into(), String::new());
+    };
+    let loaded = rows.binary_search_by_key(id, |row| row.id).is_ok();
+    let id = if loaded {
+        id.0.to_string()
+    } else {
+        String::new()
+    };
+    (text.clone(), id)
+}
+
+/// Who wrote a text, and its beginning on one line.
+pub fn beginning(row: &Row) -> Option<(bool, String)> {
+    const MOST: usize = 200;
+    let (mine, text) = match &row.body {
+        Body::Theirs(text) => (false, text),
+        Body::Mine(text, _) => (true, text),
+        Body::File { .. } | Body::Unreadable => return None,
+    };
+    let words: Vec<_> = text.split_whitespace().collect();
+    Some((mine, words.join(" ").chars().take(MOST).collect()))
+}
+
+/// Note under the last text that the friend reported as read. Its delivery is
+/// a separate fact, so an unconfirmed text says only that.
+pub fn read(lines: &mut [Line], rows: &[Row], last: Option<RowId>) {
+    let Some(id) = last else { return };
+    let row = rows.binary_search_by_key(&id, |row| row.id);
+    let delivered = |row: &Row| matches!(row.body, Body::Mine(_, Delivery::Delivered));
+    if !row.is_ok_and(|at| delivered(&rows[at])) {
+        return;
+    }
+    let id = id.0.to_string();
+    if let Some(line) = lines.iter_mut().find(|line| line.id == id.as_str()) {
+        (line.note, line.calm) = ("Read".into(), true);
+    }
+}
+
+pub fn draw_smileys(lines: &mut [Line]) {
+    for line in lines.iter_mut().filter(|line| line.kind == "text") {
+        if !smileys::alone(&line.label).is_empty() {
+            line.kind = "smileys".into();
+        }
+    }
 }
 
 /// Transfer state determines the progress, explanation and available controls.
@@ -445,15 +513,56 @@ pub fn media_not_saved(problem: ProfileProblem) -> String {
     format!("Your choice isn't saved, so nothing downloads automatically. {why}")
 }
 
+pub fn alerts_not_saved(problem: ProfileProblem) -> String {
+    let why = profile_problem(problem);
+    format!("Your choice isn't saved and ends when Damson closes. {why}")
+}
+
+/// A name that is not valid was not stored, and the text says why.
+pub fn name_problem(problem: ProfileProblem) -> String {
+    match problem {
+        ProfileProblem::NameNotValid => profile_problem(problem).into(),
+        why => format!(
+            "Damson couldn't confirm that your name was saved. {}",
+            profile_problem(why)
+        ),
+    }
+}
+
+/// Why a file did not become the own profile picture.
+pub fn portrait_problem(problem: FileProblem) -> String {
+    match problem {
+        FileProblem::Preview | FileProblem::NotAFile | FileProblem::InvalidName => {
+            "This file can't be used. Choose a PNG, JPEG or GIF picture.".into()
+        }
+        FileProblem::TooLarge => {
+            let limit = crate::picture::MAX_INPUT / (1024 * 1024);
+            format!("This file is too large. It can have up to {limit} MiB.")
+        }
+        FileProblem::Busy => "The picture can't be opened right now. Please try again.".into(),
+        FileProblem::Write => "Your picture couldn't be saved.".into(),
+        why => file_problem(why).into(),
+    }
+}
+
+/// Until it is saved, friends see only what both the old and the new choice allow.
+pub fn shares_not_saved(problem: ProfileProblem) -> String {
+    format!(
+        "Your choice couldn't be saved. {}",
+        profile_problem(problem)
+    )
+}
+
 /// Split the attachment name for display and prioritize validation errors over size.
 pub fn parcel(parcel: &Parcel, connected: bool) -> (String, String, String) {
     let (start, end) = match &parcel.name {
         Ok(name) => name.shown(),
         Err(name) => (name.as_str(), ""),
     };
-    let detail = match (parcel.problem, parcel.size) {
+    let detail = match (parcel.problem, parcel.size()) {
         (Some(FileProblem::InvalidName), _) => "Rename and reattach this file.".into(),
         (Some(FileProblem::Read), _) => "Can't read file. Attach it again.".into(),
+        (Some(FileProblem::Changed), _) => "File changed. Attach it again.".into(),
         (None | Some(FileProblem::Busy | FileProblem::NotConnected), _)
             if !connected && !parcel.sending() =>
         {
@@ -505,6 +614,7 @@ fn file_problem(problem: FileProblem) -> &'static str {
         FileProblem::InvalidName => "Please rename it. Some computers don't allow this name.",
         FileProblem::TooLarge => "A file can have up to 100 MB.",
         FileProblem::Read => "The file can't be read, or it has changed.",
+        FileProblem::Changed => "The file has changed.",
         FileProblem::Folder => "It can't be saved in this folder.",
         FileProblem::Full => "The disk is full.",
         FileProblem::PictureStorage => "Media storage is full. You can still save this file.",
@@ -517,7 +627,7 @@ fn file_problem(problem: FileProblem) -> &'static str {
 
 /// Group consecutive messages by sender within each day.
 pub fn roll(lines: &mut [Line], me: &str, friend: &str, compact: bool) {
-    // A day separator or an unreadable row breaks the sender group.
+    // A day separator, an unreadable row or an answer breaks the sender group.
     let mut last = None;
     for (i, line) in lines.iter_mut().enumerate() {
         if line.kind == "day" || line.kind == "lost" {
@@ -526,7 +636,9 @@ pub fn roll(lines: &mut [Line], me: &str, friend: &str, compact: bool) {
             continue;
         }
         line.name = if line.mine { me } else { friend }.into();
-        line.first |= last != Some(line.mine);
+        // The line of an answer leads to the picture of its writer.
+        let answers = !compact && !line.quote.is_empty();
+        line.first |= answers || last != Some(line.mine);
         line.space = match (line.first, compact) {
             (true, false) => 12.0,
             (true, true) => 7.0,
@@ -559,11 +671,20 @@ fn part(text: &str, wanted: &str) -> String {
     part
 }
 
-pub fn hits(search: &Search, me: &str, friend: &str, now: i64, zone: &impl TimeZone) -> Vec<Hit> {
+/// Name and picture number of one side of a conversation.
+pub type Side<'a> = (&'a str, i32);
+
+pub fn hits(
+    search: &Search,
+    me: Side<'_>,
+    friend: Side<'_>,
+    now: i64,
+    zone: &impl TimeZone,
+) -> Vec<Hit> {
     let now = Moment::new(zone, now);
     let wanted = search.text.to_lowercase();
     let hit = |row: &Row| {
-        let (name, text) = match &row.body {
+        let ((name, face), text) = match &row.body {
             Body::Mine(text, _) => (me, text),
             Body::Theirs(text) => (friend, text),
             Body::File { .. } | Body::Unreadable => return None,
@@ -573,6 +694,7 @@ pub fn hits(search: &Search, me: &str, friend: &str, now: i64, zone: &impl TimeZ
         Some(Hit {
             name: name.into(),
             initial: initial(name).into(),
+            face,
             time: time.unwrap_or_default().into(),
             part: part(text, &wanted).into(),
             whole: text.as_str().into(),
@@ -654,6 +776,10 @@ pub const GO_ONLINE: &str = "Go Online";
 pub const TRY_NOW: &str = "Try Now";
 pub const ADD_FRIEND: &str = "Add Friend";
 pub const UNBLOCK: &str = "Unblock";
+pub const MUTE: &str = "Mute Notifications";
+pub const UNMUTE: &str = "Unmute Notifications";
+pub const KEEP_ON_TOP: &str = "Keep on Top";
+pub const ONLINE_ALERT: &str = "Tell me when they connect";
 
 /// Prioritize pending decisions over general connectivity notices.
 pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) -> Notice {
@@ -689,6 +815,15 @@ pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) ->
                 format!("{} Your text is still here.", why(problem))
             };
             return say("Not sent", &detail, "");
+        }
+        Some(Trouble::Reacting(problem)) => {
+            let detail = match problem {
+                Problem::OutboxFull => "Too many are waiting to be sent.",
+                Problem::DamagedRecord => "The saved smileys are damaged.",
+                Problem::NotConnected => "You have to pair again first.",
+                _ => why(problem),
+            };
+            return say("Your smiley isn't saved", detail, "");
         }
         Some(Trouble::Outbox(problem)) => {
             let detail = match problem {
@@ -929,6 +1064,7 @@ pub fn call(call: &Call, chat: &Chat, again: bool, talk: Option<(&Chord, TalkKey
     let talk = talk.filter(|_| open);
     let failed = talk.is_some_and(|(_, state)| state == TalkKey::Failed);
     let screens = call.sharing();
+    let speaking = call.speaking();
     let audio = talk.map(talk_key).or(wrong.map(Into::into));
     // A fault stays in front, where a narrow strip can't cut it off.
     let mut parts = [sharing(screens.local, voice).map(String::from), audio];
@@ -961,6 +1097,7 @@ pub fn call(call: &Call, chat: &Chat, again: bool, talk: Option<(&Chord, TalkKey
         chat: chat_id(chat.id).into(),
         name: chat.name.as_str().into(),
         initial: initial(&chat.name).into(),
+        face: chat.face,
         state: state(chat).into(),
         stage: stage.into(),
         doing: doing.into(),
@@ -969,6 +1106,8 @@ pub fn call(call: &Call, chat: &Chat, again: bool, talk: Option<(&Chord, TalkKey
         again,
         muted: voice.muted,
         deaf: voice.deaf,
+        speaks: speaking.friend,
+        i_speak: speaking.mine,
         brief: brief.into(),
         can_share: screens.available,
         share: match screens.local {
@@ -1148,13 +1287,14 @@ pub fn parting(change: &Management, chat: &Chat) -> Option<(String, &'static str
              profile. They aren't told, but they could ask you with another profile.",
             "Block",
         )),
-        (Management::Rename(_) | Management::Unblock, _) => None,
+        _ => None,
     }
 }
 
 pub fn manage_problem(problem: ManageProblem) -> &'static str {
     match problem {
         ManageProblem::NameNotValid => profile_problem(ProfileProblem::NameNotValid),
+        ManageProblem::NoteNotValid => "A note can have up to 256 characters.",
         ManageProblem::NotAllowed => "This isn't possible anymore.",
         ManageProblem::DurabilityUnknown => {
             "The change works now, but it isn't certain that it was saved. Check it again after \
@@ -1176,6 +1316,12 @@ pub fn unmanaged(change: &Management, problem: ManageProblem, chat: &Chat) -> (S
         Management::Remove => (format!("{name} isn't removed"), stays),
         Management::Block => (format!("{name} isn't blocked"), stays),
         Management::Unblock => (format!("{name} is still blocked"), why.into()),
+        Management::Mute(true) => (format!("{name} isn't muted"), why.into()),
+        Management::Mute(false) => (format!("{name} is still muted"), why.into()),
+        Management::Favorite(true) => (format!("{name} isn't kept on top"), why.into()),
+        Management::Favorite(false) => (format!("{name} is still kept on top"), why.into()),
+        Management::OnlineAlert(_) => ("This choice isn't saved".into(), why.into()),
+        Management::Note(_) => (format!("The note about {name} isn't saved"), why.into()),
     }
 }
 
@@ -1211,6 +1357,18 @@ pub fn unfinished(talks: &Talks) -> Vec<UnfinishedItem> {
         }
     };
     talks.unfinished.iter().map(shown).collect()
+}
+
+/// Offer another attempt only if a row has one. Each lost row already asks for a new code.
+pub fn unfinished_advice(people: &[UnfinishedItem]) -> &'static str {
+    if people.is_empty() {
+        ""
+    } else if people.iter().all(|p| p.lost) {
+        "Pairing was interrupted and can't be continued."
+    } else {
+        "Pairing was interrupted. Try again while your friend is online. If you both see this, \
+         click Try Again at the same time. If that fails, use a new code."
+    }
 }
 
 pub fn no_code(problem: Problem) -> String {
@@ -1347,9 +1505,10 @@ mod tests {
     use super::*;
     use crate::calls::Calls;
     use crate::link::{
-        Ask, CallState, Playing, Request, RequestId, ScreenOffer, Sharing, Tell, Ticket,
+        Ask, CallState, Playing, Request, RequestId, ScreenOffer, Sharing, Speaking, Tell, Ticket,
     };
     use crate::media::Need;
+    use crate::talks::selected;
 
     const NOW: i64 = 1_798_145_400;
 
@@ -1357,6 +1516,8 @@ mod tests {
         let row = |(i, (at, body)): (usize, &(i64, Body))| Row {
             id: RowId(i as u64),
             at: Some(NOW + at),
+            quote: None,
+            reactions: Default::default(),
             body: body.clone(),
         };
         list.iter().enumerate().map(row).collect()
@@ -1566,6 +1727,8 @@ mod tests {
             let row = Row {
                 id: RowId(7),
                 at: None,
+                quote: None,
+                reactions: Default::default(),
                 body: Body::File {
                     mine: false,
                     name: FileName::new(name).unwrap(),
@@ -1910,6 +2073,38 @@ mod tests {
     }
 
     #[test]
+    fn only_a_running_call_shows_who_speaks() {
+        let both = Speaking {
+            mine: true,
+            friend: true,
+        };
+        let shown = |calls: &Calls| {
+            let item = strip(calls);
+            (item.i_speak, item.speaks)
+        };
+        for (voice, seen) in [
+            (OPEN, (true, true)),
+            (MUTED, (false, true)),
+            (DEAF, (false, false)),
+        ] {
+            let mut calls = talking(voice, Device::On, Device::On);
+            assert_eq!(shown(&calls), (false, false));
+            assert!(calls.hear_speaking(CALL, both));
+            assert!(!calls.hear_speaking(CALL, both), "said once");
+            assert_eq!(shown(&calls), seen);
+            assert!(!calls.hear_speaking(CallId::Theirs(2), Speaking::default()));
+            assert_eq!(shown(&calls), seen);
+            assert!(calls.hear_end(CALL, CallEnd::Lost));
+            assert_eq!(shown(&calls), (false, false));
+        }
+        // A mute shows at once, before the worker confirms it.
+        let mut calls = talking(OPEN, Device::On, Device::On);
+        calls.hear_speaking(CALL, both);
+        assert!(calls.mute(CALL).is_some());
+        assert_eq!(shown(&calls), (false, true));
+    }
+
+    #[test]
     fn a_pending_device_does_not_imply_a_disconnected_friend() {
         let mut calls = Calls::default();
         let call = CallId::Mine(crate::link::Ticket(7));
@@ -1988,6 +2183,97 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_shows_whose_text_it_answers_and_where_it_is() {
+        let mut list = rows(&[(0, theirs()), (1, theirs()), (2, theirs()), (3, theirs())]);
+        let quote = |mine, found: Option<(u64, &str)>| {
+            let found = found.map(|(id, text)| (RowId(id), text.into()));
+            Some(Quote { mine, found })
+        };
+        list[1].quote = quote(true, Some((0, "Hi")));
+        // Row 77 is stored but not loaded.
+        list[2].quote = quote(false, Some((77, "Earlier")));
+        list[3].quote = quote(true, None);
+        let shown = lines(&list, NOW, &chrono::Utc);
+        let shown = shown.iter().filter(|line| line.kind == "text");
+        let shown: Vec<_> = shown
+            .map(|l| {
+                (
+                    l.quote.as_str(),
+                    l.quote_id.as_str(),
+                    l.quote_mine,
+                    l.quote_known,
+                )
+            })
+            .collect();
+        let missing = "This message isn't available.";
+        assert_eq!(
+            shown,
+            [
+                ("", "", false, false),
+                ("Hi", "0", true, true),
+                ("Earlier", "", false, true),
+                (missing, "", true, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_text_is_read_only_after_it_was_delivered() {
+        let mine = |state| Body::Mine("a".into(), state);
+        let states = [Delivery::Delivered, Delivery::Unconfirmed];
+        let mut list = rows(&[(0, mine(states[0])), (1, mine(states[1])), (2, theirs())]);
+        list.insert(0, Row::new(RowId(0), Body::Unreadable));
+        for (id, row) in (0..).zip(&mut list) {
+            row.id = RowId(id);
+        }
+        let notes = |last: Option<u64>| {
+            let mut shown = lines(&list, NOW, &chrono::Utc);
+            read(&mut shown, &list, last.map(RowId));
+            let read = shown.iter().filter(|line| line.note == "Read");
+            read.map(|line| (line.id.to_string(), line.calm))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(notes(Some(1)), [("1".to_owned(), true)]);
+        // Nothing for an unconfirmed text, one of the friend, an unreadable or a missing one.
+        for last in [None, Some(0), Some(2), Some(3), Some(9)] {
+            assert!(notes(last).is_empty(), "{last:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_smileys_of_a_newer_version_are_not_drawn() {
+        let mut list = rows(&[
+            (0, Body::Theirs(":) <3".into())),
+            (1, Body::Theirs("a :)".into())),
+        ]);
+        list[0].reactions.mine = Smileys(0b101);
+        list[0].reactions.theirs = Smileys(u64::MAX);
+        let mut shown = lines(&list, NOW, &chrono::Utc);
+        draw_smileys(&mut shown);
+        let shown: Vec<_> = shown.iter().filter(|line| line.kind != "day").collect();
+        assert_eq!(
+            (shown[0].my_smileys, shown[0].their_smileys),
+            (0b101, 0xfff)
+        );
+        assert_eq!(
+            (shown[0].kind.as_str(), shown[1].kind.as_str()),
+            ("smileys", "text")
+        );
+        assert_eq!(shown[0].label, ":) <3", "still what is copied");
+    }
+
+    #[test]
+    fn a_long_text_is_answered_with_its_beginning_on_one_line() {
+        let row = |body| Row::new(RowId(1), body);
+        let long = row(Body::Theirs(format!("a\n\n  b\t{}", "é".repeat(300))));
+        let (mine, text) = beginning(&long).unwrap();
+        assert!(!mine && text.starts_with("a b é") && text.chars().count() == 200);
+        let own = row(Body::Mine("a".into(), Delivery::Queued));
+        assert_eq!(beginning(&own), Some((true, "a".into())));
+        assert!(beginning(&row(Body::Unreadable)).is_none());
+    }
+
+    #[test]
     fn a_run_ends_with_the_writer_the_day_or_a_pause() {
         let day = 24 * 3600;
         let rows = rows(&[
@@ -2009,6 +2295,24 @@ mod tests {
                 run(true, "Me", "9:05 PM"),
             ]
         );
+    }
+
+    #[test]
+    fn an_answer_starts_a_run_where_its_line_leads_to_a_picture() {
+        let mut rows = rows(&[(0, theirs()), (1, theirs()), (2, theirs()), (3, theirs())]);
+        // The second one answers a text that is no longer there.
+        for (at, found) in [(1, Some((RowId(0), "Hi".to_owned()))), (2, None)] {
+            rows[at].quote = Some(Quote { mine: false, found });
+        }
+        let firsts = |compact| {
+            let mut lines = lines(&rows, NOW, &chrono::Utc);
+            roll(&mut lines, "Me", "Alpha", compact);
+            let said = lines.iter().filter(|l| l.kind == "text");
+            said.map(|l| l.first).collect::<Vec<_>>()
+        };
+        assert_eq!(firsts(false), [true, true, true, false]);
+        // Without pictures the line leads to the text.
+        assert_eq!(firsts(true), [true, false, false, false]);
     }
 
     #[test]
@@ -2078,7 +2382,7 @@ mod tests {
         let mut talks = Talks::default();
         talks.chats = vec![chat(1, "Alpha", Presence::Offline, None)];
         talks.chats[0].unread = u32::MAX;
-        assert_eq!(list(&talks, "", "")[0].unread, i32::MAX);
+        assert_eq!(list(&talks, "")[0].unread, i32::MAX);
     }
 
     fn chat(id: u64, name: &str, presence: Presence, game: Option<&str>) -> Chat {
@@ -2094,7 +2398,13 @@ mod tests {
             }),
             status: String::new(),
             verified: false,
+            muted: false,
+            favorite: false,
+            online_alert: false,
+            note: String::new(),
             typing: false,
+            plain: false,
+            face: 0,
             unread: 0,
             route: Route::Ready,
         }
@@ -2112,7 +2422,7 @@ mod tests {
             };
             let bio = bio(&friend).to_owned();
             talks.chats = vec![friend];
-            let row = list(&talks, "", "").remove(0);
+            let row = list(&talks, "").remove(0);
             let [state, doing, brief] = [row.state, row.doing, row.brief].map(String::from);
             (state, doing, brief, bio)
         };
@@ -2145,7 +2455,8 @@ mod tests {
             chat(2, "Bravo", Presence::Online, None),
             chat(3, "Charlie", Presence::Offline, None),
         ];
-        let sorted = list(&talks, "", ORDERS[1]);
+        talks.look.now.order = Order::Connected;
+        let sorted = list(&talks, "");
         let names: Vec<_> = sorted.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["Bravo", "Alpha", "Charlie"]);
         for chat in talks.chats.clone() {
@@ -2171,21 +2482,37 @@ mod tests {
             name: "Echo".into(),
             at: NOW,
         }];
-        let names = |find: &str, order: &str| -> Vec<String> {
-            let found = list(&talks, find, order);
+        let names = |talks: &mut Talks, find: &str, order: Order| -> Vec<String> {
+            talks.look.now.order = order;
+            let found = list(talks, find);
             found.iter().map(|f| f.name.to_string()).collect()
         };
         let all = ["Delta", "Bravo", "alpha", "Charlie"];
-        assert_eq!(names("", ORDERS[0]), all);
-        assert_eq!(names(" DEL", ""), ["Delta"]);
-        assert_eq!(names("ch", ""), ["Charlie"]);
+        assert_eq!(names(&mut talks, "", Order::Newest), all);
+        assert_eq!(names(&mut talks, " DEL", Order::Newest), ["Delta"]);
+        assert_eq!(names(&mut talks, "ch", Order::Newest), ["Charlie"]);
         let connected = ["alpha", "Charlie", "Delta", "Bravo"];
-        assert_eq!(names("", ORDERS[1]), connected);
+        assert_eq!(names(&mut talks, "", Order::Connected), connected);
         let named = ["alpha", "Bravo", "Charlie", "Delta"];
-        assert_eq!(names("", ORDERS[2]), named);
-        assert_eq!(list(&talks, "alpha", "")[0].doing, "Game One, 1 h 12 min");
-        assert_eq!(list(&talks, "delta", "")[0].doing, "");
-        assert!(names("echo", "").is_empty());
+        assert_eq!(names(&mut talks, "", Order::Name), named);
+        // Favorites come first, and among themselves follow the same order.
+        for i in [1, 3] {
+            talks.chats[i].favorite = true;
+        }
+        for (order, wanted) in [
+            (Order::Newest, ["Bravo", "Charlie", "Delta", "alpha"]),
+            (Order::Connected, ["Charlie", "Bravo", "alpha", "Delta"]),
+            (Order::Name, ["Bravo", "Charlie", "alpha", "Delta"]),
+        ] {
+            assert_eq!(names(&mut talks, "", order), wanted);
+        }
+        assert_eq!(
+            names(&mut talks, "l", Order::Name),
+            ["Charlie", "alpha", "Delta"]
+        );
+        assert_eq!(list(&talks, "alpha")[0].doing, "Game One, 1 h 12 min");
+        assert_eq!(list(&talks, "delta")[0].doing, "");
+        assert!(names(&mut talks, "echo", Order::Newest).is_empty());
 
         // The filter and the sort order apply only to chats.
         let asking = requests(&talks);
@@ -2358,7 +2685,7 @@ mod tests {
         ];
         talks.chats = vec![friend.clone(), removed.clone()];
         talks.chats.extend(blocked_ones.clone());
-        let shown = list(&talks, "", "");
+        let shown = list(&talks, "");
         let says =
             |i: usize| [&shown[i].state, &shown[i].doing, &shown[i].brief].map(|s| s.as_str());
         assert_eq!(says(1), ["offline", "removed", "removed"]);
@@ -2495,6 +2822,12 @@ mod tests {
             [false, false, false, false, true, false]
         );
         assert!(talks.resume(5).is_none());
+        // Advise another attempt only while a row still offers one.
+        let shown_now = unfinished(&talks);
+        assert_eq!(unfinished_advice(&[]), "");
+        assert!(unfinished_advice(&shown_now).contains("Try again"));
+        assert!(unfinished_advice(&shown_now[3..5]).contains("Try again"));
+        assert!(!unfinished_advice(&shown_now[4..5]).contains("ry again"));
         // A new attempt hides the previous result.
         for id in [3, 4] {
             assert!(talks.resume(id).is_some());
@@ -2506,7 +2839,7 @@ mod tests {
         talks.hear(Tell::Connection(Connection::Offline));
         assert!(shown(&talks).iter().all(|p| !p.1));
         // Pending contacts belong to Add Friend, not to the chat list.
-        assert!(list(&talks, "", ORDERS[0]).is_empty());
+        assert!(list(&talks, "").is_empty());
     }
 
     #[test]
@@ -2644,8 +2977,8 @@ mod tests {
         assert!(ready(false, Connection::Online, &friend, talk));
         assert!(!reachable(false, Connection::Online, &friend, talk));
         talks.hear(Tell::Chats(vec![friend.clone()]));
-        assert!(talks.attach(friend.id, "file".into()));
-        talks.measured(friend.id, std::path::Path::new("file"), Ok(12));
+        let selection = talks.attach(friend.id, "file".as_ref()).unwrap();
+        talks.measured(friend.id, selection, Ok(selected(12)));
         let talk = talks.talk(friend.id);
         assert!(!ready(false, Connection::Online, &friend, talk));
         friend.presence = Presence::Online;
@@ -2667,15 +3000,15 @@ mod tests {
             FileProblem::NotAFile,
             FileProblem::Read,
         ] {
-            assert!(talks.attach(id, path.into()));
+            let selection = talks.attach(id, path).unwrap();
             assert!(!can_send(talks.talk(id)));
-            talks.measured(id, path, Err(why));
+            talks.measured(id, selection, Err(why));
             assert!(!can_send(talks.talk(id)));
             talks.detach(id);
             assert!(can_send(talks.talk(id)));
         }
-        assert!(talks.attach(id, path.into()));
-        talks.measured(id, path, Ok(12));
+        let selection = talks.attach(id, path).unwrap();
+        talks.measured(id, selection, Ok(selected(12)));
         assert!(can_send(talks.talk(id)));
         let file = talks.talk(id).parcel.as_ref().unwrap();
         assert_eq!(parcel(file, true).2, "12 bytes");
@@ -2685,16 +3018,18 @@ mod tests {
             panic!("a checked file should be accepted");
         };
         assert!(!can_send(talks.talk(id)));
-        // A read failure invalidates the earlier metadata check.
+        // A changed file needs a new selection, even with the same path.
         talks.hear(Tell::FileRefused {
             chat: id,
             ticket,
-            why: FileProblem::Read,
+            why: FileProblem::Changed,
         });
         assert!(!can_send(talks.talk(id)));
         assert!(talks.submit_file(id).is_none());
-        assert!(talks.attach(id, path.into()));
-        talks.measured(id, path, Ok(12));
+        let file = talks.talk(id).parcel.as_ref().unwrap();
+        assert_eq!(parcel(file, true).2, "File changed. Attach it again.");
+        let selection = talks.attach(id, path).unwrap();
+        talks.measured(id, selection, Ok(selected(12)));
         assert!(can_send(talks.talk(id)));
     }
 
@@ -2751,7 +3086,7 @@ mod tests {
             more: false,
             incomplete: false,
         });
-        let found = hits(&talks.search, "Me", "Alpha", NOW, &chrono::Utc);
+        let found = hits(&talks.search, ("Me", 0), ("Alpha", 0), NOW, &chrono::Utc);
         assert_eq!(found.len(), 2, "a damaged message has no text to show");
         assert_eq!(
             (found[0].name.as_str(), found[1].name.as_str()),
@@ -2862,6 +3197,8 @@ mod tests {
         let row = |mine, state| Row {
             id: RowId(7),
             at: None,
+            quote: None,
+            reactions: Default::default(),
             body: Body::File {
                 mine,
                 name: FileName::new("notes.txt").unwrap(),
@@ -2944,6 +3281,8 @@ mod tests {
         let text = Row {
             id: RowId(8),
             at: None,
+            quote: None,
+            reactions: Default::default(),
             body: Body::Mine("Here".into(), Delivery::Delivered),
         };
         let both = lines(

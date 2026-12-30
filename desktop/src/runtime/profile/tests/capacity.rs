@@ -57,7 +57,7 @@ fn with_contacts(
     let mut worker = Worker::new(reopen(), &root, &output);
     assert_eq!(
         rx.try_iter()
-            .any(|event| matches!(event, Tell::ContactLimit(MAX_FRIENDS))),
+            .any(|event| matches!(event, Tell::ContactLimit(Some(MAX_FRIENDS)))),
         count == MAX_FRIENDS
     );
     check(&mut worker, &rx, known);
@@ -112,7 +112,7 @@ fn the_last_slot_stays_with_an_interrupted_pairing() {
         assert_eq!(worker.connect(contact), Err(CodeProblem::Pending));
         assert!(
             rx.try_iter()
-                .any(|event| matches!(event, Tell::ContactLimit(MAX_FRIENDS)))
+                .any(|event| matches!(event, Tell::ContactLimit(Some(MAX_FRIENDS))))
         );
         let last = ChatId((MAX_FRIENDS - 1) as u64);
         assert_eq!(worker.profile.friend(last).bond, None);
@@ -133,6 +133,67 @@ fn the_last_slot_stays_with_an_interrupted_pairing() {
                 .any(|event| matches!(event, Tell::ContactLimit(_)))
         );
     });
+}
+
+#[test]
+fn a_dismissed_pairing_makes_room_without_moving_other_contacts() {
+    let (root, account, dir, key, mut book) = profile_with_friend();
+    book.friends
+        .extend((1..MAX_FRIENDS).map(|i| friend(100 + i as u128)));
+    book.friends[1].bond = Some(Bond::Blocked);
+    book.friends[3].bond = Some(Bond::Removed);
+    let open = |book, create| {
+        Opened::start(
+            account,
+            dir.clone(),
+            lock(&dir).unwrap(),
+            key.clone(),
+            book,
+            create,
+        )
+        .unwrap()
+    };
+    let mut profile = open(book, true);
+    // Friends, removed and blocked contacts and unknown places are left alone.
+    for id in [0, 1, 3, MAX_FRIENDS as u64, u64::MAX] {
+        assert!(profile.dismiss(ChatId(id)).is_err());
+    }
+    // A failed save keeps the contact.
+    let file = dir.join("profile");
+    let aside = dir.join("aside");
+    fs::rename(&file, &aside).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert!(profile.dismiss(ChatId(2)).is_err());
+    assert_eq!(profile.friend(ChatId(2)).peer, PeerId(102));
+    assert!(profile.friend(ChatId(2)).can_connect());
+    fs::remove_dir(&file).unwrap();
+    fs::rename(&aside, &file).unwrap();
+
+    let (old, durable) = profile.dismiss(ChatId(2)).unwrap();
+    assert!(old.peer == PeerId(102) && durable);
+    assert!(profile.dismiss(ChatId(2)).is_err(), "only once");
+    assert!(!profile.friend(ChatId(2)).can_connect());
+    assert!(profile.friend(ChatId(2)).route.iter().all(|b| *b == 0));
+    assert_eq!(contacts(profile.friends()), MAX_FRIENDS - 1);
+    let saved = read_book(&dir, &account, &key).unwrap();
+    assert_eq!(saved.friends.len(), MAX_FRIENDS - 1);
+    assert!(saved.friends.iter().all(|f| f.peer != PeerId(102)));
+
+    // The next new contact takes the free place. Then the profile is full again.
+    let (contact, _other) = pair(&profile.identity, &identity());
+    let peer = contact.peer();
+    assert_eq!(profile.stage(&contact).unwrap().0, ChatId(2));
+    assert_eq!(contacts(profile.friends()), MAX_FRIENDS);
+    let (contact, _other) = pair(&profile.identity, &identity());
+    assert!(profile.stage(&contact).is_err());
+    drop(profile);
+    let saved = open(read_book(&dir, &account, &key).unwrap(), false);
+    assert_eq!(saved.friends().len(), MAX_FRIENDS);
+    assert_eq!(saved.friend(ChatId(1)).bond, Some(Bond::Blocked));
+    assert_eq!(saved.friend(ChatId(2)).peer, peer);
+    assert_eq!(saved.friend(ChatId(3)).bond, Some(Bond::Removed));
+    drop(saved);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

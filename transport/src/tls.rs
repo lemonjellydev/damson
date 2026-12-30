@@ -339,12 +339,14 @@ impl Write for TimedSocket {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// In the order in which they were added. Each includes the earlier ones.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Protocol {
     Basic,
     Routing,
     Screen,
     Timed,
+    Social,
 }
 
 pub(super) struct Link {

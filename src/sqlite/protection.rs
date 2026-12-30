@@ -24,6 +24,11 @@ const FILE_CONFIRMED: u8 = 7;
 const INCOMING_STOPPED: u8 = 8;
 const OUTGOING_STOPPED: u8 = 9;
 const FILE_RETAINED: u8 = 10;
+const REPLY_RECEIVED: u8 = 11;
+const REPLY_SENT: u8 = 12;
+const REPLY_CONFIRMED: u8 = 13;
+// Direction and ID of the text that a reply answers precede its own text.
+const ANSWERS: usize = 1 + 16;
 
 // These are persisted preview dimensions. They never authorize decoding or
 // allocation in the renderer.
@@ -171,6 +176,20 @@ fn tag(key: &hmac::Key, input: &[u8]) -> Tag {
     tag
 }
 
+fn text_key(direction: u8, peer: PeerId, message: u128) -> Result<Key, ProtectionError> {
+    match direction {
+        INCOMING => Ok(Key::Incoming(IncomingKey {
+            sender: peer,
+            message,
+        })),
+        OUTGOING => Ok(Key::Outgoing(MessageKey {
+            recipient: peer,
+            message,
+        })),
+        _ => Err(InvalidRecord),
+    }
+}
+
 // Confirmation changes the encrypted state but never the lookup key.
 fn identity(key: Key) -> [u8; HEADER] {
     let (direction, id) = match key {
@@ -212,6 +231,7 @@ impl RecordProtection for EncryptedRecords {
         let aad = self.binding(position)?;
         let mut header = identity(entry.key);
         let mut preview = None;
+        let mut answers = None;
         let (size_prefix, body) = match &entry.content {
             Content::Text(text) => {
                 if text.len() > MAX_STORED_TEXT || text.trim().is_empty() {
@@ -223,10 +243,28 @@ impl RecordProtection for EncryptedRecords {
                     }
                     header[0] = CONFIRMED;
                 }
+                if let Some(earlier) = entry.answers {
+                    if earlier.peer() != entry.key.peer() || earlier == entry.key {
+                        return Err(InvalidRecord);
+                    }
+                    header[0] = match header[0] {
+                        INCOMING => REPLY_RECEIVED,
+                        OUTGOING => REPLY_SENT,
+                        _ => REPLY_CONFIRMED,
+                    };
+                    let earlier = identity(earlier);
+                    let mut prefix = [0; ANSWERS];
+                    prefix[0] = earlier[0];
+                    prefix[1..].copy_from_slice(&earlier[17..]);
+                    answers = Some(prefix);
+                }
                 (None, text.as_bytes())
             }
             Content::File(file) => {
-                if file.size > MAX_STORED_FILE || entry.confirmation.is_some() {
+                if file.size > MAX_STORED_FILE
+                    || entry.confirmation.is_some()
+                    || entry.answers.is_some()
+                {
                     return Err(InvalidRecord);
                 }
                 header[0] = match (entry.key, file.status) {
@@ -249,6 +287,7 @@ impl RecordProtection for EncryptedRecords {
         let size = PREFIX
             + HEADER
             + if preview.is_some() { 8 } else { 0 }
+            + answers.map_or(0, |a| a.len())
             + size_prefix.as_ref().map_or(0, |s| s.len())
             + body.len()
             + AES_256_GCM_SIV.tag_len();
@@ -263,6 +302,9 @@ impl RecordProtection for EncryptedRecords {
             record.extend_from_slice(&width.to_be_bytes());
             record.extend_from_slice(&height.to_be_bytes());
         }
+        if let Some(answers) = answers {
+            record.extend_from_slice(&answers);
+        }
         record.extend_from_slice(body);
         let (nonce, tag) = self
             .cipher
@@ -275,7 +317,7 @@ impl RecordProtection for EncryptedRecords {
 
     fn open(&self, position: i64, sealed: &[u8]) -> Result<Entry, ProtectionError> {
         let overhead = PREFIX + HEADER + AES_256_GCM_SIV.tag_len();
-        if !(overhead + 1..=overhead + MAX_STORED_TEXT).contains(&sealed.len())
+        if !(overhead + 1..=overhead + ANSWERS + MAX_STORED_TEXT).contains(&sealed.len())
             || sealed[0] != VERSION
         {
             return Err(InvalidRecord);
@@ -299,21 +341,30 @@ fn decode(bytes: &[u8]) -> Result<Entry, ProtectionError> {
     ));
     let message = u128::from_be_bytes(header[17..].try_into().map_err(|_| InvalidRecord)?);
     let (key, confirmation) = match header[0] {
-        INCOMING | OFFER_RECEIVED | FILE_SAVED | FILE_RETAINED | INCOMING_STOPPED => (
-            Key::Incoming(IncomingKey {
-                sender: peer,
-                message,
-            }),
-            None,
-        ),
-        OUTGOING | CONFIRMED | OFFER_SENT | FILE_CONFIRMED | OUTGOING_STOPPED => {
+        INCOMING | REPLY_RECEIVED | OFFER_RECEIVED | FILE_SAVED | FILE_RETAINED
+        | INCOMING_STOPPED => (text_key(INCOMING, peer, message)?, None),
+        OUTGOING | CONFIRMED | REPLY_SENT | REPLY_CONFIRMED | OFFER_SENT | FILE_CONFIRMED
+        | OUTGOING_STOPPED => {
             let key = MessageKey {
                 recipient: peer,
                 message,
             };
-            (Key::Outgoing(key), (header[0] == CONFIRMED).then_some(key))
+            let confirmed = matches!(header[0], CONFIRMED | REPLY_CONFIRMED);
+            (Key::Outgoing(key), confirmed.then_some(key))
         }
         _ => return Err(InvalidRecord),
+    };
+    let (answers, body) = match header[0] {
+        REPLY_RECEIVED | REPLY_SENT | REPLY_CONFIRMED => {
+            let (earlier, text) = body.split_at_checked(ANSWERS).ok_or(InvalidRecord)?;
+            let message = earlier[1..].try_into().map_err(|_| InvalidRecord)?;
+            let earlier = text_key(earlier[0], peer, u128::from_be_bytes(message))?;
+            if earlier == key {
+                return Err(InvalidRecord);
+            }
+            (Some(earlier), text)
+        }
+        _ => (None, body),
     };
     let content = match header[0] {
         OFFER_RECEIVED | FILE_SAVED | FILE_RETAINED | OFFER_SENT | FILE_CONFIRMED
@@ -343,7 +394,7 @@ fn decode(bytes: &[u8]) -> Result<Entry, ProtectionError> {
         }
         _ => {
             let text = std::str::from_utf8(body).map_err(|_| InvalidRecord)?;
-            if text.trim().is_empty() {
+            if text.len() > MAX_STORED_TEXT || text.trim().is_empty() {
                 return Err(InvalidRecord);
             }
             Content::Text(text.to_owned())
@@ -352,6 +403,7 @@ fn decode(bytes: &[u8]) -> Result<Entry, ProtectionError> {
     Ok(Entry {
         key,
         content,
+        answers,
         confirmation,
     })
 }
@@ -380,6 +432,7 @@ mod tests {
         };
         invalid(0, b"text");
         invalid(OUTGOING_STOPPED + 1, b"text");
+        invalid(REPLY_CONFIRMED + 1, b"text");
         invalid(OFFER_RECEIVED, b"text");
         invalid(OFFER_SENT, &0u64.to_be_bytes());
         invalid(FILE_CONFIRMED, b"\x00\x00\x00\x00\x00\x00\x00\x01../a");
@@ -388,5 +441,17 @@ mod tests {
         invalid(OUTGOING, b" \n");
         invalid(CONFIRMED, b"");
         invalid(INCOMING, &vec![b'a'; MAX_STORED_TEXT + 1]);
+        let reply = |direction: u8, message: u128, text: &[u8]| {
+            [&[direction][..], &message.to_be_bytes(), text].concat()
+        };
+        for state in [REPLY_RECEIVED, REPLY_SENT, REPLY_CONFIRMED] {
+            invalid(state, &[INCOMING; ANSWERS - 1]);
+            invalid(state, &reply(INCOMING, 1, b""));
+            invalid(state, &reply(CONFIRMED, 1, b"text"));
+            invalid(state, &reply(OUTGOING, 1, &vec![b'a'; MAX_STORED_TEXT + 1]));
+        }
+        // The payload above has the ID zero, so these answer themselves.
+        invalid(REPLY_RECEIVED, &reply(INCOMING, 0, b"text"));
+        invalid(REPLY_SENT, &reply(OUTGOING, 0, b"text"));
     }
 }

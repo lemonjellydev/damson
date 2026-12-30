@@ -4,7 +4,7 @@ use crate::{ChatWindow, Line, Talk, view};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter, WindowEvent, update_timers_and_animations};
 use slint::{
-    ComponentHandle, Global, LogicalPosition, LogicalSize, ModelRc, PlatformError, VecModel,
+    ComponentHandle, Global, LogicalPosition, LogicalSize, Model, ModelRc, PlatformError, VecModel,
 };
 use std::rc::Rc;
 
@@ -51,6 +51,8 @@ fn lines(count: u64) -> Vec<Line> {
         Row {
             id: RowId(i),
             at: Some(NOW + i as i64 * 20),
+            quote: None,
+            reactions: Default::default(),
             body: Body::Theirs(format!("{i} {}", "words ".repeat(words))),
         }
     };
@@ -132,7 +134,8 @@ fn the_last_settings_tab_is_reachable_at_minimum_height() {
         let button = PointerEventButton::Left;
         window.dispatch_event(WindowEvent::PointerPressed { position, button });
         window.dispatch_event(WindowEvent::PointerReleased { position, button });
-        assert_eq!(selected.get(), Some(5), "layout {layout}");
+        let last = i32::try_from(options.get_names().row_count()).unwrap() - 1;
+        assert_eq!(selected.get(), Some(last), "layout {layout}");
         main.hide().unwrap();
     }
 }
@@ -152,7 +155,7 @@ fn the_license_buttons_are_reachable_at_minimum_height() {
         talk.set_joined(true);
         let options = Options::get(&main);
         options.set_layout(layout);
-        options.set_part(5);
+        options.set_part(6);
         // Without license text, the end of the page is just below the buttons.
         About::get(&main).set_others(ModelRc::new(VecModel::from(vec!["Notice".into()])));
 

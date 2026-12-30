@@ -7,7 +7,7 @@ use super::{
     deadline::{self, Deadline},
 };
 use crate::link::FileProblem;
-use crate::picture::{Kind, Picture, request};
+use crate::picture::{Kind, Picture, read_portrait, request};
 use std::ffi::c_void;
 use std::io::{self, ErrorKind, Read};
 use std::net::Shutdown;
@@ -132,6 +132,14 @@ pub(super) fn decode(kind: Kind, data: &[u8]) -> io::Result<Picture> {
         request(socket, kind, data)?;
         socket.shutdown(Shutdown::Write)?;
         Picture::read(socket, kind)
+    })
+}
+
+pub(super) fn portrait(data: &[u8]) -> io::Result<Vec<u8>> {
+    connect(Role::Picture, CHANNEL_WAIT, |socket, _| {
+        request(socket, Kind::Portrait, data)?;
+        socket.shutdown(Shutdown::Write)?;
+        read_portrait(socket)
     })
 }
 

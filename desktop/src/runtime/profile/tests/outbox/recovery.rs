@@ -527,3 +527,85 @@ fn a_search_expires_once_and_needs_a_fresh_action() {
         expire(listener, rx);
     });
 }
+
+#[test]
+fn a_dismissed_pairing_is_forgotten_and_can_start_again() {
+    use crate::runtime::{network, routing::record};
+    let (a, mut left, rx) = Profiles::new();
+    let (b, mut right, _ry) = Profiles::new();
+    left.friends.clear();
+    right.friends.clear();
+    let mut x = a.open(Some(left));
+    let mut y = b.open(Some(right));
+    let (one, two) = pair(&x.profile.identity, &y.profile.identity);
+    record::Prepared::begin(&x.profile, &one, network::now() as u64)
+        .unwrap()
+        .keep();
+    x.profile.stage(&one).unwrap();
+    y.profile.stage(&two).unwrap();
+    let records = |w: &Worker<'_>| {
+        let entries = fs::read_dir(w.profile.directory()).unwrap();
+        entries
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("route-")
+            })
+            .count()
+    };
+    assert_eq!(records(&x), 1);
+    drop((x, y));
+    let mut x = a.open(None);
+    let mut y = b.open(None);
+    y.root = &a.root;
+    let row = |rx: &Receiver<Tell>| {
+        let (_, mut rows) = reports(rx).pop().unwrap();
+        assert_eq!(rows.len(), 1);
+        rows.remove(0)
+    };
+    x.command(Ask::GoOnline);
+    let first = row(&rx);
+    let Resume::Ready(action) = first.state else {
+        panic!("missing retry")
+    };
+
+    // A running attempt and an unknown row change nothing.
+    start_retry(&mut x, &rx, action);
+    x.command(Ask::DismissPairing(first.id));
+    x.command(Ask::DismissPairing(first.id + 1_000));
+    assert!(reports(&rx).is_empty());
+    assert!(x.profile.friend(ChatId(0)).can_connect() && records(&x) == 1);
+    x.command(Ask::GoOffline);
+    let ended = row(&rx);
+    assert_eq!(ended.id, first.id);
+
+    // Dismissal works offline and only once.
+    x.command(Ask::DismissPairing(first.id));
+    assert_eq!(reports(&rx).pop().unwrap(), (None, Vec::new()));
+    assert_eq!(records(&x), 0);
+    x.command(Ask::DismissPairing(first.id));
+    let Resume::Ready(old) = ended.state else {
+        panic!("missing retry")
+    };
+    x.command(Ask::GoOnline);
+    x.command(Ask::ResumePairing(old));
+    for _ in 0..5 {
+        x.poll();
+    }
+    assert!(reports(&rx).iter().all(|(_, rows)| rows.is_empty()));
+    let idle = &x.talks[0];
+    assert!(idle.listener.is_none() && idle.dial.is_none() && idle.resuming.is_none());
+    drop(x);
+    let mut x = a.open(None);
+    assert!(x.profile.friends().is_empty());
+    assert!(reports(&rx).iter().all(|(_, rows)| rows.is_empty()));
+
+    // The same person can pair again, although the other side still has the old attempt.
+    let (contact, other) = pair(&x.profile.identity, &y.profile.identity);
+    let id = x.profile.stage(&contact).unwrap().0;
+    assert_eq!(id, ChatId(0));
+    assert_eq!(y.profile.stage(&other).unwrap().0, ChatId(0));
+    assert!(x.profile.friend(id).route == y.profile.friend(id).route);
+    drop((x, y));
+    fs::remove_dir_all(a.root).unwrap();
+    fs::remove_dir_all(b.root).unwrap();
+}

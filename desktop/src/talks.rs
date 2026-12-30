@@ -5,21 +5,28 @@
 use crate::agents::Agents;
 use crate::calls::Calls;
 use crate::clips::Clips;
+use crate::faces::Faces;
 use crate::keys::Keys;
 use crate::link::{
-    Answered, Appearance, Ask, Bond, CallId, Chat, ChatId, CodeProblem, Connection, FileAnswer,
-    FileName, FileProblem, Invitation, ManageProblem, Management, MediaSettings, OfferId, Presence,
-    Problem, Profile, ProfileId, ProfileProblem, RelayStatus, Request, RequestId, RequestMatch,
-    Resume, Row, RowId, Sending, StatusProblem, Tell, Ticket, Unfinished, put, same_name,
+    Alerts, Answered, Appearance, Ask, Body, Bond, CallId, Chat, ChatId, CodeProblem, Connection,
+    FileAnswer, FileName, FileProblem, Invitation, ManageProblem, Management, MediaSettings,
+    OfferId, Presence, Problem, Profile, ProfileId, ProfileProblem, RelayStatus, Request,
+    RequestId, RequestMatch, Resume, Row, RowId, SMILEYS, Sending, Shares, StatusProblem, Tell,
+    Ticket, Unfinished, put, same_name,
 };
 use crate::media::Previews;
+use crate::runtime::Selection;
 use crate::screens::Screen;
 use damson_core::frame::valid_status;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+/// Shorter than the time after which the worker ends typing by itself.
+const TYPING: Duration = Duration::from_secs(2);
 
 /// Conversation errors that can remain visible across worker updates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,6 +40,8 @@ pub enum Trouble {
     History(Problem),
     /// The stored draft could not be read.
     Lost(Problem),
+    /// The last smiley under a message wasn't saved.
+    Reacting(Problem),
 }
 
 /// Outcome of comparing a contact's verification value.
@@ -57,6 +66,17 @@ struct Saving {
     place: Option<Range<usize>>,
     /// The worker is reconciling an uncertain write.
     checking: bool,
+    /// A caption the worker hasn't received yet. It follows once its file was offered.
+    held: Option<Caption>,
+    /// The text that this one answers.
+    answers: Option<RowId>,
+}
+
+/// Text submitted together with a file.
+struct Caption {
+    /// The submission of the file it belongs to.
+    file: Ticket,
+    text: String,
 }
 
 /// Tracks the draft expected on disk after pending commands complete.
@@ -79,28 +99,46 @@ struct Kept {
 
 /// A local attachment staged for the next explicit send in this chat.
 pub struct Parcel {
-    path: PathBuf,
+    /// Unique for each selection, so a late check cannot settle a newer one of the same path.
+    selection: Ticket,
     /// Keep a displayable name for invalid paths without treating it as a valid transfer name.
     pub name: Result<FileName, String>,
-    /// Pending until the asynchronous metadata check completes.
-    pub size: Option<u64>,
+    /// The opened file. Pending until the asynchronous check completes, and kept only
+    /// while this selection can still be sent.
+    source: Option<Selection>,
     /// Identifies the pending file submission.
     ticket: Option<Ticket>,
     pub problem: Option<FileProblem>,
 }
 
 impl Parcel {
-    fn new(path: PathBuf) -> Self {
+    fn new(selection: Ticket, path: &Path) -> Self {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let exact = path.file_name().and_then(|name| name.to_str());
         let valid = exact.and_then(|name| FileName::new(name).ok());
         let name = valid.ok_or_else(|| name.into_owned());
         Self {
+            selection,
             problem: name.is_err().then_some(FileProblem::InvalidName),
-            path,
             name,
-            size: None,
+            source: None,
             ticket: None,
+        }
+    }
+
+    pub fn size(&self) -> Option<u64> {
+        self.source.as_ref().map(Selection::size)
+    }
+
+    /// Close the file unless the same selection can be sent again.
+    fn refuse(&mut self, why: FileProblem) {
+        use FileProblem::{Changed, Elsewhere, InvalidName, NotAFile, Read, TooLarge};
+        (self.ticket, self.problem) = (None, Some(why));
+        if matches!(
+            why,
+            Changed | Elsewhere | InvalidName | NotAFile | Read | TooLarge
+        ) {
+            self.source = None;
         }
     }
 
@@ -115,13 +153,7 @@ impl Parcel {
 
     /// Allow retries for transient errors. Invalid files require a new selection.
     pub fn ready(&self) -> bool {
-        use FileProblem::{Elsewhere, InvalidName, NotAFile, Read, TooLarge};
-        self.size.is_some()
-            && !self.sending()
-            && !matches!(
-                self.problem,
-                Some(Elsewhere | InvalidName | NotAFile | Read | TooLarge)
-            )
+        self.source.is_some() && !self.sending()
     }
 }
 
@@ -156,12 +188,23 @@ pub struct Talk {
     pub compared: Compared,
     /// At most one contact change may be pending per chat.
     managing: Option<(Ticket, Management)>,
+    /// Edited note that isn't saved yet. It stays while the card is closed.
+    note: Option<String>,
     /// Retain the failed action so the UI can report it in context.
     pub unmanaged: Option<(Management, ManageProblem)>,
     pub parcel: Option<Parcel>,
     pub offer: Option<Offer>,
+    /// The newest message that arrived, with its text only while banners show it.
+    arrived: Option<(RowId, Option<String>)>,
     /// Highest row reported as seen.
     seen: Option<RowId>,
+    /// The next text answers this one.
+    answers: Option<RowId>,
+    /// The last text of this user that the friend reported as read.
+    pub read: Option<RowId>,
+    unreacted: Option<Problem>,
+    /// Typing was last reported to the worker at this time.
+    typed: Option<Instant>,
     open: bool,
 }
 
@@ -193,6 +236,8 @@ impl Talk {
         (self.refused, self.not_received) = (None, None);
         self.paused = None;
         (self.parcel, self.offer) = (None, None);
+        (self.answers, self.unreacted, self.typed) = (None, None, None);
+        self.saving.take_if(|s| s.held.is_some());
         self.compared = Compared::Idle;
         self.value.clear();
     }
@@ -202,6 +247,7 @@ impl Talk {
         let refused = self.refused.map(Trouble::Sending);
         refused
             .or(self.not_received.map(Trouble::Receiving))
+            .or(self.unreacted.map(Trouble::Reacting))
             .or(self.paused.map(Trouble::Outbox))
             .or(self.stored_trouble())
     }
@@ -227,7 +273,12 @@ impl Talk {
     fn is_kept(&self) -> bool {
         self.kept.failed.is_none()
             && self.kept.text == worth(&self.draft)
-            && (self.saving.is_none() || self.kept.rest == worth(&self.rest()))
+            && (self.submitted().is_none() || self.kept.rest == worth(&self.rest()))
+    }
+
+    /// The submission that the worker can already commit. It doesn't know a held caption.
+    fn submitted(&self) -> Option<&Saving> {
+        self.saving.as_ref().filter(|s| s.held.is_none())
     }
 
     /// Warn on quit if a nonempty draft could be lost. A pending send is covered
@@ -239,6 +290,21 @@ impl Talk {
 
     pub fn draft(&self) -> &str {
         &self.draft
+    }
+
+    /// The text that the next one answers.
+    pub fn answers(&self) -> Option<&Row> {
+        let id = self.answers?;
+        self.rows.iter().rev().find(|row| row.id == id)
+    }
+
+    pub fn stop_answering(&mut self) {
+        self.answers = None;
+    }
+
+    fn has_text(&self, id: RowId) -> bool {
+        let text = |row: &Row| matches!(row.body, Body::Theirs(_) | Body::Mine(..));
+        self.rows.iter().any(|row| row.id == id && text(row))
     }
 
     pub fn write(&mut self, draft: String) {
@@ -431,9 +497,8 @@ impl<T: Clone + PartialEq> Setting<T> {
     }
 }
 
-/// The profile bio and its editor.
-#[derive(Default)]
-pub struct Status {
+/// A line of the own profile and its editor.
+pub struct Written<P> {
     /// Last value the worker loaded or saved.
     saved: String,
     /// A failed directory sync can leave the attempted value on disk.
@@ -442,11 +507,27 @@ pub struct Status {
     pub text: String,
     /// The submitted value. One save at a time keeps the results in order.
     saving: Option<(Ticket, String)>,
-    pub problem: Option<StatusProblem>,
+    pub problem: Option<P>,
 }
 
-impl Status {
-    /// A changed or unconfirmed status can be saved once the worker is idle.
+impl<P> Default for Written<P> {
+    fn default() -> Self {
+        Self::loaded(String::new())
+    }
+}
+
+impl<P> Written<P> {
+    fn loaded(value: String) -> Self {
+        Self {
+            text: value.clone(),
+            saved: value,
+            uncertain: false,
+            saving: None,
+            problem: None,
+        }
+    }
+
+    /// A changed or unconfirmed value can be saved once the worker is idle.
     pub fn can_save(&self) -> bool {
         self.saving.is_none() && (self.uncertain || self.text != self.saved)
     }
@@ -456,6 +537,59 @@ impl Status {
             self.text = text.to_owned();
             self.problem = None;
         }
+    }
+
+    /// The text to submit, unless there is nothing to save.
+    fn trimmed(&mut self) -> Option<String> {
+        if !self.can_save() {
+            return None;
+        }
+        // The field replaces a pasted line feed with a space and keeps the
+        // carriage return of a Windows line break.
+        self.text = self.text.replace('\r', "").trim().to_owned();
+        self.problem = None;
+        (self.uncertain || self.text != self.saved).then(|| self.text.clone())
+    }
+
+    /// Returns whether the result belongs to the save in progress. `stored`
+    /// tells whether a failed attempt may have reached the disk.
+    fn settle(
+        &mut self,
+        ticket: Ticket,
+        result: Result<String, P>,
+        stored: fn(&P) -> bool,
+    ) -> bool {
+        let Some((_, sent)) = self.saving.take_if(|(t, _)| *t == ticket) else {
+            return false;
+        };
+        match result {
+            Ok(value) => {
+                // Text typed while the save was running stays in the editor.
+                if self.text == sent {
+                    self.text.clone_from(&value);
+                }
+                self.saved = value;
+                self.uncertain = false;
+            }
+            Err(why) => {
+                self.uncertain |= stored(&why);
+                self.problem = Some(why);
+            }
+        }
+        true
+    }
+}
+
+/// The own picture while the worker prepares a new one.
+#[derive(Default)]
+pub struct Portrait {
+    saving: Option<Ticket>,
+    pub problem: Option<FileProblem>,
+}
+
+impl Portrait {
+    pub fn waiting(&self) -> bool {
+        self.saving.is_some()
     }
 }
 
@@ -555,10 +689,17 @@ pub struct Talks {
     pub look: Setting<Appearance>,
     pub keys: Setting<Keys>,
     pub media: Setting<MediaSettings>,
+    pub alerts: Setting<Alerts>,
     pub agents: Agents,
     /// Shared with the rows, which read their pixels while they are drawn.
     pub previews: Rc<RefCell<Previews>>,
-    pub status: Status,
+    pub status: Written<StatusProblem>,
+    /// Editor of the display name. `me` has the name that friends see.
+    pub name: Written<ProfileProblem>,
+    pub shares: Setting<Shares>,
+    pub portrait: Portrait,
+    /// Shared with the windows, which read the pixels while they draw.
+    pub faces: Rc<RefCell<Faces>>,
     pub search: Search,
     pub chats: Vec<Chat>,
     talks: HashMap<ChatId, Talk>,
@@ -599,6 +740,8 @@ pub struct Change {
     pub keys: bool,
     /// Download and playback settings or their save result changed.
     pub media: bool,
+    /// Notification settings or their save result changed.
+    pub alerts: bool,
     /// Agent session, permissions, request or draft changed.
     pub agents: bool,
     /// The decoder answered, so the next picture can be requested.
@@ -609,6 +752,8 @@ pub struct Change {
     pub clip: bool,
     /// The profile bio or its save result changed.
     pub status: bool,
+    /// The own name, picture or visibility, or the result of saving them.
+    pub mine: bool,
     pub chats: bool,
     pub talk: Option<ChatId>,
     /// Older rows were prepended. Preserve the current scroll anchor.
@@ -617,6 +762,8 @@ pub struct Change {
     pub offers: bool,
     /// Scroll to the newest row after a local submission succeeds.
     pub sent: bool,
+    /// An offered file releases the caption submitted with it.
+    pub caption: Option<ChatId>,
     /// Chat whose draft write completed.
     pub kept: Option<ChatId>,
     /// Contact change that requires an error notice.
@@ -625,6 +772,8 @@ pub struct Change {
     pub invite: bool,
     pub joined: Option<ChatId>,
     pub call: bool,
+    /// Somebody in the call started or stopped speaking.
+    pub speaking: bool,
     /// Worker shutdown completed.
     pub stopped: bool,
 }
@@ -689,6 +838,72 @@ impl Talks {
         Some(Ask::SetMedia { ticket, value })
     }
 
+    pub fn choose_alerts(&mut self, value: Alerts) -> Option<Ask> {
+        let again = self.alerts.problem.take().is_some();
+        self.alerts.now = value;
+        self.save_alerts(again)
+    }
+
+    pub fn next_alerts(&mut self) -> Option<Ask> {
+        self.save_alerts(false)
+    }
+
+    fn save_alerts(&mut self, again: bool) -> Option<Ask> {
+        let ticket = self.ticket()?;
+        let value = self.alerts.next(again, ticket)?;
+        Some(Ask::SetAlerts { ticket, value })
+    }
+
+    pub fn choose_shares(&mut self, value: Shares) -> Option<Ask> {
+        let again = self.shares.problem.take().is_some();
+        self.shares.now = value;
+        self.save_shares(again)
+    }
+
+    pub fn next_shares(&mut self) -> Option<Ask> {
+        self.save_shares(false)
+    }
+
+    fn save_shares(&mut self, again: bool) -> Option<Ask> {
+        let ticket = self.ticket()?;
+        let value = self.shares.next(again, ticket)?;
+        Some(Ask::SetShares { ticket, value })
+    }
+
+    /// Submit the edited display name. The worker checks it.
+    pub fn save_name(&mut self) -> Option<Ask> {
+        let ticket = self.ticket()?;
+        let value = self.name.trimmed()?;
+        self.name.saving = Some((ticket, value.clone()));
+        Some(Ask::SetName { ticket, value })
+    }
+
+    /// Show this file to friends, or no picture. One change at a time.
+    pub fn choose_portrait(&mut self, file: Option<std::path::PathBuf>) -> Option<Ask> {
+        if self.portrait.waiting() {
+            return None;
+        }
+        let ticket = self.ticket()?;
+        self.portrait = Portrait {
+            saving: Some(ticket),
+            problem: None,
+        };
+        Some(Ask::SetPortrait { ticket, file })
+    }
+
+    fn number_faces(&mut self) {
+        let faces = self.faces.borrow();
+        for chat in &mut self.chats {
+            chat.face = faces.number(Some(chat.id));
+        }
+    }
+
+    /// The last message that arrived, for a banner with its text.
+    pub fn newest_text(&self, id: ChatId) -> Option<&str> {
+        let (_, text) = self.talks.get(&id)?.arrived.as_ref()?;
+        text.as_deref()
+    }
+
     /// Settings to hand over before shutdown.
     pub fn last_settings(&mut self) -> Vec<Ask> {
         let Some(ticket) = self.ticket() else {
@@ -703,7 +918,12 @@ impl Talks {
             value: keys.entries().to_vec(),
         });
         let media = media.map(|value| Ask::SetMedia { ticket, value });
-        look.into_iter().chain(keys).chain(media).collect()
+        let alerts = self.alerts.last(ticket);
+        let alerts = alerts.map(|value| Ask::SetAlerts { ticket, value });
+        let shares = self.shares.last(ticket);
+        let shares = shares.map(|value| Ask::SetShares { ticket, value });
+        let first = look.into_iter().chain(keys);
+        first.chain(media).chain(alerts).chain(shares).collect()
     }
 
     /// A ticket for a profile command. None before a profile is open.
@@ -715,24 +935,13 @@ impl Talks {
 
     /// Submit the edited status. An empty value clears it.
     pub fn save_status(&mut self) -> Option<Ask> {
-        let status = &mut self.status;
-        if self.me.opened.is_none() || !status.can_save() {
+        let ticket = self.ticket()?;
+        let value = self.status.trimmed()?;
+        if !valid_status(&value) {
+            self.status.problem = Some(StatusProblem::Invalid);
             return None;
         }
-        // The field replaces a pasted line feed with a space and keeps the
-        // carriage return of a Windows line break.
-        status.text = status.text.replace('\r', "").trim().to_owned();
-        status.problem = None;
-        if !status.uncertain && status.text == status.saved {
-            return None;
-        }
-        if !valid_status(&status.text) {
-            status.problem = Some(StatusProblem::Invalid);
-            return None;
-        }
-        self.tickets += 1;
-        let (ticket, value) = (Ticket(self.tickets), status.text.clone());
-        status.saving = Some((ticket, value.clone()));
+        self.status.saving = Some((ticket, value.clone()));
         Some(Ask::SetStatus { ticket, value })
     }
 
@@ -801,39 +1010,89 @@ impl Talks {
         if talk.saving.is_some() || talk.draft.trim().is_empty() {
             return None;
         }
-        talk.refused = None;
+        (talk.refused, talk.typed) = (None, None);
         let text = talk.draft.clone();
+        // Only what the editor shows, which needs the row.
+        let answers = talk.answers().map(|row| row.id);
         talk.saving = Some(Saving {
             ticket,
             place: Some(0..text.len()),
             checking: false,
+            held: None,
+            answers,
         });
         // The worker updates the draft and stores the message in the same transaction.
         talk.kept.rest.clear();
-        let chat = id;
-        Some(Ask::Send { chat, ticket, text })
+        Some(Ask::Send {
+            chat: id,
+            ticket,
+            text,
+            answers,
+        })
     }
 
-    /// Replace the staged attachment without initiating a transfer.
-    pub fn attach(&mut self, id: ChatId, path: PathBuf) -> bool {
+    /// Answer this text with the next one.
+    pub fn answer_text(&mut self, id: ChatId, row: RowId) {
+        if !self.over(id) && self.talk(id).has_text(row) {
+            self.talk(id).answers = Some(row);
+        }
+    }
+
+    /// Put a smiley under a text or take it back.
+    pub fn react(&mut self, chat: ChatId, row: RowId, smiley: u32) -> Option<Ask> {
+        if self.over(chat) || smiley >= SMILEYS || !self.talk(chat).has_text(row) {
+            return None;
+        }
+        self.talk(chat).unreacted = None;
+        Some(Ask::React { chat, row, smiley })
+    }
+
+    /// Call after each edit by the user. Text that appears in the editor in any
+    /// other way isn't typing.
+    pub fn typing(&mut self, chat: ChatId, now: Instant) -> Option<Ask> {
+        let connected = self.connected(chat) && !self.over(chat);
+        let on = connected && self.shares.now.typing && !self.talk(chat).draft.trim().is_empty();
+        let typed = &mut self.talk(chat).typed;
+        let due = typed.is_none_or(|at| now >= at + TYPING);
+        if on == typed.is_some() && !(on && due) {
+            return None;
+        }
+        *typed = on.then_some(now);
+        Some(Ask::Typing { chat, on })
+    }
+
+    /// Replace the staged attachment without initiating a transfer. Returns the
+    /// selection that the result of the file check has to name.
+    pub fn attach(&mut self, id: ChatId, path: &Path) -> Option<Ticket> {
         let known = self.chat(id).is_some();
         if !known || self.over(id) {
-            return false;
+            return None;
         }
+        let selection = Ticket(self.tickets + 1);
         let parcel = &mut self.talk(id).parcel;
         if parcel.as_ref().is_some_and(Parcel::sending) {
-            return false;
+            return None;
         }
-        *parcel = Some(Parcel::new(path));
-        true
+        *parcel = Some(Parcel::new(selection, path));
+        self.tickets += 1;
+        Some(selection)
     }
 
-    /// Apply the metadata only if the selected path still matches the request.
-    pub fn measured(&mut self, id: ChatId, path: &Path, size: Result<u64, FileProblem>) {
+    /// Apply the result only to the selection it was requested for. Any other result
+    /// closes its file here.
+    pub fn measured(
+        &mut self,
+        id: ChatId,
+        selection: Ticket,
+        source: Result<Selection, FileProblem>,
+    ) {
         let parcel = self.talk(id).parcel.as_mut();
-        if let Some(parcel) = parcel.filter(|p| p.path == path) {
-            parcel.size = size.ok();
-            parcel.problem = parcel.problem.or(size.err());
+        let waiting = |p: &&mut Parcel| p.selection == selection && p.problem.is_none();
+        if let Some(parcel) = parcel.filter(waiting) {
+            match source {
+                Ok(source) => parcel.source = Some(source),
+                Err(why) => parcel.refuse(why),
+            }
         }
     }
 
@@ -841,18 +1100,62 @@ impl Talks {
         self.talk(id).parcel.take_if(|p| !p.sending());
     }
 
-    /// Retain the attachment until the worker reports the local submission result.
+    /// Retain the attachment until the worker reports the local submission result. Hold
+    /// the draft as its caption, so a refused file never leaves the caption sent alone.
     pub fn submit_file(&mut self, id: ChatId) -> Option<Ask> {
         if self.over(id) {
             return None;
         }
-        let ticket = Ticket(self.tickets + 1);
-        let parcel = self.talk(id).parcel.as_mut().filter(|p| p.ready())?;
+        let (ticket, text) = (Ticket(self.tickets + 1), Ticket(self.tickets + 2));
+        let talk = self.talk(id);
+        if talk.saving.is_some() {
+            return None;
+        }
+        let answers = talk.answers().map(|row| row.id);
+        let parcel = talk.parcel.as_mut().filter(|p| p.ready())?;
+        let source = parcel.source.clone()?;
         (parcel.ticket, parcel.problem) = (Some(ticket), None);
-        let path = parcel.path.clone();
-        self.tickets += 1;
+        if !talk.draft.trim().is_empty() {
+            (talk.refused, talk.typed) = (None, None);
+            talk.saving = Some(Saving {
+                ticket: text,
+                place: Some(0..talk.draft.len()),
+                checking: false,
+                held: Some(Caption {
+                    file: ticket,
+                    text: talk.draft.clone(),
+                }),
+                answers,
+            });
+        }
+        self.tickets += 2;
         let chat = id;
-        Some(Ask::SendFile { chat, ticket, path })
+        Some(Ask::SendFile {
+            chat,
+            ticket,
+            source,
+        })
+    }
+
+    /// Submit the caption of an offered file once, as it was when the file was sent.
+    /// Edits made since then stay in the draft.
+    pub fn next_caption(&mut self, id: ChatId) -> Option<Ask> {
+        let over = self.over(id);
+        let talk = self.talk(id);
+        if over {
+            talk.saving.take_if(|s| s.held.is_some());
+            return None;
+        }
+        let saving = talk.saving.as_mut()?;
+        let (text, ticket) = (saving.held.take()?.text, saving.ticket);
+        let answers = saving.answers;
+        talk.kept.rest.clear();
+        Some(Ask::Send {
+            chat: id,
+            ticket,
+            text,
+            answers,
+        })
     }
 
     /// Accept a single response for the matching active offer.
@@ -929,6 +1232,16 @@ impl Talks {
         Some(Ask::ResumePairing(number))
     }
 
+    /// Forget a pending contact. An attempt that is still running can make it a friend.
+    pub fn dismiss(&self, id: u64) -> Option<Ask> {
+        let person = self.unfinished.iter().find(|p| p.id == id)?;
+        let running = match number(person.state) {
+            Some(number) => self.resumed.contains(&number),
+            None => person.state == Resume::Trying,
+        };
+        (!running).then_some(Ask::DismissPairing(id))
+    }
+
     pub fn is_resuming(&self, person: &Unfinished) -> bool {
         let trying = match number(person.state) {
             Some(number) => self.resumed.contains(&number),
@@ -979,6 +1292,14 @@ impl Talks {
             (Management::Remove, Bond::Friend) => Management::Remove,
             (Management::Block, Bond::Friend | Bond::Removed) => Management::Block,
             (Management::Unblock, Bond::Blocked) => Management::Unblock,
+            (Management::Mute(on), Bond::Friend) if on != chat.muted => Management::Mute(on),
+            (Management::Favorite(on), Bond::Friend) if on != chat.favorite => {
+                Management::Favorite(on)
+            }
+            (Management::OnlineAlert(on), Bond::Friend) if on != chat.online_alert => {
+                Management::OnlineAlert(on)
+            }
+            (Management::Note(text), _) => Management::Note(text),
             _ => return None,
         };
         let ticket = Ticket(self.tickets + 1);
@@ -993,6 +1314,30 @@ impl Talks {
             ticket,
             change,
         })
+    }
+
+    /// Text in the note editor of this person's card.
+    pub fn note(&self, id: ChatId) -> &str {
+        let edited = self.talks.get(&id).and_then(|t| t.note.as_deref());
+        edited.unwrap_or_else(|| self.chat(id).map_or("", |c| &c.note))
+    }
+
+    pub fn write_note(&mut self, id: ChatId, text: &str) {
+        let saved = self.chat(id).is_some_and(|c| c.note == text);
+        let talk = self.talk(id);
+        talk.note = (!saved).then(|| text.to_owned());
+        if matches!(talk.unmanaged, Some((Management::Note(_), _))) {
+            talk.unmanaged = None;
+        }
+    }
+
+    pub fn note_edited(&self, id: ChatId) -> bool {
+        self.talks.get(&id).is_some_and(|t| t.note.is_some())
+    }
+
+    pub fn save_note(&mut self, id: ChatId) -> Option<Ask> {
+        let text = self.talk(id).note.clone()?;
+        self.manage(id, Management::Note(text))
     }
 
     /// Clear the previous comparison and retrieve the stored value for this friendship.
@@ -1125,7 +1470,7 @@ impl Talks {
         let text = worth(&talk.draft).to_owned();
         // Only the worker can resolve a concurrent send. Provide both the full
         // draft and the remainder keyed to that submission's ticket.
-        let sending = talk.saving.as_ref().map(|saving| Sending {
+        let sending = talk.submitted().map(|saving| Sending {
             ticket: saving.ticket,
             rest: worth(&talk.rest()).into(),
         });
@@ -1160,7 +1505,10 @@ impl Talks {
         for talk in self.talks.values_mut() {
             (talk.saving, talk.managing, talk.offer) = (None, None, None);
             if let Some(parcel) = &mut talk.parcel {
-                parcel.ticket = None;
+                // Nothing can be sent anymore. Keep the name and an earlier reason visible.
+                let why = parcel.problem.unwrap_or(FileProblem::NotConnected);
+                parcel.refuse(why);
+                parcel.source = None;
             }
         }
         self.search = Search::default();
@@ -1180,12 +1528,13 @@ impl Talks {
             }
             Tell::Opened(profile) => {
                 (self.me.busy, self.me.problem) = (false, None);
+                self.name = Written::loaded(profile.name.clone());
                 self.me.opened = Some(profile);
                 self.contact_limit = None;
-                change.me = true;
+                (change.me, change.mine) = (true, true);
             }
             Tell::ContactLimit(limit) => {
-                self.contact_limit = Some(limit);
+                self.contact_limit = limit;
                 change.invite = true;
             }
             Tell::Appearance(value) => {
@@ -1212,6 +1561,13 @@ impl Talks {
             }
             Tell::MediaSaved { ticket, result } => {
                 change.media = self.media.saved(ticket, result);
+            }
+            Tell::Alerts(value) => {
+                self.alerts = Setting::loaded(value);
+                change.alerts = true;
+            }
+            Tell::AlertsSaved { ticket, result } => {
+                change.alerts = self.alerts.saved(ticket, result);
             }
             Tell::Preview { chat, row, result } => {
                 change.pictures = true;
@@ -1244,32 +1600,37 @@ impl Talks {
                 change.talk = Some(chat);
             }
             Tell::Status(value) => {
-                self.status = Status {
-                    text: value.clone(),
-                    saved: value,
-                    ..Status::default()
-                };
+                self.status = Written::loaded(value);
                 change.status = true;
             }
             Tell::StatusSaved { ticket, result } => {
-                let status = &mut self.status;
-                if let Some((_, sent)) = status.saving.take_if(|(t, _)| *t == ticket) {
-                    // Text typed while the save was running stays in the editor.
-                    let edited = status.text != sent;
-                    match result {
-                        Ok(value) => {
-                            if !edited {
-                                status.text.clone_from(&value);
-                            }
-                            status.saved = value;
-                            status.uncertain = false;
-                        }
-                        Err(why) => {
-                            status.uncertain |= matches!(why, StatusProblem::Storage(_));
-                            status.problem = Some(why);
-                        }
-                    }
-                    change.status = true;
+                let stored = |why: &StatusProblem| matches!(why, StatusProblem::Storage(_));
+                change.status = self.status.settle(ticket, result, stored);
+            }
+            Tell::NameSaved { ticket, result } => {
+                if let (Ok(name), Some(me)) = (&result, &mut self.me.opened) {
+                    me.name.clone_from(name);
+                    (change.me, change.search) = (true, true);
+                }
+                let stored = |why: &ProfileProblem| *why != ProfileProblem::NameNotValid;
+                change.mine = self.name.settle(ticket, result, stored);
+            }
+            Tell::Shares(value) => {
+                self.shares = Setting::loaded(value);
+                change.mine = true;
+            }
+            Tell::SharesSaved { ticket, result } => {
+                change.mine = self.shares.saved(ticket, result);
+            }
+            Tell::Portrait { chat, picture } => {
+                self.faces.borrow_mut().set(chat, picture);
+                self.number_faces();
+                (change.mine, change.chats) = (chat.is_none(), chat.is_some());
+            }
+            Tell::PortraitSaved { ticket, result } => {
+                if self.portrait.saving.take_if(|t| *t == ticket).is_some() {
+                    self.portrait.problem = result.err();
+                    change.mine = true;
                 }
             }
             Tell::NotOpened(why) => {
@@ -1295,6 +1656,7 @@ impl Talks {
             }
             Tell::Chats(chats) => {
                 self.chats = chats;
+                self.number_faces();
                 // Requests depend on presence. Pending rows compare names with chats.
                 change.invite = !self.requests.is_empty() || !self.unfinished.is_empty();
                 for chat in self.chats.iter().filter(|c| c.bond != Bond::Friend) {
@@ -1312,6 +1674,10 @@ impl Talks {
                 let talk = self.talk(chat);
                 if let Some((_, asked)) = talk.managing.take_if(|(t, _)| *t == ticket) {
                     change.talk = Some(chat);
+                    // Text typed after the save started is still unsaved.
+                    if let (Management::Note(text), Ok(())) = (&asked, result) {
+                        talk.note.take_if(|now| now == text);
+                    }
                     if let Err(why) = result {
                         talk.unmanaged = Some((asked, why));
                         change.unmanaged = Some(chat);
@@ -1341,12 +1707,34 @@ impl Talks {
                 }
             }
             Tell::Row { chat, row } => {
+                let previews = self.alerts.now.previews;
                 let talk = self.talk(chat);
+                let text = match &row.body {
+                    Body::Theirs(text) => Some(previews.then(|| text.clone())),
+                    Body::File { mine: false, .. } | Body::Unreadable => Some(None),
+                    Body::File { .. } | Body::Mine(..) => None,
+                };
+                // Earlier rows come again for a reaction or the progress of a file.
+                let newest = talk.arrived.as_ref().is_none_or(|(id, _)| *id <= row.id);
+                if let Some(text) = text.filter(|_| newest) {
+                    talk.arrived = Some((row.id, text));
+                }
                 // Defer unloaded conversations to their initial history page.
                 if talk.open {
                     put(&mut talk.rows, row);
                     change.talk = Some(chat);
                 }
+            }
+            Tell::ReadByFriend { chat, row } => {
+                let talk = self.talk(chat);
+                if talk.read != row {
+                    talk.read = row;
+                    change.talk = Some(chat);
+                }
+            }
+            Tell::NotReacted { chat, why } => {
+                self.talk(chat).unreacted = Some(why);
+                change.talk = Some(chat);
             }
             Tell::Saved { chat, ticket } => {
                 let talk = self.talk(chat);
@@ -1355,6 +1743,8 @@ impl Talks {
                     if let Some(place) = saved.place {
                         talk.draft.replace_range(place, "");
                     }
+                    // Another text may have been chosen since.
+                    talk.answers.take_if(|now| Some(*now) == saved.answers);
                     talk.kept.text = std::mem::take(&mut talk.kept.rest);
                     (talk.kept.failed, talk.kept.lost) = (None, None);
                     change.talk = Some(chat);
@@ -1380,12 +1770,17 @@ impl Talks {
                 if parcel.take_if(|p| p.ticket == Some(ticket)).is_some() {
                     change.talk = Some(chat);
                     change.sent = true;
+                    change.caption = Some(chat);
                 }
             }
             Tell::FileRefused { chat, ticket, why } => {
-                let parcel = self.talk(chat).parcel.as_mut();
+                let talk = self.talk(chat);
+                let parcel = talk.parcel.as_mut();
                 if let Some(parcel) = parcel.filter(|p| p.ticket == Some(ticket)) {
-                    (parcel.ticket, parcel.problem) = (None, Some(why));
+                    parcel.refuse(why);
+                    let caption =
+                        |s: &mut Saving| s.held.as_ref().is_some_and(|c| c.file == ticket);
+                    talk.saving.take_if(caption);
                     change.talk = Some(chat);
                 }
             }
@@ -1539,6 +1934,9 @@ impl Talks {
             Tell::Sound { call, mic, speaker } => {
                 change.call = self.calls.hear_sound(call, mic, speaker);
             }
+            Tell::Speaking { call, now } => {
+                change.speaking = self.calls.hear_speaking(call, now);
+            }
             Tell::CallEnded { call, why } => {
                 change.call = self.calls.hear_end(call, why);
             }
@@ -1589,13 +1987,26 @@ impl Talks {
     }
 }
 
+/// An opened file of this size. It no longer has a name on the disk.
+#[cfg(test)]
+pub fn selected(size: usize) -> Selection {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (process, next) = (std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+    let path = std::env::temp_dir().join(format!("damson-selected-{process}-{next}"));
+    std::fs::write(&path, vec![0; size]).unwrap();
+    let file = crate::runtime::measure(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    file
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::keys::{Action, Chord};
     use crate::link::KeyEntry;
-    use crate::link::Management::{Block, Remove, Rename, Unblock};
-    use crate::link::{Body, CallEnd, Delivery, Device, FileState, Layout, Route};
+    use crate::link::Management::{Block, Mute, Remove, Rename, Unblock};
+    use crate::link::{Body, CallEnd, Delivery, Device, FileState, Layout, Order, Route};
 
     const FRIEND: ChatId = ChatId(1);
 
@@ -1603,6 +2014,8 @@ mod tests {
         Row {
             id: RowId(id),
             at: Some(0),
+            quote: None,
+            reactions: Default::default(),
             body: Body::Mine(id.to_string(), state),
         }
     }
@@ -1673,6 +2086,127 @@ mod tests {
             put_in(t, 0..1, "");
         };
         assert_eq!(left_after("go", both), "b");
+    }
+
+    fn answered(ask: Option<Ask>) -> Option<u64> {
+        let Some(Ask::Send { answers, .. }) = ask else {
+            panic!("not sent");
+        };
+        answers.map(|row| row.0)
+    }
+
+    fn file(id: u64) -> Row {
+        let body = Body::File {
+            mine: false,
+            name: FileName::new("map.pdf").unwrap(),
+            size: 1,
+            state: FileState::Saved(None),
+        };
+        Row::new(RowId(id), body)
+    }
+
+    #[test]
+    fn a_reply_answers_the_text_that_the_editor_shows() {
+        let mut talks = opened(0..3);
+        let row = file(3);
+        talks.hear(Tell::Row { chat: FRIEND, row });
+        // Neither a file nor an unknown row can be answered.
+        for id in [3, 9] {
+            talks.answer_text(FRIEND, RowId(id));
+            assert!(talks.talk(FRIEND).answers().is_none());
+        }
+        talks.answer_text(FRIEND, RowId(1));
+        talks.talk(FRIEND).write("Yes".into());
+        let ask = talks.submit(FRIEND);
+        assert_eq!(answered(ask), Some(1));
+        // The next one is already chosen while this one is being saved.
+        talks.answer_text(FRIEND, RowId(2));
+        let saved = |talks: &mut Talks| {
+            let ticket = Ticket(talks.tickets);
+            talks.hear(Tell::Saved {
+                chat: FRIEND,
+                ticket,
+            });
+            talks.talk(FRIEND).answers().map(|row| row.id.0)
+        };
+        assert_eq!(saved(&mut talks), Some(2));
+        talks.talk(FRIEND).write("No".into());
+        assert_eq!(answered(talks.submit(FRIEND)), Some(2));
+        assert_eq!(saved(&mut talks), None);
+        // A row that is gone isn't shown above the editor, so it isn't sent either.
+        talks.answer_text(FRIEND, RowId(1));
+        talks.talk(FRIEND).rows.retain(|row| row.id != RowId(1));
+        talks.talk(FRIEND).write("Maybe".into());
+        assert_eq!(answered(talks.submit(FRIEND)), None);
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_text_that_is_answered() {
+        let (mut talks, chat) = (opened(0..2), FRIEND);
+        talks.answer_text(chat, RowId(1));
+        let ticket = submit(&mut talks, "Yes");
+        let why = Problem::DiskFull;
+        talks.hear(Tell::Refused { chat, ticket, why });
+        assert!(talks.talk(chat).answers().is_some());
+        talks.talk(chat).stop_answering();
+        assert!(talks.talk(chat).answers().is_none());
+    }
+
+    #[test]
+    fn a_smiley_needs_a_text_and_a_failure_shows_until_the_next_one() {
+        let (mut talks, chat) = (opened(0..2), FRIEND);
+        let row = file(2);
+        talks.hear(Tell::Row { chat, row });
+        for (row, smiley) in [(1, SMILEYS), (1, u32::MAX), (2, 0), (9, 0)] {
+            assert!(talks.react(chat, RowId(row), smiley).is_none());
+        }
+        assert!(talks.react(chat, RowId(1), SMILEYS - 1).is_some());
+        let why = Problem::DiskFull;
+        talks.hear(Tell::NotReacted { chat, why });
+        let shown = talks.talk(chat).trouble();
+        assert!(matches!(shown, Some(Trouble::Reacting(Problem::DiskFull))));
+        assert!(talks.react(chat, RowId(1), 0).is_some());
+        assert!(talks.talk(chat).trouble().is_none());
+    }
+
+    #[test]
+    fn typing_is_reported_sparingly_and_never_without_consent() {
+        let (mut talks, now) = (opened(0..1), Instant::now());
+        let juno = |presence| Chat {
+            presence,
+            ..friend()
+        };
+        let report = |talks: &mut Talks, text: &str, after: f32| {
+            talks.talk(FRIEND).write(text.into());
+            let at = now + Duration::from_secs_f32(after);
+            talks.typing(FRIEND, at).map(|ask| match ask {
+                Ask::Typing { on, .. } => on,
+                _ => panic!("something else"),
+            })
+        };
+        talks.hear(Tell::Chats(vec![juno(Presence::Offline)]));
+        assert_eq!(report(&mut talks, "a", 0.0), None, "nobody is there");
+        talks.hear(Tell::Chats(vec![juno(Presence::Online)]));
+        assert_eq!(report(&mut talks, "  ", 0.0), None);
+        assert_eq!(report(&mut talks, "a", 0.0), Some(true));
+        assert_eq!(report(&mut talks, "ab", 1.9), None);
+        assert_eq!(report(&mut talks, "abc", 2.0), Some(true));
+        assert_eq!(report(&mut talks, "", 2.1), Some(false));
+        assert_eq!(report(&mut talks, "", 9.0), None);
+        // A submitted text ends it without a report of its own.
+        assert_eq!(report(&mut talks, "a", 10.0), Some(true));
+        let ticket = submit(&mut talks, "a");
+        talks.hear(Tell::Saved {
+            chat: FRIEND,
+            ticket,
+        });
+        assert_eq!(report(&mut talks, "", 10.1), None);
+        assert_eq!(report(&mut talks, "a", 10.2), Some(true));
+        let mut shares = talks.shares.now;
+        shares.typing = false;
+        talks.choose_shares(shares);
+        assert_eq!(report(&mut talks, "ab", 10.3), Some(false), "taken back");
+        assert_eq!(report(&mut talks, "abc", 20.0), None);
     }
 
     #[test]
@@ -2285,7 +2819,13 @@ mod tests {
             playing: None,
             status: String::new(),
             verified: false,
+            muted: false,
+            favorite: false,
+            online_alert: false,
+            note: String::new(),
             typing: false,
+            plain: false,
+            face: 0,
             unread: 0,
             route: Route::Ready,
         }
@@ -2310,11 +2850,20 @@ mod tests {
 
     #[test]
     fn only_what_fits_the_friendship_can_be_changed() {
-        let all = || [Rename("Bravo".into()), Remove, Block, Unblock];
+        let all = || {
+            [
+                Rename("Bravo".into()),
+                Remove,
+                Block,
+                Unblock,
+                Mute(true),
+                Mute(false),
+            ]
+        };
         for (bond, fits) in [
-            (Bond::Friend, [true, true, true, false]),
-            (Bond::Removed, [false, false, true, false]),
-            (Bond::Blocked, [false, false, false, true]),
+            (Bond::Friend, [true, true, true, false, true, false]),
+            (Bond::Removed, [false, false, true, false, false, false]),
+            (Bond::Blocked, [false, false, false, true, false, false]),
         ] {
             for (change, fits) in all().into_iter().zip(fits) {
                 assert_eq!(with(bond).manage(FRIEND, change).is_some(), fits);
@@ -2341,6 +2890,66 @@ mod tests {
                 talks.manage(FRIEND, Rename(back.into())),
                 Rename(String::new()),
             );
+        }
+    }
+
+    #[test]
+    fn an_edited_note_stays_until_exactly_that_text_is_saved() {
+        let mut talks = with(Bond::Friend);
+        let note = |text: &str| Management::Note(text.into());
+        let saved = |talks: &mut Talks, note: &str| {
+            let note = note.into();
+            talks.hear(Tell::Chats(vec![Chat { note, ..friend() }]));
+        };
+        let answer = |ticket, result| Tell::Managed {
+            chat: FRIEND,
+            ticket,
+            result,
+        };
+        assert!(talks.save_note(FRIEND).is_none(), "nothing was edited");
+        talks.write_note(FRIEND, "one");
+        assert!(talks.note(FRIEND) == "one" && talks.note_edited(FRIEND));
+        let ticket = manages(talks.save_note(FRIEND), note("one"));
+        assert!(talks.save_note(FRIEND).is_none(), "one at a time");
+        // The text goes on while it is being saved.
+        talks.write_note(FRIEND, "one two");
+        saved(&mut talks, "one");
+        talks.hear(answer(ticket, Ok(())));
+        assert!(talks.note(FRIEND) == "one two" && talks.note_edited(FRIEND));
+        // A failure keeps the text. Editing it takes the message away.
+        let ticket = manages(talks.save_note(FRIEND), note("one two"));
+        let why = ManageProblem::Storage(Problem::DiskFull);
+        talks.hear(answer(ticket, Err(why)));
+        assert!(talks.note(FRIEND) == "one two");
+        assert!(talks.talk(FRIEND).unmanaged == Some((note("one two"), why)));
+        talks.write_note(FRIEND, "one  two ");
+        assert!(talks.talk(FRIEND).unmanaged.is_none());
+        let ticket = manages(talks.save_note(FRIEND), note("one  two "));
+        saved(&mut talks, "one two");
+        talks.hear(answer(ticket, Ok(())));
+        assert!(talks.note(FRIEND) == "one two" && !talks.note_edited(FRIEND));
+        // Returning to the saved text leaves nothing to save.
+        talks.write_note(FRIEND, "one");
+        talks.write_note(FRIEND, "one two");
+        assert!(!talks.note_edited(FRIEND) && talks.save_note(FRIEND).is_none());
+        // Notes don't depend on the friendship. The other choices do.
+        for bond in [Bond::Removed, Bond::Blocked] {
+            let mut talks = with(bond);
+            for change in [Management::Favorite(true), Management::OnlineAlert(true)] {
+                assert!(talks.manage(FRIEND, change).is_none());
+            }
+            manages(talks.manage(FRIEND, note("two")), note("two"));
+        }
+        for (change, same) in [
+            (Management::Favorite(true), Management::Favorite(false)),
+            (
+                Management::OnlineAlert(true),
+                Management::OnlineAlert(false),
+            ),
+        ] {
+            let mut talks = with(Bond::Friend);
+            assert!(talks.manage(FRIEND, same).is_none());
+            manages(talks.manage(FRIEND, change.clone()), change);
         }
     }
 
@@ -2437,6 +3046,7 @@ mod tests {
         layout: Layout::List,
         compact: false,
         zoom: 100,
+        order: Order::Newest,
     };
     const DARK: Appearance = Appearance {
         dark: true,
@@ -2564,6 +3174,7 @@ mod tests {
         let images = MediaSettings {
             downloads: Downloads::Images,
             autoplay_gifs: true,
+            ..MediaSettings::default()
         };
         let (ticket, value) = submitted(talks.choose_media(images));
         assert!(value == images);
@@ -2584,6 +3195,147 @@ mod tests {
         let (ticket, result) = (last.0, Ok(()));
         assert!(talks.hear(Tell::MediaSaved { ticket, result }).media);
         assert!(talks.media.problem.is_none());
+    }
+
+    #[test]
+    fn alert_choices_apply_at_once_and_are_saved_like_the_others() {
+        let submitted = |ask: Option<Ask>| match ask {
+            Some(Ask::SetAlerts { ticket, value }) => (ticket, value),
+            _ => panic!("no alert settings are being saved"),
+        };
+        let mut talks = looking(PLAIN);
+        assert!(talks.hear(Tell::Alerts(Alerts::default())).alerts);
+        assert!(talks.next_alerts().is_none() && talks.last_settings().is_empty());
+        let quiet = Alerts {
+            quiet: true,
+            ..Alerts::default()
+        };
+        let (ticket, value) = submitted(talks.choose_alerts(quiet));
+        assert!(value == quiet && talks.alerts.now == quiet);
+        assert!(
+            talks.choose_alerts(Alerts::default()).is_none(),
+            "one at a time"
+        );
+        let last = submitted(talks.last_settings().pop());
+        assert!(last.1 == Alerts::default(), "handed over before the end");
+        let result = Err(ProfileProblem::DiskFull);
+        talks.hear(Tell::AlertsSaved { ticket, result });
+        let ticket = last.0;
+        assert!(talks.hear(Tell::AlertsSaved { ticket, result }).alerts);
+        assert!(talks.alerts.now == Alerts::default() && talks.alerts.problem.is_some());
+        assert!(talks.next_alerts().is_none(), "never again on its own");
+        let (ticket, _) = submitted(talks.choose_alerts(Alerts::default()));
+        let result = Ok(());
+        assert!(talks.hear(Tell::AlertsSaved { ticket, result }).alerts);
+        assert!(talks.alerts.problem.is_none());
+    }
+
+    #[test]
+    fn a_hidden_picture_or_bio_is_saved_like_the_other_choices() {
+        let submitted = |ask: Option<Ask>| match ask {
+            Some(Ask::SetShares { ticket, value }) => (ticket, value),
+            _ => panic!("no visibility is being saved"),
+        };
+        let mut talks = looking(PLAIN);
+        assert!(talks.hear(Tell::Shares(Shares::default())).mine);
+        assert!(talks.next_shares().is_none() && talks.last_settings().is_empty());
+        let hidden = Shares {
+            picture: false,
+            ..Shares::default()
+        };
+        let (ticket, value) = submitted(talks.choose_shares(hidden));
+        assert!(value == hidden);
+        let none = Shares {
+            status: false,
+            ..hidden
+        };
+        assert!(talks.choose_shares(none).is_none(), "one at a time");
+        let result = Ok(());
+        assert!(talks.hear(Tell::SharesSaved { ticket, result }).mine);
+        let (ticket, value) = submitted(talks.next_shares());
+        assert!(value == none);
+        let result = Err(ProfileProblem::DiskFull);
+        assert!(talks.hear(Tell::SharesSaved { ticket, result }).mine);
+        assert!(talks.shares.now == none && talks.shares.problem.is_some());
+        assert!(talks.next_shares().is_none(), "never again on its own");
+        submitted(talks.choose_shares(none));
+        talks.choose_shares(hidden);
+        let last = submitted(talks.last_settings().pop());
+        assert!(last.1 == hidden, "handed over before the end");
+    }
+
+    #[test]
+    fn a_new_name_counts_once_it_is_saved() {
+        let submitted = |ask: Option<Ask>| match ask {
+            Some(Ask::SetName { ticket, value }) => (ticket, value),
+            _ => panic!("no name is being saved"),
+        };
+        let mut talks = looking(PLAIN);
+        let name = |talks: &Talks| talks.me.opened.as_ref().unwrap().name.clone();
+        let old = name(&talks);
+        assert_eq!(talks.name.text, old);
+        assert!(!talks.name.can_save() && talks.save_name().is_none());
+        talks.name.write("  Captain ");
+        let (ticket, value) = submitted(talks.save_name());
+        assert_eq!((value.as_str(), name(&talks)), ("Captain", old.clone()));
+        assert!(talks.save_name().is_none(), "one at a time");
+        let result = Err(ProfileProblem::NameNotValid);
+        let change = talks.hear(Tell::NameSaved { ticket, result });
+        assert!(change.mine && !change.me && name(&talks) == old);
+        assert!(talks.name.problem.is_some());
+        talks.name.write("Admiral");
+        assert!(talks.name.problem.is_none());
+        let (ticket, _) = submitted(talks.save_name());
+        talks.name.write("Admiral of");
+        let result = Ok("Admiral".to_owned());
+        let change = talks.hear(Tell::NameSaved { ticket, result });
+        assert!(change.mine && change.me && name(&talks) == "Admiral");
+        assert_eq!(talks.name.text, "Admiral of", "typed in the meantime");
+        assert!(talks.name.can_save());
+    }
+
+    #[test]
+    fn pictures_belong_to_their_friends_and_the_own_changes_one_at_a_time() {
+        use crate::link::{Picture, PictureFrame};
+        let picture = || {
+            let rgba = vec![9; 4];
+            let frames = vec![PictureFrame { delay_ms: 0, rgba }];
+            let (width, height) = (1, 1);
+            Some(std::sync::Arc::new(Picture {
+                width,
+                height,
+                frames,
+            }))
+        };
+        let mut talks = looking(PLAIN);
+        talks.hear(Tell::Chats(vec![friend()]));
+        let id = talks.chats[0].id;
+        let chat = Some(id);
+        let shown = Tell::Portrait {
+            chat,
+            picture: picture(),
+        };
+        let change = talks.hear(shown);
+        assert!(change.chats && !change.mine && talks.chats[0].face != 0);
+        let face = talks.chats[0].face;
+        // The worker does not know the number.
+        let mut chats = talks.chats.clone();
+        chats[0].face = 0;
+        talks.hear(Tell::Chats(chats));
+        assert_eq!(talks.chats[0].face, face);
+        let picture = None;
+        talks.hear(Tell::Portrait { chat, picture });
+        assert_eq!(talks.chats[0].face, 0);
+
+        let file = Some(std::path::PathBuf::from("me.png"));
+        let Some(Ask::SetPortrait { ticket, .. }) = talks.choose_portrait(file) else {
+            panic!("no picture is being saved")
+        };
+        assert!(talks.portrait.waiting() && talks.choose_portrait(None).is_none());
+        let result = Err(FileProblem::Preview);
+        assert!(talks.hear(Tell::PortraitSaved { ticket, result }).mine);
+        assert!(!talks.portrait.waiting() && talks.portrait.problem.is_some());
+        assert!(talks.choose_portrait(None).is_some() && talks.portrait.problem.is_none());
     }
 
     fn saved_keys(ask: Option<Ask>) -> (Ticket, Vec<KeyEntry>) {
@@ -3115,18 +3867,25 @@ mod tests {
     #[test]
     fn a_file_waits_above_the_writing_box_of_its_own_chat() {
         let mut talks = two_friends();
-        assert!(!talks.attach(ChatId(3), "/a/notes.txt".into()));
-        assert!(talks.attach(FRIEND, "/a/notes.txt".into()));
+        let path = Path::new("/a/notes.txt");
+        assert!(talks.attach(ChatId(3), path).is_none());
+        let selection = talks.attach(FRIEND, path).unwrap();
         assert!(talks.submit_file(OTHER).is_none());
         assert!(talks.submit_file(FRIEND).is_none());
-        talks.measured(FRIEND, Path::new("/a/notes.txt"), Ok(1));
-        let Some(Ask::SendFile { chat, ticket, path }) = talks.submit_file(FRIEND) else {
+        let file = selected(1);
+        talks.measured(FRIEND, selection, Ok(file.clone()));
+        let Some(Ask::SendFile {
+            chat,
+            ticket,
+            source,
+        }) = talks.submit_file(FRIEND)
+        else {
             panic!("not sent");
         };
-        assert!(chat == FRIEND && path == Path::new("/a/notes.txt"));
+        assert!(chat == FRIEND && source == file);
         // Keep the pending attachment visible and prevent replacement or duplicate submission.
         assert!(talks.submit_file(FRIEND).is_none());
-        assert!(!talks.attach(FRIEND, "/b/other.txt".into()));
+        assert!(talks.attach(FRIEND, Path::new("/b/other.txt")).is_none());
         talks.detach(FRIEND);
         assert!(talks.talk(FRIEND).parcel.is_some());
         // Ignore a response for a different ticket.
@@ -3146,10 +3905,15 @@ mod tests {
         talks.hear(Tell::FileRefused { chat, ticket, why });
         let parcel = talks.talk(chat).parcel.as_ref().unwrap();
         assert!(parcel.problem == Some(why) && parcel.ready() && !parcel.wrong());
-        let Some(Ask::SendFile { ticket: next, .. }) = talks.submit_file(FRIEND) else {
+        let Some(Ask::SendFile {
+            ticket: next,
+            source,
+            ..
+        }) = talks.submit_file(FRIEND)
+        else {
             panic!("not sent again");
         };
-        assert!(next != ticket);
+        assert!(next != ticket && source == file);
         assert!(!talks.hear(Tell::FileSent { chat, ticket }).sent);
         assert!(talks.hear(Tell::FileSent { chat, ticket: next }).sent);
         assert!(talks.talk(chat).parcel.is_none());
@@ -3159,24 +3923,258 @@ mod tests {
     fn a_file_that_can_never_be_sent_stays_with_its_reason() {
         let mut talks = two_friends();
         for path in ["/a/CON", "/a/..", "/"] {
-            assert!(talks.attach(FRIEND, path.into()));
-            talks.measured(FRIEND, Path::new(path), Ok(1));
+            let selection = talks.attach(FRIEND, Path::new(path)).unwrap();
+            talks.measured(FRIEND, selection, Ok(selected(1)));
             let problem = talks.talk(FRIEND).parcel.as_ref().unwrap().problem;
             assert_eq!(problem, Some(FileProblem::InvalidName), "{path}");
             assert!(talks.submit_file(FRIEND).is_none());
         }
         for why in [FileProblem::TooLarge, FileProblem::NotAFile] {
-            assert!(talks.attach(FRIEND, "/a/b.txt".into()));
-            // Ignore metadata for a replaced attachment.
-            talks.measured(FRIEND, Path::new("/"), Err(why));
-            let pending = talks.talk(FRIEND).parcel.as_ref().unwrap();
-            assert!(pending.size.is_none() && pending.problem.is_none());
-            assert!(!pending.ready());
-            talks.measured(FRIEND, Path::new("/a/b.txt"), Err(why));
+            let selection = talks.attach(FRIEND, Path::new("/a/b.txt")).unwrap();
+            talks.measured(FRIEND, selection, Err(why));
+            let parcel = talks.talk(FRIEND).parcel.as_ref().unwrap();
+            assert!(parcel.problem == Some(why) && parcel.size().is_none());
             assert!(talks.submit_file(FRIEND).is_none());
         }
         talks.detach(FRIEND);
         assert!(talks.talk(FRIEND).parcel.is_none());
+    }
+
+    #[test]
+    fn a_late_check_cannot_change_a_newer_selection_of_the_same_path() {
+        let mut talks = two_friends();
+        let path = Path::new("/a/notes.txt");
+        let first = talks.attach(FRIEND, path).unwrap();
+        let second = talks.attach(FRIEND, path).unwrap();
+        for late in [Ok(selected(3)), Err(FileProblem::Read)] {
+            talks.measured(FRIEND, first, late);
+            let parcel = talks.talk(FRIEND).parcel.as_ref().unwrap();
+            assert!(parcel.size().is_none() && parcel.problem.is_none());
+            assert!(!parcel.ready());
+        }
+        let file = selected(5);
+        talks.measured(FRIEND, second, Ok(file.clone()));
+        assert!(
+            matches!(talks.submit_file(FRIEND), Some(Ask::SendFile { source, .. }) if source == file)
+        );
+        talks.measured(FRIEND, first, Err(FileProblem::Read));
+        let parcel = talks.talk(FRIEND).parcel.as_ref().unwrap();
+        assert!(parcel.sending() && parcel.size() == Some(5) && parcel.problem.is_none());
+        // The same path in another chat is a selection of its own.
+        let other = talks.attach(OTHER, path).unwrap();
+        talks.measured(OTHER, second, Ok(file));
+        assert!(!talks.talk(OTHER).parcel.as_ref().unwrap().ready());
+        talks.measured(OTHER, other, Ok(selected(1)));
+        assert!(talks.submit_file(OTHER).is_some());
+    }
+
+    /// Stage a checked file with a caption in the editor and send both.
+    fn send_with_caption(talks: &mut Talks, caption: &str) -> Ticket {
+        if talks.talk(FRIEND).parcel.is_none() {
+            let selection = talks.attach(FRIEND, Path::new("/a/notes.txt")).unwrap();
+            talks.measured(FRIEND, selection, Ok(selected(1)));
+        }
+        talks.talk(FRIEND).write(caption.into());
+        match talks.submit_file(FRIEND) {
+            Some(Ask::SendFile { ticket, .. }) => ticket,
+            _ => panic!("the file goes first"),
+        }
+    }
+
+    #[test]
+    fn a_caption_follows_its_file_once_and_leaves_later_edits() {
+        let chat = FRIEND;
+        for (added, rest) in [("", ""), (" and more", " and more")] {
+            let mut talks = two_friends();
+            let file = send_with_caption(&mut talks, "The report");
+            assert!(talks.talk(chat).saving() && talks.submit(chat).is_none());
+            let text = format!("The report{added}");
+            talks.talk(chat).edit(text.clone(), 10..10, text.len());
+            // The worker doesn't know the caption yet, so the whole draft is stored.
+            assert!(matches!(
+                talks.keep_drafts(false).pop(),
+                Some(Ask::KeepDraft { text: kept, sending: None, .. }) if kept == text
+            ));
+            // Another result cannot release it.
+            let other = Ticket(file.0 + 9);
+            talks.hear(Tell::FileSent {
+                chat,
+                ticket: other,
+            });
+            assert!(talks.talk(chat).parcel.is_some());
+
+            let change = talks.hear(Tell::FileSent { chat, ticket: file });
+            assert_eq!(change.caption, Some(chat));
+            let Some(Ask::Send { ticket, text, .. }) = talks.next_caption(chat) else {
+                panic!("the caption follows");
+            };
+            assert_eq!(text, "The report");
+            assert!(ticket != file && talks.next_caption(chat).is_none());
+            // From here on the stored draft has to cover both outcomes of the text.
+            talks.talk(chat).kept.asked = None;
+            let kept = talks.keep_drafts(false).pop();
+            assert_eq!(kept.is_some(), !added.is_empty());
+            if let Some(Ask::KeepDraft { sending, .. }) = kept {
+                assert!(sending.is_some_and(|s| s.ticket == ticket && s.rest == rest));
+            }
+            talks.hear(Tell::Saved { chat, ticket });
+            assert_eq!(talks.talk(chat).draft(), rest);
+            assert!(!talks.talk(chat).saving());
+        }
+    }
+
+    #[test]
+    fn a_refused_file_keeps_its_caption_in_the_editor() {
+        let chat = FRIEND;
+        for why in [
+            FileProblem::Busy,
+            FileProblem::NotConnected,
+            FileProblem::Changed,
+            FileProblem::Read,
+        ] {
+            let mut talks = two_friends();
+            let ticket = send_with_caption(&mut talks, "The report");
+            talks.hear(Tell::FileRefused {
+                chat,
+                ticket: Ticket(ticket.0 + 9),
+                why,
+            });
+            assert!(talks.talk(chat).saving(), "another file was refused");
+            let change = talks.hear(Tell::FileRefused { chat, ticket, why });
+            assert!(change.caption.is_none() && talks.next_caption(chat).is_none());
+            assert_eq!(talks.talk(chat).draft(), "The report");
+            assert!(!talks.talk(chat).saving());
+            // Without the file, the same text can be sent alone.
+            talks.detach(chat);
+            assert!(
+                matches!(talks.submit(chat), Some(Ask::Send { text, .. }) if text == "The report")
+            );
+        }
+        // A second attempt with the same file still sends one caption, and the
+        // caption answers the text above the editor.
+        let mut talks = two_friends();
+        talks.hear(Tell::Page {
+            chat,
+            rows: vec![row(0, Delivery::Delivered)],
+            older: false,
+            more: false,
+        });
+        talks.answer_text(chat, RowId(0));
+        let ticket = send_with_caption(&mut talks, "The report");
+        let why = FileProblem::Busy;
+        talks.hear(Tell::FileRefused { chat, ticket, why });
+        let ticket = send_with_caption(&mut talks, "The report");
+        talks.hear(Tell::FileSent { chat, ticket });
+        assert_eq!(answered(talks.next_caption(chat)), Some(0));
+        assert!(talks.next_caption(chat).is_none());
+    }
+
+    #[test]
+    fn a_caption_is_not_sent_after_the_friendship_or_core_ended() {
+        let chat = FRIEND;
+        let ends: [fn(&mut Talks); 4] = [
+            |talks| {
+                talks.hear(Tell::Chats(vec![someone(FRIEND, Bond::Removed)]));
+            },
+            |talks| {
+                talks.hear(Tell::Chats(vec![someone(FRIEND, Bond::Blocked)]));
+            },
+            |talks| assert!(talks.manage(FRIEND, Block).is_some()),
+            Talks::lose_core,
+        ];
+        for end in ends {
+            let mut talks = two_friends();
+            let ticket = send_with_caption(&mut talks, "The report");
+            end(&mut talks);
+            // The window asks for a caption only when a file was offered.
+            let change = talks.hear(Tell::FileSent { chat, ticket });
+            assert!(change.caption.and_then(|c| talks.next_caption(c)).is_none());
+            assert_eq!(talks.talk(chat).draft(), "The report");
+            assert!(!talks.talk(chat).saving());
+        }
+        // A file without a caption releases nothing.
+        let mut talks = two_friends();
+        let ticket = send_with_caption(&mut talks, "  ");
+        assert!(!talks.talk(chat).saving());
+        talks.hear(Tell::FileSent { chat, ticket });
+        assert!(talks.next_caption(chat).is_none());
+    }
+
+    /// Ask the system instead of the parcel which files this process still has open.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_is_closed_once_its_selection_cannot_be_sent() {
+        use std::os::unix::fs::MetadataExt;
+        let path = std::env::temp_dir().join(format!("damson-open-{}", std::process::id()));
+        std::fs::write(&path, b"notes").unwrap();
+        let meta = path.metadata().unwrap();
+        let open = || {
+            let files = std::fs::read_dir("/dev/fd").unwrap().flatten();
+            // Opening an entry duplicates the descriptor, so this sees the file itself.
+            let file = |f: std::fs::DirEntry| std::fs::File::open(f.path())?.metadata();
+            let mut files = files.filter_map(|f| file(f).ok());
+            files.any(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()))
+        };
+        let staged = || {
+            let mut talks = two_friends();
+            let selection = talks.attach(FRIEND, &path).unwrap();
+            assert!(!open());
+            talks.measured(FRIEND, selection, crate::runtime::measure(&path));
+            assert!(open());
+            talks
+        };
+        let send = |talks: &mut Talks| match talks.submit_file(FRIEND) {
+            Some(Ask::SendFile { ticket, .. }) => ticket,
+            _ => panic!("not sent"),
+        };
+        let chat = FRIEND;
+
+        let mut talks = staged();
+        talks.detach(FRIEND);
+        assert!(!open(), "removed");
+
+        let mut talks = staged();
+        let newer = talks.attach(FRIEND, &path).unwrap();
+        assert!(!open(), "replaced");
+        talks.detach(FRIEND);
+        talks.measured(FRIEND, newer, crate::runtime::measure(&path));
+        assert!(!open(), "checked after its removal");
+
+        let mut talks = staged();
+        let ticket = send(&mut talks);
+        talks.hear(Tell::FileSent { chat, ticket });
+        assert!(!open(), "sent");
+
+        for (why, kept) in [
+            (FileProblem::Busy, true),
+            (FileProblem::NotConnected, true),
+            (FileProblem::Changed, false),
+            (FileProblem::Read, false),
+        ] {
+            let mut talks = staged();
+            let ticket = send(&mut talks);
+            talks.hear(Tell::FileRefused { chat, ticket, why });
+            assert_eq!(open(), kept, "{why:?}");
+            assert_eq!(talks.submit_file(FRIEND).is_some(), kept, "{why:?}");
+        }
+
+        for bond in [Bond::Removed, Bond::Blocked] {
+            let mut talks = staged();
+            talks.hear(Tell::Chats(vec![someone(FRIEND, bond)]));
+            assert!(!open(), "{bond:?}");
+        }
+
+        let mut talks = staged();
+        send(&mut talks);
+        talks.lose_core();
+        assert!(!open(), "worker lost while sending");
+
+        let mut talks = two_friends();
+        let selection = talks.attach(FRIEND, &path).unwrap();
+        talks.lose_core();
+        talks.measured(FRIEND, selection, crate::runtime::measure(&path));
+        assert!(!open(), "checked after the worker was lost");
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -3244,29 +4242,31 @@ mod tests {
     fn files_end_with_the_friendship_and_with_core() {
         for bond in [Bond::Removed, Bond::Blocked] {
             let mut talks = two_friends();
-            talks.attach(FRIEND, "/a/notes.txt".into());
-            talks.attach(OTHER, "/a/notes.txt".into());
-            talks.measured(OTHER, Path::new("/a/notes.txt"), Ok(1));
+            let path = Path::new("/a/notes.txt");
+            talks.attach(FRIEND, path);
+            let selection = talks.attach(OTHER, path).unwrap();
+            talks.measured(OTHER, selection, Ok(selected(1)));
             offer(&mut talks, FRIEND, 1);
             let chats = vec![someone(FRIEND, bond), someone(OTHER, Bond::Friend)];
             talks.hear(Tell::Chats(chats));
             let talk = talks.talk(FRIEND);
             assert!(talk.parcel.is_none() && talk.offer.is_none());
-            assert!(!talks.attach(FRIEND, "/a/notes.txt".into()));
+            assert!(talks.attach(FRIEND, path).is_none());
             assert!(talks.submit_file(OTHER).is_some());
             offer(&mut talks, OTHER, 2);
             talks.lose_core();
             let talk = talks.talk(OTHER);
             assert!(talk.offer.is_none());
             assert!(talk.parcel.as_ref().is_some_and(|p| !p.sending()));
+            assert!(talks.submit_file(OTHER).is_none());
         }
         // A pending removal prevents additional submissions.
         let mut talks = two_friends();
-        talks.attach(FRIEND, "/a/notes.txt".into());
-        talks.measured(FRIEND, Path::new("/a/notes.txt"), Ok(1));
+        let selection = talks.attach(FRIEND, Path::new("/a/notes.txt")).unwrap();
+        talks.measured(FRIEND, selection, Ok(selected(1)));
         assert!(talks.manage(FRIEND, Block).is_some());
         assert!(talks.submit_file(FRIEND).is_none());
-        assert!(!talks.attach(FRIEND, "/b.txt".into()));
+        assert!(talks.attach(FRIEND, Path::new("/b.txt")).is_none());
     }
 
     #[test]
@@ -3301,6 +4301,8 @@ mod tests {
             let row = |state| Row {
                 id: RowId(5),
                 at: None,
+                quote: None,
+                reactions: Default::default(),
                 body: Body::File {
                     mine: false,
                     name: FileName::new("notes.txt").unwrap(),
@@ -3334,7 +4336,13 @@ mod tests {
             playing: None,
             status: String::new(),
             verified: false,
+            muted: false,
+            favorite: false,
+            online_alert: false,
+            note: String::new(),
             typing: false,
+            plain: false,
+            face: 0,
             unread: 0,
             route: Route::Ready,
         };
@@ -3431,6 +4439,25 @@ mod tests {
     }
 
     #[test]
+    fn only_a_contact_without_a_running_attempt_can_be_dismissed() {
+        // An action number can equal the row ID of another contact.
+        let mut talks = online(&[
+            person(1, "Alpha", Resume::Failed(2)),
+            person(2, "Bravo", Resume::Lost),
+            person(3, "Lark", Resume::Trying),
+        ]);
+        assert!(talks.dismiss(1) == Some(Ask::DismissPairing(1)));
+        assert!(talks.dismiss(2) == Some(Ask::DismissPairing(2)));
+        assert!(talks.dismiss(3).is_none() && talks.dismiss(4).is_none());
+        assert!(talks.resume(1).is_some());
+        assert!(talks.dismiss(1).is_none());
+        // It needs no connection.
+        talks.hear(Tell::Connection(Connection::Offline));
+        assert!(talks.dismiss(1).is_none() && talks.dismiss(3).is_none());
+        assert!(talks.dismiss(2).is_some());
+    }
+
+    #[test]
     fn a_report_releases_only_the_retry_it_answers() {
         let people = [
             person(1, "Alpha", Resume::Failed(10)),
@@ -3499,7 +4526,7 @@ mod tests {
         assert!(talks.chats.is_empty() && talks.chat(FRIEND).is_none());
         assert!(talks.manage(FRIEND, Block).is_none());
         assert!(talks.compare(FRIEND).is_none());
-        assert!(!talks.attach(FRIEND, "/a/notes.txt".into()));
+        assert!(talks.attach(FRIEND, Path::new("/a/notes.txt")).is_none());
         assert!(!talks.can_call(FRIEND));
         // A chat with the same name does not complete the pending contact.
         assert!(talks.hear(Tell::Chats(vec![friend()])).invite);

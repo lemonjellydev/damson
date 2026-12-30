@@ -1,7 +1,8 @@
 //! A short per-call buffer. Device callbacks only try the lock. A blocked
 //! callback skips capture or plays silence. No I/O while holding this lock.
 use super::playback::Playback;
-use crate::link::{Ask, CallId, ChatId, Management, Voice};
+use super::speech::Speech;
+use crate::link::{Ask, CallId, ChatId, Management, Speaking, Voice};
 use damson_core::voice::{SAMPLES, Samples};
 use std::{
     collections::VecDeque,
@@ -51,6 +52,9 @@ struct Line {
     received: Playback,
     screen: Playback,
     sharing: bool,
+    // Blocks that were sent, and blocks of the friend without screen sound.
+    mine: Speech,
+    friend: Speech,
 }
 impl Line {
     fn new(call: CallId, chat: ChatId) -> Self {
@@ -75,6 +79,8 @@ impl Line {
             received: Playback::new(Instant::now()),
             screen: Playback::new(Instant::now()),
             sharing: false,
+            mine: Speech::default(),
+            friend: Speech::default(),
         }
     }
     fn stop_if_needed(&mut self, ask: &Ask) {
@@ -102,6 +108,7 @@ impl Line {
     fn release(&mut self) {
         self.press = None;
         self.sent.clear();
+        self.mine.stop();
         if let Some(next) = self.speech_id.checked_add(1) {
             self.speech_id = next;
         } else {
@@ -118,6 +125,7 @@ impl Line {
                 self.ended = true;
             }
             self.sent.clear();
+            self.mine.stop();
         }
         if self.voice.deaf || self.hold.deaf || self.ended {
             if let Some(next) = self.render_id.checked_add(1) {
@@ -127,6 +135,7 @@ impl Line {
             }
             self.received.clear();
             self.screen.clear();
+            self.friend.stop();
         }
     }
     fn current(&self) -> bool {
@@ -336,7 +345,21 @@ impl Port {
             }
             return None;
         }
-        take(&mut m.sent)
+        let data = take(&mut m.sent)?;
+        m.mine.hear(Instant::now(), data.as_slice());
+        Some(data)
+    }
+    /// Nobody speaks in a call that has ended or lost its connection.
+    pub(super) fn speaking(&self, id: CallId) -> Speaking {
+        let Ok(slot) = self.0.lock() else {
+            return Speaking::default();
+        };
+        let line = slot.line.as_ref().filter(|m| m.call == id && m.enabled());
+        let now = Instant::now();
+        line.map_or(Speaking::default(), |m| Speaking {
+            mine: m.mine.active(now),
+            friend: m.friend.active(now),
+        })
     }
     pub(super) fn sharing(&self, id: CallId) -> bool {
         self.0.lock().is_ok_and(|slot| {
@@ -358,7 +381,9 @@ impl Port {
     pub(super) fn incoming(&self, id: CallId, data: Samples) {
         let mut slot = self.0.lock().unwrap();
         if let Some(m) = slot.line.as_mut().filter(|m| m.call == id && m.enabled()) {
-            m.received.push(Instant::now(), data);
+            let now = Instant::now();
+            m.friend.hear(now, data.as_slice());
+            m.received.push(now, data);
         }
     }
 }
@@ -550,6 +575,42 @@ mod tests {
             let m = slot.line.as_mut().filter(|m| m.call == id && m.enabled())?;
             m.received.pull(Instant::now())
         }
+    }
+    #[test]
+    fn only_audible_voices_count_as_speaking() {
+        let loud = || -> Samples { Box::new([3000; SAMPLES]) };
+        let (p, _, _) = pair();
+        let talk = |p: &Port| {
+            for _ in 0..3 {
+                assert!(p.capture(ID, loud()));
+                assert!(p.outgoing(ID).is_some());
+                p.incoming(ID, loud());
+            }
+        };
+        let is = |mine, friend| Speaking { mine, friend };
+        assert_eq!(p.speaking(ID), is(false, false));
+        for _ in 0..3 {
+            p.screen_sound(ID, Some(loud()));
+        }
+        assert_eq!(p.speaking(ID), is(false, false), "a shared screen");
+        talk(&p);
+        assert_eq!(p.speaking(ID), is(true, true));
+        assert_eq!(p.speaking(CallId::Theirs(9)), is(false, false));
+        p.hold(ID, MUTE);
+        assert_eq!(p.speaking(ID), is(false, true));
+        set(&p, Voice::default());
+        talk(&p);
+        assert_eq!(p.speaking(ID), is(true, true));
+        p.hold(ID, DEAF);
+        assert_eq!(p.speaking(ID), is(false, false));
+        // Nothing from before comes back.
+        set(&p, Voice::default());
+        assert_eq!(p.speaking(ID), is(false, false));
+        talk(&p);
+        p.set_push_to_talk(true);
+        assert_eq!(p.speaking(ID), is(false, true), "the key isn't held");
+        p.stop_if_needed(&Ask::EndCall(ID));
+        assert_eq!(p.speaking(ID), is(false, false));
     }
     #[test]
     fn muted_calls_open_only_a_speaker() {

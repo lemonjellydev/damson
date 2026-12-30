@@ -40,14 +40,7 @@ const RELAY_SIZE: usize = SIZE + 2 * 32;
 /// Longest supported invitation in lowercase hexadecimal, without spaces.
 pub const MAX_CODE_BYTES: usize = RELAY_SIZE * 2;
 
-/// Single-line display names are labels, never identity checks.
-pub fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name.chars().count() <= 32
-        && damson_core::frame::valid_line(name)
-        && !name.contains(['\u{200c}', '\u{200d}'])
-}
+pub use damson_core::frame::valid_name;
 
 fn send_name(link: &mut Link, name: &str, until: Instant) -> io::Result<()> {
     if !valid_name(name) {
@@ -1100,6 +1093,8 @@ impl Session {
             files: Some(crate::files::Files::default()),
             calls: Some(crate::voice::Calls::new(role)),
             status: Default::default(),
+            details: Default::default(),
+            social: Default::default(),
             others: Default::default(),
         })
     }

@@ -6,6 +6,8 @@
 //! `Debug` to avoid exposing their contents through routine diagnostic output.
 
 pub use damson_core::file::FileName;
+pub use damson_core::social::{SMILEYS, Smileys};
+pub use damson_core::sqlite::Reactions;
 
 /// A live offer, scoped to this process. It cannot authorize another request.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -20,6 +22,7 @@ pub enum FileProblem {
     InvalidName,
     TooLarge,
     Read,
+    Changed,
     Folder,
     Full,
     PictureStorage,
@@ -42,6 +45,8 @@ pub enum Downloads {
 pub struct MediaSettings {
     pub downloads: Downloads,
     pub autoplay_gifs: bool,
+    /// Draw messages of nothing but typed smileys as pictures.
+    pub smileys: bool,
 }
 
 impl Default for MediaSettings {
@@ -49,6 +54,50 @@ impl Default for MediaSettings {
         Self {
             downloads: Downloads::Never,
             autoplay_gifs: true,
+            smileys: true,
+        }
+    }
+}
+
+/// How this computer reports news. Friends are never told about these choices.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Alerts {
+    /// Do Not Disturb. Unread counts and pending requests are kept.
+    pub quiet: bool,
+    pub banners: bool,
+    pub sounds: bool,
+    /// Include the text of a message in its banner.
+    pub previews: bool,
+}
+
+/// What friends can see. Their applications delete a picture that is withdrawn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Shares {
+    pub picture: bool,
+    pub status: bool,
+    pub typing: bool,
+    /// Off unless the user chooses it. Independent of `Delivery::Delivered`.
+    pub read: bool,
+}
+
+impl Default for Shares {
+    fn default() -> Self {
+        Self {
+            picture: true,
+            status: true,
+            typing: true,
+            read: false,
+        }
+    }
+}
+
+impl Default for Alerts {
+    fn default() -> Self {
+        Self {
+            quiet: false,
+            banners: true,
+            sounds: true,
+            previews: false,
         }
     }
 }
@@ -128,14 +177,14 @@ pub struct ChatId(pub u64);
 pub struct RowId(pub u64);
 
 /// Correlates a UI command with its asynchronous result.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct Ticket(pub u64);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct RequestId(pub u64);
 
 /// Distinguishes concurrent signaling and late events across successive calls.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum CallId {
     /// Outgoing call identified by the UI's submission ticket.
     Mine(Ticket),
@@ -178,6 +227,13 @@ pub struct Voice {
     pub muted: bool,
     /// Suppress both capture and playback.
     pub deaf: bool,
+}
+
+/// Who is speaking in a call, judged from the sound on this computer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Speaking {
+    pub mine: bool,
+    pub friend: bool,
 }
 
 /// Signaling phase, independent of OS device availability.
@@ -299,12 +355,22 @@ pub enum Layout {
     Shelf,
 }
 
+/// Order of the chat list. Favorites always come first.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Order {
+    #[default]
+    Newest,
+    Connected,
+    Name,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Appearance {
     pub dark: bool,
     pub layout: Layout,
     pub compact: bool,
     pub zoom: u16,
+    pub order: Order,
 }
 
 impl Appearance {
@@ -323,6 +389,7 @@ impl Default for Appearance {
             layout: Layout::List,
             compact: false,
             zoom: 100,
+            order: Order::Newest,
         }
     }
 }
@@ -364,11 +431,32 @@ pub enum Management {
     Block,
     /// Keep the conversation removed until a new invitation is accepted.
     Unblock,
+    /// Suppress alerts about this friend on this computer.
+    Mute(bool),
+    /// Keep the chat at the top of the list.
+    Favorite(bool),
+    /// Alert when this friend comes online.
+    OnlineAlert(bool),
+    /// Private note about this person. An empty string deletes it.
+    Note(String),
+}
+
+/// Characters of a private note.
+const MAX_NOTE: usize = 256;
+
+/// A note as it is saved: one paragraph with single spaces. None if it is too
+/// long or has control characters.
+pub fn note(text: &str) -> Option<String> {
+    let words: Vec<_> = text.split_whitespace().collect();
+    let note = words.join(" ");
+    let fits = note.chars().nth(MAX_NOTE).is_none() && !note.contains(char::is_control);
+    fits.then_some(note)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ManageProblem {
     NameNotValid,
+    NoteNotValid,
     NotAllowed,
     /// Installed, but persistence across a restart could not be confirmed.
     DurabilityUnknown,
@@ -388,7 +476,16 @@ pub struct Chat {
     /// Profile bio supplied by the connected friend.
     pub status: String,
     pub verified: bool,
+    pub muted: bool,
+    pub favorite: bool,
+    pub online_alert: bool,
+    /// Private note of this user. It never leaves this computer.
+    pub note: String,
     pub typing: bool,
+    /// Connected with a version that shows neither replies nor reactions.
+    pub plain: bool,
+    /// Number of the picture in the interface, which fills it in. Zero for none.
+    pub face: i32,
     pub unread: u32,
     pub route: Route,
 }
@@ -449,6 +546,28 @@ pub struct Row {
     /// Local persistence time in Unix seconds, or `None` if unrecorded. Row IDs determine order.
     pub at: Option<i64>,
     pub body: Body,
+    pub quote: Option<Quote>,
+    pub reactions: Reactions,
+}
+
+impl Row {
+    pub fn new(id: RowId, body: Body) -> Self {
+        Self {
+            id,
+            at: None,
+            body,
+            quote: None,
+            reactions: Reactions::default(),
+        }
+    }
+}
+
+/// The earlier text that a reply answers.
+#[derive(Clone, Eq, PartialEq)]
+pub struct Quote {
+    pub mine: bool,
+    /// Its row and beginning on one line, or `None` if it isn't stored here.
+    pub found: Option<(RowId, String)>,
 }
 
 /// Retain live transfer details when a history reload provides only the stored outcome.
@@ -564,6 +683,31 @@ pub struct Invitation {
     pub expires: i64,
 }
 
+/// Characters that most fonts draw with zero width: Default_Ignorable_Code_Point
+/// of Unicode, line and paragraph separators, and annotation characters.
+pub fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
 /// Warn about common display-name collisions. This comparison is advisory
 /// only. Identity and verification always use the authenticated public key.
 pub fn same_name(left: &str, right: &str) -> bool {
@@ -571,14 +715,11 @@ pub fn same_name(left: &str, right: &str) -> bool {
         let mut result = String::new();
         let mut space = false;
         for c in text.chars() {
-            // Some fonts render these formatting characters with zero width.
-            if matches!(c, '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' |
-                '\u{180b}'..='\u{180f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' |
-                '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
-            {
+            if invisible(c) {
                 continue;
             }
-            if c.is_whitespace() {
+            // The empty Braille pattern looks like a space.
+            if c.is_whitespace() || c == '\u{2800}' {
                 space = !result.is_empty();
                 continue;
             }
@@ -763,6 +904,8 @@ pub enum Ask {
     CloseClip(u64),
     /// Consume the action number for one incomplete introduction.
     ResumePairing(u64),
+    /// Forget one incomplete introduction by its row ID.
+    DismissPairing(u64),
     /// Create and open a profile. The trimmed name must contain 1 to 32
     /// characters and exclude control characters and direction overrides.
     CreateProfile(String),
@@ -776,6 +919,24 @@ pub enum Ask {
     SetMedia {
         ticket: Ticket,
         value: MediaSettings,
+    },
+    SetAlerts {
+        ticket: Ticket,
+        value: Alerts,
+    },
+    SetShares {
+        ticket: Ticket,
+        value: Shares,
+    },
+    /// Rename the open profile. The same rules as in `CreateProfile` apply.
+    SetName {
+        ticket: Ticket,
+        value: String,
+    },
+    /// Show the middle of this picture file to friends, or no picture.
+    SetPortrait {
+        ticket: Ticket,
+        file: Option<std::path::PathBuf>,
     },
     Preview {
         chat: ChatId,
@@ -814,7 +975,7 @@ pub enum Ask {
     /// Fetch the page preceding the oldest row already returned.
     Older(ChatId),
     /// Advance the local read position through the last row visible in the
-    /// focused conversation. This does not send a read receipt to the peer.
+    /// focused conversation. The friend learns of it only if `Shares::read` is on.
     Seen {
         chat: ChatId,
         through: RowId,
@@ -830,11 +991,24 @@ pub enum Ask {
         chat: ChatId,
         ticket: Ticket,
         text: String,
+        /// Row of the text that this one answers.
+        answers: Option<RowId>,
+    },
+    /// Add a smiley of this user under a text, or take it back.
+    React {
+        chat: ChatId,
+        row: RowId,
+        smiley: u32,
+    },
+    /// Repeat this while the user keeps typing. It ends by itself.
+    Typing {
+        chat: ChatId,
+        on: bool,
     },
     SendFile {
         chat: ChatId,
         ticket: Ticket,
-        path: std::path::PathBuf,
+        source: crate::runtime::Selection,
     },
     AnswerFile {
         chat: ChatId,
@@ -940,6 +1114,30 @@ pub enum Tell {
         ticket: Ticket,
         result: Result<(), ProfileProblem>,
     },
+    Alerts(Alerts),
+    AlertsSaved {
+        ticket: Ticket,
+        result: Result<(), ProfileProblem>,
+    },
+    Shares(Shares),
+    SharesSaved {
+        ticket: Ticket,
+        result: Result<(), ProfileProblem>,
+    },
+    NameSaved {
+        ticket: Ticket,
+        result: Result<String, ProfileProblem>,
+    },
+    /// The picture of a friend, or of this profile without a chat.
+    Portrait {
+        chat: Option<ChatId>,
+        picture: Option<std::sync::Arc<Picture>>,
+    },
+    /// `Portrait` with the new picture comes first.
+    PortraitSaved {
+        ticket: Ticket,
+        result: Result<(), FileProblem>,
+    },
     Preview {
         chat: ChatId,
         row: RowId,
@@ -959,8 +1157,9 @@ pub enum Tell {
         ticket: Ticket,
         result: Result<String, StatusProblem>,
     },
-    /// The profile reached its limit of retained identities, including unfinished pairings.
-    ContactLimit(usize),
+    /// The limit of retained identities, including unfinished pairings, once the
+    /// profile has reached it. `None` after a place became free.
+    ContactLimit(Option<usize>),
     /// Restore saved drafts between `Opened` and the first `Chats` event.
     Draft {
         chat: ChatId,
@@ -1010,6 +1209,15 @@ pub enum Tell {
     NotSearched {
         chat: ChatId,
         ticket: Ticket,
+        why: Problem,
+    },
+    /// The last text of this user that the friend reported as read.
+    ReadByFriend {
+        chat: ChatId,
+        row: Option<RowId>,
+    },
+    NotReacted {
+        chat: ChatId,
         why: Problem,
     },
     /// Insert or update a row in local display order.
@@ -1112,6 +1320,11 @@ pub enum Tell {
         mic: Device,
         speaker: Device,
     },
+    /// Somebody started or stopped speaking.
+    Speaking {
+        call: CallId,
+        now: Speaking,
+    },
     /// The session has stopped carrying voice. A device may still be closing.
     CallClosing(CallId),
     /// Final event emitted once per call attempt, including failed starts. Hangup and
@@ -1145,10 +1358,13 @@ mod tests {
             "alice\u{a0}a",
             "\u{115f}Alice\u{fe0f} A",
             "Al\u{34f}ice \u{180b} A\u{e0041}",
+            "Alice\u{2800}\u{17b4}A\u{fff9}",
+            "\u{1d173}Al\u{1bca0}ice A",
         ] {
             assert!(super::same_name(text, "Alice A"));
         }
         assert!(!super::same_name("Alice A", "Alice B"));
         assert!(!super::same_name("Alice A", "AliceA"));
+        assert!(super::same_name("\u{3164}\u{2800}", ""));
     }
 }

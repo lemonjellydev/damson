@@ -289,11 +289,12 @@ fn voice_uses_the_negotiated_format_in_both_directions() {
         Protocol::Routing,
         Protocol::Screen,
         Protocol::Timed,
+        Protocol::Social,
     ] {
         let (mut a, mut b) = sessions().unwrap();
         for session in [&mut a, &mut b] {
             let link = session.link.as_mut().unwrap();
-            assert!(link.protocol == Protocol::Timed);
+            assert!(link.protocol == Protocol::Social);
             link.protocol = version;
         }
         let (mine, theirs) = call(&mut a, &mut b);
@@ -301,7 +302,7 @@ fn voice_uses_the_negotiated_format_in_both_directions() {
         assert_eq!(listen(&mut b), V::Playback(theirs, sound(1)));
         assert!(b.voice(theirs, sound(2), deadline()).unwrap());
         assert_eq!(listen(&mut a), V::Playback(mine, sound(2)));
-        let wrong = if version == Protocol::Timed {
+        let wrong = if version >= Protocol::Timed {
             Voice::Audio {
                 sequence: 1,
                 samples: sound(3),
@@ -417,6 +418,7 @@ const RECEIPT_WAIT: Duration = Duration::from_secs(5);
 struct Messages {
     sent: Option<MessageKey>,
     received: Option<String>,
+    answers: Option<Key>,
     confirmed: bool,
 }
 
@@ -430,6 +432,15 @@ impl History for Messages {
     fn insert_incoming(&mut self, _: IncomingKey, text: &str) -> Result<Option<String>, ()> {
         assert!(self.received.replace(text.to_owned()).is_none());
         Ok(None)
+    }
+    fn insert_reply(
+        &mut self,
+        key: IncomingKey,
+        text: &str,
+        to: Key,
+    ) -> Result<Option<String>, ()> {
+        assert!(self.answers.replace(to).is_none());
+        self.insert_incoming(key, text)
     }
     fn save_confirmation(&mut self, key: MessageKey) -> Result<(), ()> {
         assert_eq!(self.sent, Some(key));
@@ -987,4 +998,165 @@ fn every_record_of_a_steady_stream_gets_its_own_time() -> io::Result<()> {
     );
     assert!(b.pending.reading.is_none());
     Ok(())
+}
+
+#[test]
+fn names_and_pictures_reach_only_a_friend_who_understands_them() {
+    use crate::{Event, ProfileEvent, digest, tls::Protocol};
+    use damson_core::details::{Details, Packet, PictureId};
+    let bytes: Vec<u8> = (0..40_000).map(|i| (i * 11) as u8).collect();
+    let picture = PictureId {
+        digest: digest(&bytes),
+        size: bytes.len() as u32,
+    };
+    let shown = Details {
+        name: "North".into(),
+        picture: Some(picture),
+    };
+    let store = &mut Messages::default();
+
+    let (mut a, mut b) = sessions().unwrap();
+    assert!(b.peer_details().is_none());
+    assert!(a.sync_details(&shown, deadline()).unwrap());
+    assert!(!a.sync_details(&shown, deadline()).unwrap(), "sent once");
+    let event = b.next_event(deadline(), store).unwrap();
+    assert_eq!(event, Event::Profile(ProfileEvent::Changed));
+    assert_eq!(b.peer_details(), Some(&shown));
+    // Nothing is transferred before this side asks for it.
+    assert!(!b.pump_pictures(None, deadline()).unwrap());
+    b.fetch_picture(PictureId { size: 1, ..picture });
+    assert!(
+        !b.pump_pictures(None, deadline()).unwrap(),
+        "not the offered one"
+    );
+    b.fetch_picture(picture);
+    let received = loop {
+        assert!(b.pump_pictures(None, deadline()).unwrap());
+        let event = a.next_event(deadline(), store).unwrap();
+        assert_eq!(event, Event::Profile(ProfileEvent::Pending));
+        assert!(a.pump_pictures(Some(&bytes), deadline()).unwrap());
+        match b.next_event(deadline(), store).unwrap() {
+            Event::Profile(ProfileEvent::Pending) => {}
+            event => break event,
+        }
+    };
+    let whole = Event::Profile(ProfileEvent::Picture(picture, bytes.clone()));
+    assert!(received == whole);
+
+    // A version without details gets none and may not send any.
+    let (mut a, mut b) = sessions().unwrap();
+    for session in [&mut a, &mut b] {
+        session.link.as_mut().unwrap().protocol = Protocol::Timed;
+    }
+    assert!(!a.supports_details() && !a.sync_details(&shown, deadline()).unwrap());
+    assert!(!a.pump_pictures(Some(&bytes), deadline()).unwrap());
+    let packet = Packet::Details(shown);
+    a.write(Frame::Details { id: 0, packet }, deadline())
+        .unwrap();
+    assert!(matches!(
+        b.next_event(deadline(), store),
+        Err(crate::ReceiveError::Closed(io::ErrorKind::InvalidData))
+    ));
+}
+
+#[test]
+fn replies_reactions_reading_and_typing_reach_only_a_friend_who_understands_them() {
+    use crate::{Event, ReceiveError, SocialEvent, tls::Protocol};
+    use damson_core::social::{Packet, Reference, Smileys};
+    let store = &mut Messages::default();
+    let reply = |id| Frame::Reply {
+        id,
+        to: Reference {
+            own: false,
+            message: 5,
+        },
+        text: "Yes".into(),
+    };
+
+    let (mut a, mut b) = sessions().unwrap();
+    let peer = b.pending.peer;
+    // What A calls the text of the other side is outgoing for B.
+    let written = MessageKey {
+        recipient: peer,
+        message: 5,
+    };
+    let queued = |session: &crate::Session| {
+        let key = MessageKey {
+            recipient: session.pending.peer,
+            message: 5,
+        };
+        session.text_frame(9, "Yes".into(), Some(Key::Outgoing(key)))
+    };
+    let frame = queued(&a);
+    assert!(matches!(&frame, Frame::Reply { to, .. } if to.own && to.message == 5));
+    a.write(reply(9), deadline()).unwrap();
+    let sender = peer;
+    let key = IncomingKey { sender, message: 9 };
+    let event = b.next_event(deadline(), store).unwrap();
+    assert_eq!(event, Event::Received { key, is_new: true });
+    assert!(store.answers == Some(Key::Outgoing(written)));
+    assert_eq!(
+        a.next_event(deadline(), store).unwrap(),
+        Event::IgnoredReceipt
+    );
+
+    let theirs = Key::Incoming(IncomingKey {
+        sender: a.pending.peer,
+        message: 5,
+    });
+    let smileys = Smileys(6);
+    assert!(a.send_reaction(theirs, smileys, deadline()).unwrap());
+    let other = a.send_reaction(theirs, Smileys(1), deadline());
+    assert!(!other.unwrap(), "one at a time");
+    let event = b.next_event(deadline(), store).unwrap();
+    let reaction = SocialEvent::Reaction(Key::Outgoing(written), smileys);
+    assert_eq!(event, Event::Social(reaction));
+    b.confirm_reaction(deadline()).unwrap();
+    b.confirm_reaction(deadline()).unwrap();
+    let event = a.next_event(deadline(), store).unwrap();
+    assert_eq!(
+        event,
+        Event::Social(SocialEvent::Confirmed(theirs, smileys))
+    );
+    assert!(a.send_reaction(theirs, Smileys(0), deadline()).unwrap());
+
+    assert!(a.sync_read(5, deadline()).unwrap());
+    assert!(!a.sync_read(5, deadline()).unwrap(), "sent once");
+    assert!(!a.sync_read(6, deadline()).unwrap(), "not within a second");
+    assert!(!a.sync_typing(false, deadline()).unwrap(), "nothing to end");
+    assert!(a.sync_typing(true, deadline()).unwrap());
+    b.next_event(deadline(), store).unwrap();
+    let event = b.next_event(deadline(), store).unwrap();
+    assert_eq!(event, Event::Social(SocialEvent::Read(written)));
+    assert!(!b.peer_typing());
+    let event = b.next_event(deadline(), store).unwrap();
+    assert_eq!(event, Event::Social(SocialEvent::Typing));
+    assert!(b.peer_typing());
+    // The text that was being typed ends it.
+    let id = 10;
+    let text = "Here".into();
+    let store = &mut Messages::default();
+    a.write(Frame::Message { id, text }, deadline()).unwrap();
+    b.next_event(deadline(), store).unwrap();
+    assert!(!b.peer_typing());
+
+    // An older version gets none of it and may not send any.
+    let packet = Packet::Typing(true);
+    for frame in [reply(9), Frame::Social { id: 0, packet }] {
+        let (mut a, mut b) = sessions().unwrap();
+        for session in [&mut a, &mut b] {
+            session.link.as_mut().unwrap().protocol = Protocol::Timed;
+        }
+        assert!(!a.supports_social());
+        let text = queued(&a);
+        assert!(matches!(text, Frame::Message { id: 9, text } if text == "Yes"));
+        assert!(!a.send_reaction(theirs, smileys, deadline()).unwrap());
+        assert!(!a.sync_read(5, deadline()).unwrap());
+        assert!(!a.sync_typing(true, deadline()).unwrap());
+        a.write(frame, deadline()).unwrap();
+        assert!(matches!(
+            b.next_event(deadline(), &mut Messages::default()),
+            Err(ReceiveError::Closed(io::ErrorKind::InvalidData))
+        ));
+    }
 }

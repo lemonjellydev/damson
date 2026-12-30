@@ -2,8 +2,8 @@
 // Both windows consume the same chat and call models.
 import "../fonts/Scada-Regular.ttf";
 import "../fonts/Scada-Bold.ttf";
-import { About, AgentChat, AgentRequest, Agents, Art, Bell, Call, CallItem, ChatItem, Clip, Frame, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, ShortcutItem, Shortcuts, Skin, Start, Talk, Tip, UnfinishedItem } from "shared.slint";
-import { Band, Field, GlyphButton, Label, MenuLayer, Portrait, ThinBar } from "parts.slint";
+import { About, AgentChat, AgentRequest, Agents, Art, Bell, Call, CallItem, ChatItem, Clip, Frame, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, ShortcutItem, Shortcuts, Skin, Smile, Smileys, Start, Talk, Tip, UnfinishedItem } from "shared.slint";
+import { Band, Field, Glyph, GlyphButton, Label, MenuLayer, Portrait, ThinBar } from "parts.slint";
 import { BellButton, BellLayer } from "bell.slint";
 import { EndButtons, IncomingCall, ScreenView, SoundButtons } from "call.slint";
 import { AgentPanel } from "agents.slint";
@@ -11,7 +11,7 @@ import { Pane } from "chat.slint";
 import { PersonLayer } from "person.slint";
 import { Parts, StartPage } from "pages.slint";
 
-export { About, AgentChat, AgentRequest, Agents, Art, Bell, Call, CallItem, ChatItem, Clip, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, ShortcutItem, Shortcuts, Skin, Start, Talk, Tip, UnfinishedItem }
+export { About, AgentChat, AgentRequest, Agents, Art, Bell, Call, CallItem, ChatItem, Clip, Hit, Invite, Line, Lookup, Menu, Mine, Options, Person, ProfileItem, Question, ShortcutItem, Shortcuts, Skin, Smile, Smileys, Start, Talk, Tip, UnfinishedItem }
 
 component Pick inherits Rectangle {
     in property <ChatItem> item;
@@ -19,14 +19,14 @@ component Pick inherits Rectangle {
     out property <bool> hover: area.has-hover;
     callback pick();
     accessible-role: list-item;
-    accessible-label: item.name + ", " + Skin.connection(item.bond, item.state) + (item.bond == "friend" && item.doing != "" ? ", " + item.doing : "") + (item.unread > 0 ? ", " + item.unread + " unread" : "");
+    accessible-label: item.name + ", " + Skin.connection(item.bond, item.state) + (item.bond == "friend" && item.doing != "" ? ", " + item.doing : "") + (item.unread > 0 ? ", " + item.unread + " unread" : "") + (item.favorite ? ", kept on top" : "") + (item.muted ? ", muted" : "");
     accessible-item-selected: root.selected;
     accessible-action-default => { root.pick(); }
     area := TouchArea {
         clicked => { root.pick(); }
         pointer-event(event) => {
             if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
-                Menu.show("friend", self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, Menu.friend(item.bond, item.state), "");
+                Menu.show-friend("friend", self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y, Menu.friend(item.bond, item.state, item.muted), item.favorite, item.online-alert);
                 Menu.about = item.id;
             }
         }
@@ -67,24 +67,27 @@ component Column inherits Rectangle {
                 item: root.chats[self.i];
                 selected: self.i == root.selected;
                 pick => { root.pick(row.item.id); }
+                private property <length> marks: (row.item.muted ? 20px : 0px) + (row.item.favorite ? 18px : 0px);
                 // Visually connect the selected row to the conversation pane.
                 Rectangle {
                     background: row.selected ? Skin.page : row.hover ? Skin.touch : transparent;
                 }
                 Portrait {
                     x: root.narrow ? 12px : 11px; y: 7px; width: 36px; height: 36px;
-                    initial: row.item.initial; state: row.item.state; unread: row.item.unread;
+                    initial: row.item.initial; face: row.item.face; state: row.item.state; unread: row.item.unread;
                 }
                 if !root.narrow: Label {
-                    x: 57px; y: row.item.doing == "" ? 15px : 8px; height: 19px; width: parent.width - 70px;
+                    x: 57px; y: row.item.doing == "" ? 15px : 8px; height: 19px; width: parent.width - 70px - row.marks;
                     text: row.item.name;
                     color: Skin.text;
                     font-size: 15px;
                     font-weight: 700;
                     overflow: elide;
                 }
+                if !root.narrow && row.item.favorite: Glyph { x: parent.width - (row.item.muted ? 46px : 27px); y: 19px; width: 11px; height: 11px; kind: "star"; ink: Skin.dim; }
+                if !root.narrow && row.item.muted: Glyph { x: parent.width - 29px; y: 18px; width: 14px; height: 14px; kind: "bell"; struck: true; strike: Skin.dim; ink: Skin.dim; }
                 if !root.narrow: Label {
-                    x: 57px; y: 26px; height: 14px; width: parent.width - 70px;
+                    x: 57px; y: 26px; height: 14px; width: parent.width - 70px - row.marks;
                     text: row.item.doing;
                     font-size: 11px;
                     color: Skin.tone(row.item.state);
@@ -119,7 +122,7 @@ component Me inherits Rectangle {
         accessible-label: Mine.name + ", " + Mine.standing;
         accessible-action-default => { self.clicked(); }
         Rectangle { border-radius: 4px; background: face.has-hover ? Skin.touch : transparent; }
-        Portrait { x: root.narrow ? round((parent.width - 36px) / 2px) * 1px : 8px; y: 4px; width: 36px; height: 36px; initial: Mine.initial; state: Mine.standing == "Online" ? "online" : "offline"; }
+        Portrait { x: root.narrow ? round((parent.width - 36px) / 2px) * 1px : 8px; y: 4px; width: 36px; height: 36px; initial: Mine.initial; face: Mine.face; state: Mine.standing == "Online" ? "online" : "offline"; }
         if !root.narrow: Label { x: 54px; y: 5px; height: 19px; width: parent.width - 57px; text: Mine.name; color: Skin.text; font-size: 15px; font-weight: 700; overflow: elide; }
         if !root.narrow: Label { x: 54px; y: 23px; height: 14px; text: Mine.standing; font-size: 11px; color: Skin.dim; }
     }
@@ -175,7 +178,7 @@ component CallStrip inherits Rectangle {
         accessible-action-default => { self.clicked(); }
         Rectangle { border-radius: 4px; background: visit.has-hover ? Skin.touch : transparent; }
     }
-    Portrait { x: root.narrow ? round((parent.width - 36px) / 2px) * 1px : 11px; y: 6px; width: 36px; height: 36px; initial: call.initial; state: call.state; }
+    Portrait { x: root.narrow ? round((parent.width - 36px) / 2px) * 1px : 11px; y: 6px; width: 36px; height: 36px; initial: call.initial; face: call.face; state: call.state; }
     if !root.narrow: Label { x: 57px; y: 7px; height: 19px; width: start.x - 61px; text: call.name; color: Skin.text; font-size: 15px; font-weight: 700; overflow: elide; }
     if !root.narrow: Label { x: 57px; y: 25px; height: 14px; width: start.x - 61px; text: call.brief; font-size: 11px; color: call.silent ? Skin.text : Skin.dim; overflow: elide; }
     start := SoundButtons {
@@ -242,8 +245,10 @@ component Shelf inherits Rectangle {
                 Portrait {
                     x: round((parent.width - cell.size) / 2px) * 1px; y: 12px;
                     width: cell.size; height: cell.size;
-                    initial: cell.item.initial; state: cell.item.state; unread: cell.item.unread;
+                    initial: cell.item.initial; face: cell.item.face; state: cell.item.state; unread: cell.item.unread;
                 }
+                if cell.item.favorite: Glyph { x: round((parent.width + cell.size) / 2px) * 1px + 5px; y: 13px; width: 11px; height: 11px; kind: "star"; ink: Skin.dim; }
+                if cell.item.muted: Glyph { x: round((parent.width + cell.size) / 2px) * 1px + 4px; y: 42px; width: 14px; height: 14px; kind: "bell"; struck: true; strike: Skin.dim; ink: Skin.dim; }
                 Label { x: 7px; y: 60px; width: parent.width - 14px; height: 17px; horizontal-alignment: center; text: cell.item.name; color: Skin.text; font-size: 13px; font-weight: 700; overflow: elide; }
                 Label { x: 7px; y: 76px; width: parent.width - 14px; height: 14px; horizontal-alignment: center; text: cell.item.brief; font-size: 11px; color: Skin.tone(cell.item.state); overflow: elide; }
             }
@@ -261,6 +266,8 @@ export component MainWindow inherits Window {
     in property <[ChatItem]> chats;
     // Index in the shared chat model, or -1 for no selection.
     in property <int> selected: -1;
+    // Unread messages and new files, without muted friends.
+    in property <int> unread;
     // Layout IDs are shared with the Rust window placement code.
     in property <int> layout: 1;
     in property <string> order;
@@ -308,7 +315,7 @@ export component MainWindow inherits Window {
     callback shut();
 
     // Include the profile name to distinguish running instances in the taskbar.
-    title: Mine.name == "" ? "Damson" : Mine.name + " - Damson";
+    title: (root.unread > 0 ? "(" + root.unread + ") " : "") + (Mine.name == "" ? "Damson" : Mine.name + " - Damson");
     no-frame: true;
     resize-border-width: 5 * Frame.unit;
     background: Skin.edge;

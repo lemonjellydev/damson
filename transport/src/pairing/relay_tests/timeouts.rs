@@ -19,6 +19,9 @@ impl History for Store {
     fn insert_incoming(&mut self, _: IncomingKey, _: &str) -> Result<Option<String>, ()> {
         Ok(self.previous.take())
     }
+    fn insert_reply(&mut self, _: IncomingKey, _: &str, _: Key) -> Result<Option<String>, ()> {
+        unreachable!()
+    }
     fn save_confirmation(&mut self, _: MessageKey) -> Result<(), ()> {
         Ok(())
     }

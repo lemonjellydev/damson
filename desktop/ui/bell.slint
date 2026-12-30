@@ -1,12 +1,14 @@
 // Notification bell and the list of friend requests behind it. The list only opens
 // requests. Accepting and declining stay on the request page beside its warnings,
 // because rows move when a request arrives or ends.
-import { Bell, ChatItem, Invite, Skin } from "shared.slint";
-import { Count, GlyphButton, Label, Portrait, ThinBar } from "parts.slint";
+import { Bell, ChatItem, Invite, Options, Skin } from "shared.slint";
+import { Count, GlyphButton, Label, Portrait, ThinBar, Tick } from "parts.slint";
 
 export component BellButton inherits GlyphButton {
     glyph: "bell";
-    label: "Notifications";
+    label: Options.quiet ? "Notifications, Do Not Disturb" : "Notifications";
+    struck: Options.quiet;
+    strike: Skin.dim;
     on: Bell.open;
     accessible-label: Invite.requests.length == 0 ? self.label : self.label + ", " + Invite.requests.length;
     clicked => {
@@ -42,7 +44,7 @@ component Row inherits Rectangle {
             reject
         }
     }
-    Portrait { x: 7px; y: 5px; width: 36px; height: 36px; plain: true; initial: person.initial; }
+    Portrait { x: 7px; y: 5px; width: 36px; height: 36px; plain: true; initial: person.initial; face: person.face; }
     Label { x: 53px; y: 6px; width: parent.width - 61px; height: 18px; text: person.name; font-weight: 700; overflow: elide; }
     Label { x: 53px; y: 24px; width: parent.width - 61px; height: 14px; text: person.doing; font-size: 11px; color: Skin.tone(person.state); overflow: elide; }
 }
@@ -61,17 +63,18 @@ export component BellLayer inherits Rectangle {
         card := Rectangle {
             // Stay clear of the title bar and the window edge in small windows.
             private property <length> room: Bell.up ? Bell.y - 34px : root.height - Bell.y - 6px;
-            width: min(234px, root.width - 12px); height: min(self.room, rows.preferred-height);
+            width: min(234px, root.width - 12px); height: min(self.room, rows.preferred-height + 37px);
             x: max(6px, min(Bell.x, root.width - 6px) - self.width); y: Bell.up ? Bell.y - self.height : Bell.y;
             background: Skin.field;
             border-width: 1px;
             border-color: Skin.dim;
             border-radius: 5px;
             accessible-role: list;
-            accessible-label: "Friend requests";
+            accessible-label: "Notifications";
             // Consume clicks between the rows.
             TouchArea { }
             flick := Flickable {
+                y: 0px; height: parent.height - 37px;
                 interactive: false;
                 content-height: rows.preferred-height;
                 rows := VerticalLayout {
@@ -80,7 +83,10 @@ export component BellLayer inherits Rectangle {
                     for person in Invite.requests: Row { person: person; }
                 }
             }
-            ThinBar { x: parent.width - 9px; y: 3px; height: parent.height - 6px; content: rows.preferred-height; view: parent.height; offset: -flick.content-y; scroll-to(to) => { flick.content-y = -to; } }
+            ThinBar { x: parent.width - 9px; y: 3px; height: flick.height - 6px; content: rows.preferred-height; view: flick.height; offset: -flick.content-y; scroll-to(to) => { flick.content-y = -to; } }
+            // Stays in place below a long list.
+            Rectangle { x: 1px; y: flick.height; width: parent.width - 2px; height: 1px; background: Skin.line; }
+            Tick { x: 12px; y: flick.height + 9px; label: "Do Not Disturb"; on: Options.quiet; clicked => { Options.alerts("quiet", !Options.quiet); } }
         }
     }
 }

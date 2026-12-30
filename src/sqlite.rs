@@ -8,7 +8,8 @@
 //! damage, but cannot detect removal of both records or a database rollback.
 //! The first draft upgrades schema 3 to 4. The first file upgrades either to 5.
 //! Schema 6 adds the outbox. The first retained picture requires schema 7,
-//! including the outbox tables even if no text has been queued.
+//! including the outbox tables even if no text has been queued. The first
+//! reply, reaction or read mark requires schema 8.
 //! SQLite may still checkpoint the write-ahead log when the connection closes.
 
 #[cfg(feature = "encrypted-history")]
@@ -20,7 +21,11 @@ mod outbox;
 #[cfg(feature = "encrypted-history")]
 mod protection;
 #[cfg(feature = "encrypted-history")]
+mod social;
+#[cfg(feature = "encrypted-history")]
 pub use protection::EncryptedRecords;
+#[cfg(feature = "encrypted-history")]
+pub use social::Reactions;
 
 use crate::history::{Content, Entry, History, Key, PAGE_SIZE, Page, Unreadable};
 use crate::{IncomingKey, MessageKey, PeerId, validate};
@@ -124,7 +129,9 @@ const RETAINED_SCHEMA: i64 = 7;
 #[cfg(feature = "encrypted-history")]
 const OUTBOX_SCHEMA: i64 = 6;
 #[cfg(feature = "encrypted-history")]
-const LATEST_SCHEMA: i64 = RETAINED_SCHEMA;
+const SOCIAL_SCHEMA: i64 = 8;
+#[cfg(feature = "encrypted-history")]
+const LATEST_SCHEMA: i64 = SOCIAL_SCHEMA;
 #[cfg(not(feature = "encrypted-history"))]
 const LATEST_SCHEMA: i64 = FILE_SCHEMA;
 // Keep older records readable even if the limit on new transfers is lowered.
@@ -138,7 +145,7 @@ fn schema(db: &Connection) -> Result<i64, Error> {
 fn drafts_ready(db: &Connection) -> Result<bool, Error> {
     match schema(db)? {
         #[cfg(feature = "encrypted-history")]
-        OUTBOX_SCHEMA | RETAINED_SCHEMA => Ok(true),
+        OUTBOX_SCHEMA | RETAINED_SCHEMA | SOCIAL_SCHEMA => Ok(true),
         DRAFT_SCHEMA | FILE_SCHEMA => Ok(true),
         3 => {
             let exists: bool = db.query_one(
@@ -275,15 +282,20 @@ impl<P: RecordProtection> SqliteHistory<P> {
             drafts_ready(&db)?;
             #[cfg(feature = "encrypted-history")]
             {
-                let tables: i64 = db.query_one(
-                    "SELECT count(*) FROM sqlite_schema
-                     WHERE name COLLATE NOCASE IN ('outboxes', 'outbox_tags') AND type='table'",
-                    [],
-                    |row| row.get(0),
-                )?;
-                let expected = if schema(&db)? >= OUTBOX_SCHEMA { 2 } else { 0 };
-                if tables != expected {
-                    return Err(Error::InvalidStore);
+                for (first, tables) in [
+                    (OUTBOX_SCHEMA, ["outboxes", "outbox_tags"]),
+                    (SOCIAL_SCHEMA, ["reactions", "social"]),
+                ] {
+                    let found: i64 = db.query_one(
+                        "SELECT count(*) FROM sqlite_schema
+                         WHERE name COLLATE NOCASE IN (?1, ?2) AND type='table'",
+                        tables,
+                        |row| row.get(0),
+                    )?;
+                    let expected = if schema(&db)? >= first { 2 } else { 0 };
+                    if found != expected {
+                        return Err(Error::InvalidStore);
+                    }
                 }
             }
         } else {
@@ -348,7 +360,12 @@ impl<P: RecordProtection> SqliteHistory<P> {
         Ok(Self { db, protection })
     }
 
-    fn insert(&mut self, key: Key, text: &str) -> Result<Option<String>, Error> {
+    fn insert(
+        &mut self,
+        key: Key,
+        text: &str,
+        answers: Option<Key>,
+    ) -> Result<Option<String>, Error> {
         validate::<()>(text).map_err(|_| Error::InvalidText)?;
         if text.len() > MAX_STORED_TEXT {
             return Err(Error::InvalidText);
@@ -356,6 +373,7 @@ impl<P: RecordProtection> SqliteHistory<P> {
         let prior = self.insert_entry(Entry {
             key,
             content: Content::Text(text.to_owned()),
+            answers,
             confirmation: None,
         })?;
         match prior {
@@ -383,6 +401,15 @@ impl<P: RecordProtection> SqliteHistory<P> {
         if let Some((_, previous)) = lookup(&tx, protection, key)? {
             tx.commit()?;
             return Ok(Some(previous.content));
+        }
+        if let Some(answers) = entry.answers {
+            if answers.peer() != key.peer() || answers == key {
+                return Err(Error::InvalidEntry);
+            }
+            #[cfg(not(feature = "encrypted-history"))]
+            return Err(Error::Unavailable);
+            #[cfg(feature = "encrypted-history")]
+            social::ensure_tables(&tx)?;
         }
         let file = matches!(entry.content, Content::File(_));
         if file {
@@ -469,7 +496,11 @@ fn decode(
         ProtectionError::Unavailable => Error::Unavailable,
     })?;
     let valid = match &entry.content {
-        Content::Text(text) => text.len() <= MAX_STORED_TEXT && !text.trim().is_empty(),
+        Content::Text(text) => {
+            text.len() <= MAX_STORED_TEXT
+                && !text.trim().is_empty()
+                && (entry.answers.is_none() || schema(db)? > RETAINED_SCHEMA)
+        }
         Content::File(file) => {
             let minimum = match file.status {
                 crate::history::FileStatus::Retained { .. } => RETAINED_SCHEMA,
@@ -477,6 +508,7 @@ fn decode(
             };
             file.size <= MAX_STORED_FILE
                 && entry.confirmation.is_none()
+                && entry.answers.is_none()
                 && (minimum..=LATEST_SCHEMA).contains(&schema(db)?)
         }
     };
@@ -523,11 +555,20 @@ impl<P: RecordProtection> History for SqliteHistory<P> {
     type Cursor = Cursor;
 
     fn insert_outgoing(&mut self, key: MessageKey, text: &str) -> Result<bool, Error> {
-        Ok(self.insert(Key::Outgoing(key), text)?.is_none())
+        Ok(self.insert(Key::Outgoing(key), text, None)?.is_none())
     }
 
     fn insert_incoming(&mut self, key: IncomingKey, text: &str) -> Result<Option<String>, Error> {
-        self.insert(Key::Incoming(key), text)
+        self.insert(Key::Incoming(key), text, None)
+    }
+
+    fn insert_reply(
+        &mut self,
+        key: IncomingKey,
+        text: &str,
+        answers: Key,
+    ) -> Result<Option<String>, Error> {
+        self.insert(Key::Incoming(key), text, Some(answers))
     }
 
     fn save_confirmation(&mut self, key: MessageKey) -> Result<(), Error> {

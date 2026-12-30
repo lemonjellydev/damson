@@ -13,10 +13,13 @@ use super::{Output, Worker, profile::Store, vault::random};
 use crate::link::*;
 use damson_core::{IncomingKey, MessageKey, PeerId, history::Key};
 use damson_transport::{FileConfirmationError, FileEvent, FileId, Session};
+pub(super) use io::contents;
+#[cfg(test)]
 pub(crate) use io::measure;
 use io::{ReadEvent, Reader, WriteEvent, Writer};
+pub(crate) use io::{Selection, attachment};
 use reports::Reports;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
@@ -61,16 +64,13 @@ struct Receipt {
 
 impl Receipt {
     fn row(&self) -> Row {
-        Row {
-            id: self.id,
-            at: None,
-            body: Body::File {
-                name: self.name.clone(),
-                size: self.size,
-                mine: matches!(self.key, Key::Outgoing(_)),
-                state: self.state.clone(),
-            },
-        }
+        let body = Body::File {
+            name: self.name.clone(),
+            size: self.size,
+            mine: matches!(self.key, Key::Outgoing(_)),
+            state: self.state.clone(),
+        };
+        Row::new(self.id, body)
     }
     fn show(&mut self, c: &Context, state: FileState) {
         self.state = state;
@@ -329,7 +329,7 @@ impl Transfers {
                 matches!(u.receipt.state, FileState::Transferring(_)) && u.source.is_some()
             })
     }
-    fn select(&mut self, c: &Context, ticket: Ticket, path: PathBuf) {
+    fn select(&mut self, c: &Context, ticket: Ticket, source: Selection) {
         self.sent_offers.retain(|t| t.elapsed() < OFFER_INTERVAL);
         let why = if c.session.is_none() {
             FileProblem::NotConnected
@@ -340,7 +340,7 @@ impl Transfers {
         {
             FileProblem::Busy
         } else {
-            match Reader::open(c.root.to_owned(), path) {
+            match Reader::open(c.root.to_owned(), source) {
                 Ok(reader) => {
                     self.selecting = Some((ticket, reader));
                     return;
@@ -378,14 +378,15 @@ impl Transfers {
                 return Ok(());
             }
         };
+        let Ok(file) = c.session()?.offer_file(name, size, until()) else {
+            receipt.stop(c, Some(FileProblem::NotConnected));
+            c.refused(ticket, FileProblem::NotConnected);
+            return Err(());
+        };
         c.out.emit(Tell::FileSent {
             chat: c.chat,
             ticket,
         });
-        let Ok(file) = c.session()?.offer_file(name, size, until()) else {
-            receipt.stop(c, Some(FileProblem::NotConnected));
-            return Err(());
-        };
         self.awaiting_reply = true;
         self.upload = Some(Upload {
             file,
@@ -867,9 +868,9 @@ impl Worker<'_> {
         }
     }
 
-    pub(super) fn select_file(&mut self, chat: ChatId, ticket: Ticket, path: PathBuf) {
+    pub(super) fn select_file(&mut self, chat: ChatId, ticket: Ticket, source: Selection) {
         self.file_action(chat, |f, c| {
-            f.select(c, ticket, path);
+            f.select(c, ticket, source);
             Ok(())
         });
     }

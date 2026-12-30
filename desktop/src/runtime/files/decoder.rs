@@ -95,6 +95,19 @@ pub(in crate::runtime) fn decode(kind: Kind, data: &[u8]) -> Result<Picture, Fil
     }
 }
 
+/// A chosen file as a profile picture for friends.
+pub(in crate::runtime) fn portrait(data: &[u8]) -> Result<Vec<u8>, FileProblem> {
+    #[cfg(target_os = "macos")]
+    return mac::portrait(data).map_err(mac::problem);
+    #[cfg(target_os = "windows")]
+    return windows::portrait(data).map_err(|_| FileProblem::Preview);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = data;
+        Err(FileProblem::Preview)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -11,6 +11,8 @@ use audio::Port;
 mod delivery;
 mod drafts;
 mod files;
+pub(crate) use files::Selection;
+#[cfg(test)]
 pub(crate) use files::measure;
 #[cfg(not(windows))]
 mod keychain;
@@ -32,11 +34,14 @@ pub(crate) fn downloads() -> Option<std::path::PathBuf> {
     Some(home.join("Downloads"))
 }
 mod network;
+mod portraits;
 mod profile;
 mod recovery;
 mod registry;
 pub(crate) mod routing;
 mod search;
+mod social;
+mod speech;
 mod vault;
 
 use crate::link::*;
@@ -91,6 +96,13 @@ fn profile_root() -> Option<std::path::PathBuf> {
     return std::env::home_dir().map(|dir| dir.join("Library/Application Support/Damson"));
     #[cfg(not(any(windows, target_os = "macos")))]
     None
+}
+
+/// Check the private directory before the window offers to send a caption
+/// or file. The worker repeats this with the active profile's actual root.
+pub(crate) fn attachment(path: &Path) -> Result<Selection, crate::link::FileProblem> {
+    let root = profile_root().ok_or(crate::link::FileProblem::Read)?;
+    files::attachment(&root, path)
 }
 
 pub fn start(wake: impl Fn() + Send + 'static, links: Option<routing::Links>) -> Handle {
@@ -173,6 +185,8 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output, links: Option<routi
     out.emit(Tell::Status(opened.status().to_owned()));
     out.emit(Tell::Keys(opened.keys().to_vec()));
     out.emit(Tell::Media(opened.media_settings()));
+    out.emit(Tell::Alerts(opened.alerts()));
+    out.emit(Tell::Shares(opened.shares()));
     let mut worker = Worker::new(opened, &catalog.root, out);
     worker.routes = links.map(routing::Routes::new);
     if worker.routes.is_none() {
@@ -213,6 +227,7 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output, links: Option<routi
                 }
                 worker.finish_drafts();
                 worker.finish_files();
+                worker.finish_portraits();
                 if worker.registry.take().is_some()
                     && let Some(routes) = worker.routes.take()
                 {
@@ -233,12 +248,16 @@ fn run(root: Option<&Path>, rx: Receiver<Ask>, out: &Output, links: Option<routi
         // A voice block that is ready goes out ahead of the next file chunk.
         let talking = worker.pump_audio();
         let disk = worker.poll_files();
+        let drawing = worker.poll_portraits();
         delay = worker.poll().min(worker.expire_access());
         if worker.clips.poll(out) {
             delay = delay.min(Duration::from_millis(8));
         }
         if talking || disk {
             delay = delay.min(Duration::from_millis(2));
+        }
+        if drawing {
+            delay = delay.min(Duration::from_millis(16));
         }
         if worker.advance_search() {
             delay = Duration::ZERO;
@@ -283,6 +302,7 @@ struct Talk {
     failed_receive: Option<ReceiveFailure>,
     reconnecting: bool,
     route: Route,
+    exchange: social::Exchange,
 }
 impl Talk {
     fn viewed(&mut self) {
@@ -339,6 +359,7 @@ impl Talk {
             failed_receive: None,
             reconnecting: false,
             route: Route::Ready,
+            exchange: Default::default(),
         }
     }
 }
@@ -348,6 +369,7 @@ impl Talk {
 const REPAIR_BUDGET: Duration = Duration::from_millis(100);
 
 struct Worker<'a> {
+    portraits: portraits::Portraits,
     clips: files::decoder::Clips,
     commits: approval::Commitments,
     routes: Option<routing::Routes>,
@@ -371,7 +393,9 @@ struct Worker<'a> {
 
 impl<'a> Worker<'a> {
     fn new(profile: Opened, root: &'a Path, out: &'a Output) -> Self {
+        let portraits = portraits::Portraits::open(&profile, root.to_owned(), portraits::HELPER);
         let mut worker = Self {
+            portraits,
             clips: Default::default(),
             access: Default::default(),
             profile,
@@ -418,8 +442,9 @@ impl<'a> Worker<'a> {
     }
 
     fn report_contact_limit(&self) {
-        if self.profile.friends().len() == profile::MAX_FRIENDS {
-            self.out.emit(Tell::ContactLimit(profile::MAX_FRIENDS));
+        if profile::contacts(self.profile.friends()) == profile::MAX_FRIENDS {
+            self.out
+                .emit(Tell::ContactLimit(Some(profile::MAX_FRIENDS)));
         }
     }
 
@@ -428,6 +453,7 @@ impl<'a> Worker<'a> {
         for (i, f) in self.profile.friends().iter().enumerate() {
             let Some(bond) = f.bond else { continue };
             let t = &self.talks[i];
+            let session = t.session.as_ref().filter(|_| bond == Bond::Friend);
             let presence = if bond != Bond::Friend {
                 Presence::Offline
             } else if t.session.is_some() {
@@ -444,17 +470,18 @@ impl<'a> Worker<'a> {
                 bond,
                 presence,
                 playing: None,
-                status: if bond == Bond::Friend {
-                    t.session
-                        .as_ref()
-                        .map(Session::peer_status)
-                        .unwrap_or_default()
-                        .to_owned()
-                } else {
-                    String::new()
-                },
+                status: session
+                    .map(Session::peer_status)
+                    .unwrap_or_default()
+                    .to_owned(),
                 verified: f.verified,
-                typing: false,
+                muted: f.muted,
+                favorite: f.favorite,
+                online_alert: f.online_alert,
+                note: f.note.clone(),
+                typing: session.is_some_and(Session::peer_typing),
+                plain: session.is_some_and(|s| !s.supports_social()),
+                face: 0,
                 unread: t.unread.len() as u32,
                 route: if bond == Bond::Friend {
                     t.route
@@ -476,6 +503,8 @@ impl<'a> Worker<'a> {
             | Ask::Search { chat: id, .. }
             | Ask::KeepDraft { chat: id, .. }
             | Ask::Send { chat: id, .. }
+            | Ask::React { chat: id, .. }
+            | Ask::Typing { chat: id, .. }
             | Ask::SendFile { chat: id, .. }
             | Ask::StopFile { chat: id, .. }
             | Ask::AnswerFile { chat: id, .. }
@@ -556,6 +585,7 @@ impl<'a> Worker<'a> {
                     .is_some_and(|f| !f.can_connect())
                 {
                     self.disconnect(chat.0 as usize);
+                    self.forget_portrait(chat);
                     self.retire_queue(chat, result.is_ok());
                     if result.is_ok()
                         && let Some(previous) = previous
@@ -576,7 +606,11 @@ impl<'a> Worker<'a> {
                 });
             }
             Ask::Search { chat, ticket, text } => self.start_search(chat, ticket, text),
-            Ask::SendFile { chat, ticket, path } => self.select_file(chat, ticket, path),
+            Ask::SendFile {
+                chat,
+                ticket,
+                source,
+            } => self.select_file(chat, ticket, source),
             Ask::AnswerFile {
                 chat,
                 offer,
@@ -591,6 +625,19 @@ impl<'a> Worker<'a> {
                 let result = self.profile.set_media(value);
                 self.out.emit(Tell::MediaSaved { ticket, result });
             }
+            Ask::SetAlerts { ticket, value } => {
+                let result = self.profile.set_alerts(value);
+                self.out.emit(Tell::AlertsSaved { ticket, result });
+            }
+            Ask::SetShares { ticket, value } => {
+                let result = self.profile.set_shares(value);
+                self.out.emit(Tell::SharesSaved { ticket, result });
+            }
+            Ask::SetName { ticket, value } => {
+                let result = self.profile.set_name(&value);
+                self.out.emit(Tell::NameSaved { ticket, result });
+            }
+            Ask::SetPortrait { ticket, file } => self.choose_portrait(ticket, file),
             Ask::PlayClip {
                 chat,
                 row,
@@ -617,6 +664,7 @@ impl<'a> Worker<'a> {
             }
             Ask::RefreshRelays => self.refresh_relays(true),
             Ask::ResumePairing(action) => self.resume_pairing(action),
+            Ask::DismissPairing(row) => self.dismiss_pairing(row),
             Ask::GoOnline | Ask::GoOffline => {
                 self.online = ask == Ask::GoOnline;
                 if !self.online {
@@ -672,10 +720,14 @@ impl<'a> Worker<'a> {
             Ask::Seen { chat, through } => {
                 let talk = &mut self.talks[chat.0 as usize];
                 talk.viewed();
-                let items = &mut talk.unread;
-                let before = items.len();
-                items.retain(|row| *row > through);
-                if items.len() != before {
+                let items = std::mem::take(&mut talk.unread);
+                let (unread, mut read): (VecDeque<_>, VecDeque<_>) =
+                    items.into_iter().partition(|row| *row > through);
+                talk.unread = unread;
+                if !read.is_empty() {
+                    let read = read.make_contiguous();
+                    read.sort_unstable_by(|a, b| b.cmp(a));
+                    self.note_read(chat, read);
                     self.chats();
                 }
             }
@@ -685,7 +737,14 @@ impl<'a> Worker<'a> {
                 text,
                 sending,
             } => self.keep_draft(chat, ticket, text, sending),
-            Ask::Send { chat, ticket, text } => self.send(chat, ticket, text),
+            Ask::Send {
+                chat,
+                ticket,
+                text,
+                answers,
+            } => self.send(chat, ticket, text, answers),
+            Ask::React { chat, row, smiley } => self.react(chat, row, smiley),
+            Ask::Typing { chat, on } => self.typing(chat, on),
             Ask::Call { chat, ticket } => self.call(chat, ticket),
             Ask::AnswerCall(id) => self.answer_call(id),
             Ask::SetVoice { call, voice } => self.set_voice(call, voice),
@@ -765,14 +824,9 @@ impl<'a> Worker<'a> {
                 } else {
                     self.receive(i)
                 };
-                // Status belongs only to a currently authorized session.
+                // The profile belongs only to a currently authorized session.
                 // Keep it independent of the text and file queues.
-                if self.profile.friend(ChatId(i as u64)).bond == Some(Bond::Friend)
-                    && let Some(session) = &mut self.talks[i].session
-                    && session
-                        .sync_status(self.profile.status(), deadline())
-                        .is_err()
-                {
+                if self.show_profile(i).is_err() || self.exchange(i).is_err() {
                     self.disconnect(i);
                     return Duration::ZERO;
                 }

@@ -59,11 +59,8 @@ impl Search {
             if self.rows.len() == MAX_MATCHES {
                 return Some(true);
             }
-            self.rows.push(Row {
-                id: RowId(pos),
-                at: None,
-                body: delivery::body(entry, talk),
-            });
+            let body = delivery::body(entry, talk);
+            self.rows.push(Row::new(RowId(pos), body));
         }
         self.before = page.older;
         self.before.is_none().then_some(false)
@@ -124,6 +121,7 @@ mod tests {
                 message: 4,
             }),
             content: damson_core::history::Content::Text("Visible".into()),
+            answers: None,
             confirmation: None,
         };
         for (text, count) in [("visible", 1), ("absent", 0)] {

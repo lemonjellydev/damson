@@ -11,6 +11,8 @@ mod container;
 #[cfg(all(target_os = "macos", test))]
 mod nv12;
 #[cfg(target_os = "macos")]
+mod portrait;
+#[cfg(target_os = "macos")]
 mod preflight;
 #[cfg(target_os = "macos")]
 mod samples;
@@ -69,8 +71,9 @@ fn main() {
             // Isolate poster requests from paused playback sessions.
             damson_preview_service(play, 5, 2)
         } else {
-            // One automatic receipt, one stored preview and one watched screen.
-            damson_preview_service(preview, 5, 3)
+            // One automatic receipt, one stored preview, one watched screen and
+            // one profile picture.
+            damson_preview_service(preview, 5, 4)
         }
     }
 }

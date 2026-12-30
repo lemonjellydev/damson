@@ -9,6 +9,7 @@ use damson_core::file::{CHUNK_BYTES, MAX_FILE_BYTES, WINDOW_BYTES};
 use std::fs::{File, Metadata};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
 
@@ -27,12 +28,12 @@ pub(super) struct Reader {
 }
 
 impl Reader {
-    pub fn open(root: PathBuf, path: PathBuf) -> Result<Self, FileProblem> {
+    pub fn open(root: PathBuf, selection: Selection) -> Result<Self, FileProblem> {
         let (go, start) = mpsc::sync_channel(1);
         let (tx, events) = mpsc::sync_channel(PIECES);
         thread::Builder::new()
             .spawn(move || {
-                if let Err(why) = read_file(&root, &path, &tx, start) {
+                if let Err(why) = read_file(&root, &selection, &tx, start) {
                     let _ = tx.send(ReadEvent::Failed(why));
                 }
             })
@@ -47,18 +48,86 @@ impl Reader {
     }
 }
 
-/// The window may show a size before sending. Never follow a final link
-/// or access a redirected Windows path just to display a preview.
-pub(crate) fn measure(path: &Path) -> Result<u64, FileProblem> {
+/// A selection pins one file until it is discarded or handed to the reader.
+/// Clones share a handle, never a read position used by a transfer.
+#[derive(Clone)]
+pub(crate) struct Selection(Arc<Selected>);
+
+struct Selected {
+    path: PathBuf,
+    file: File,
+    size: u64,
+    modified: std::time::SystemTime,
+}
+
+impl PartialEq for Selection {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for Selection {}
+
+impl Selection {
+    pub(crate) fn path(&self) -> &Path {
+        &self.0.path
+    }
+
+    pub(crate) fn size(&self) -> u64 {
+        self.0.size
+    }
+
+    fn unchanged(&self, meta: &Metadata) -> bool {
+        meta.len() == self.size() && meta.modified().ok() == Some(self.0.modified)
+    }
+}
+
+pub(crate) fn attachment(root: &Path, path: &Path) -> Result<Selection, FileProblem> {
     let parent = path.parent().ok_or(FileProblem::NotAFile)?;
     if !local_path(parent) {
         return Err(FileProblem::Elsewhere);
     }
-    let size = source_info(path)?.len();
+    let folder = ordinary_folder(root, parent).ok_or(FileProblem::NotAFile)?;
+    let leaf = path.file_name().ok_or(FileProblem::InvalidName)?;
+    let mut selected = select(&folder.join(leaf))?;
+    selected.path = path.to_owned();
+    Ok(Selection(Arc::new(selected)))
+}
+
+/// The content of a small file, unless it changes in the meantime.
+pub(crate) fn contents(selection: &Selection, limit: usize) -> Result<Vec<u8>, FileProblem> {
+    if selection.size() > limit as u64 {
+        return Err(FileProblem::TooLarge);
+    }
+    let file = &selection.0.file;
+    let mut data = Vec::with_capacity(selection.size() as usize);
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| FileProblem::Read)?;
+    let same = file.metadata().is_ok_and(|m| selection.unchanged(&m));
+    if !same || data.len() as u64 != selection.size() {
+        return Err(FileProblem::Changed);
+    }
+    Ok(data)
+}
+
+#[cfg(test)]
+pub(crate) fn measure(path: &Path) -> Result<Selection, FileProblem> {
+    select(path).map(|s| Selection(Arc::new(s)))
+}
+
+/// Open off the window thread. Never read content before acceptance.
+fn select(path: &Path) -> Result<Selected, FileProblem> {
+    let (file, meta) = source(path)?;
+    let size = meta.len();
     if size > MAX_FILE_BYTES {
         return Err(FileProblem::TooLarge);
     }
-    Ok(size)
+    Ok(Selected {
+        path: path.to_owned(),
+        file,
+        size,
+        modified: meta.modified().map_err(|_| FileProblem::Read)?,
+    })
 }
 
 fn local_path(folder: &Path) -> bool {
@@ -137,10 +206,11 @@ fn source(path: &Path) -> Result<(File, Metadata), FileProblem> {
 
 fn read_file(
     root: &Path,
-    path: &Path,
+    selection: &Selection,
     tx: &SyncSender<ReadEvent>,
     start: Receiver<()>,
 ) -> Result<(), FileProblem> {
+    let path = selection.path();
     let leaf = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -156,14 +226,15 @@ fn read_file(
     if size > MAX_FILE_BYTES {
         return Err(FileProblem::TooLarge);
     }
-    let changed = meta.modified().map_err(|_| FileProblem::Read)?;
+    // The path still has to pass the profile and link checks. Each attempt
+    // uses its own cursor on the same object selected by the user.
+    if !super::save::same_source(&selection.0.file, &file) || !selection.unchanged(&meta) {
+        return Err(FileProblem::Changed);
+    }
     if tx.send(ReadEvent::Open(name, size)).is_err() || start.recv().is_err() {
         return Ok(());
     }
-    let unchanged = |file: &File| {
-        file.metadata()
-            .is_ok_and(|m| m.len() == size && m.modified().ok() == Some(changed))
-    };
+    let unchanged = |file: &File| file.metadata().is_ok_and(|m| selection.unchanged(&m));
     let mut left = size;
     while left > 0 {
         if !unchanged(&file) {
@@ -379,6 +450,113 @@ fn write_file(
 mod tests {
     use super::*;
 
+    #[test]
+    fn selection_checks_the_private_directory_and_changes_before_offering() {
+        let dir = std::env::temp_dir().join(format!("damson-attach-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let root = dir.join("profile");
+        std::fs::create_dir(&root).unwrap();
+        let path = dir.join("notes.txt");
+        let private = root.join("notes.txt");
+        std::fs::write(&private, b"private").unwrap();
+        assert_eq!(
+            attachment(&root, &private).err(),
+            Some(FileProblem::NotAFile)
+        );
+        std::fs::write(&path, b"old").unwrap();
+        let selected = attachment(&root, &path).unwrap();
+        let next = attachment(&root, &path).unwrap();
+        assert!(selected != next && selected == selected.clone());
+        std::fs::write(&path, b"changed").unwrap();
+        let check = |source| {
+            let reader = Reader::open(root.clone(), source).unwrap();
+            reader
+                .events
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap()
+        };
+        assert!(matches!(
+            check(selected),
+            ReadEvent::Failed(FileProblem::Changed)
+        ));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(check(next), ReadEvent::Failed(FileProblem::Read)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancel_and_retry_use_independent_readers_and_release_the_selection() {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("damson-retry-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let root = dir.join("profile");
+        std::fs::create_dir(&root).unwrap();
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, b"selected").unwrap();
+        let selected = attachment(&root, &path).unwrap();
+        let released = Arc::downgrade(&selected.0);
+        let wait = Duration::from_secs(3);
+        for cancel in [true, false, false] {
+            let mut reader = Reader::open(root.clone(), selected.clone()).unwrap();
+            assert!(matches!(
+                reader.events.recv_timeout(wait),
+                Ok(ReadEvent::Open(_, 8))
+            ));
+            assert!(matches!(
+                reader.events.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+            if cancel {
+                drop(reader.begin.take());
+            } else {
+                assert!(reader.start());
+                assert!(
+                    matches!(reader.events.recv_timeout(wait), Ok(ReadEvent::Data(d)) if d == b"selected")
+                );
+                assert!(matches!(
+                    reader.events.recv_timeout(wait),
+                    Ok(ReadEvent::End)
+                ));
+            }
+            assert!(matches!(
+                reader.events.recv_timeout(wait),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ));
+        }
+        drop(selected);
+        assert!(released.upgrade().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replacing_a_measured_file_cannot_offer_the_replacement() {
+        let dir = std::env::temp_dir().join(format!("damson-selection-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let root = dir.join("profile");
+        std::fs::create_dir(&root).unwrap();
+        let path = dir.join("notes.txt");
+        std::fs::write(&path, b"chosen").unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        let selection = attachment(&root, &path).unwrap();
+        assert_eq!(selection.size(), 6);
+        std::fs::rename(&path, dir.join("original")).unwrap();
+        std::fs::write(&path, b"secret").unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let reader = Reader::open(root, selection).unwrap();
+        let event = reader
+            .events
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        drop(reader);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(event, ReadEvent::Failed(FileProblem::Changed)));
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_attachment_preview_does_not_follow_links() {
@@ -389,7 +567,7 @@ mod tests {
         fs::write(&original, b"private").unwrap();
         let link = dir.join("alias");
         symlink(&original, &link).unwrap();
-        let result = measure(&link);
+        let result = measure(&link).map(|s| s.size());
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(result, Err(FileProblem::NotAFile));
     }
@@ -399,8 +577,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("damson-measure-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("a.bin");
-        assert_eq!(measure(&path), Err(FileProblem::Read));
-        assert_eq!(measure(&dir), Err(FileProblem::NotAFile));
+        assert_eq!(measure(&path).err(), Some(FileProblem::Read));
+        assert_eq!(measure(&dir).err(), Some(FileProblem::NotAFile));
         // Only its length is set, so it takes no room.
         let file = std::fs::File::create(&path).unwrap();
         for (length, wanted) in [
@@ -409,7 +587,7 @@ mod tests {
             (MAX_FILE_BYTES + 1, Err(FileProblem::TooLarge)),
         ] {
             file.set_len(length).unwrap();
-            assert_eq!(measure(&path), wanted);
+            assert_eq!(measure(&path).map(|s| s.size()), wanted);
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

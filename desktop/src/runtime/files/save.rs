@@ -67,6 +67,15 @@ pub(super) fn same_file(file: &File, path: &Path) -> bool {
     Found::file(file).is_ok_and(|found| holds(path, found.id, None))
 }
 
+/// Keep both handles open while comparing them so that an unlinked file's
+/// number cannot be recycled between selection and submission.
+pub(super) fn same_source(selected: &File, opened: &File) -> bool {
+    matches!(
+        (Found::file(selected), Found::file(opened)),
+        (Ok(a), Ok(b)) if a.names == 1 && b.names == 1 && a.id == b.id
+    )
+}
+
 fn open_problem(error: io::Error) -> Problem {
     #[cfg(target_os = "macos")]
     if descriptor_limit(&error) {

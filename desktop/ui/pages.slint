@@ -1,7 +1,7 @@
 // Profile selection and secondary pages hosted in the conversation pane.
 import { ListView } from "std-widgets.slint";
 import { About, Agents, Art, ChatItem, Hit, Invite, Lookup, Menu, Mine, Options, ShortcutItem, Shortcuts, Skin, Start, Talk, UnfinishedItem } from "shared.slint";
-import { Field, Glyph, GlyphButton, Label, Line1, Portrait, Radio, TextButton, ThinBar, Tick } from "parts.slint";
+import { Field, Glyph, GlyphButton, Label, Line1, Portrait, Radio, Reel, TextButton, ThinBar, Tick } from "parts.slint";
 import { Head, Paragraph, Title, Well } from "head.slint";
 import { AgentAccess, AgentEntry } from "agents.slint";
 
@@ -31,15 +31,15 @@ component Sheet inherits Rectangle {
 // Row for a pending contact. Its only action is another attempt.
 component Unfinished inherits Rectangle {
     in property <UnfinishedItem> person;
-    private property <bool> stacked: self.width < 220px;
-    // Keep later retry buttons stationary when an attempt clears its result.
+    private property <bool> stacked: self.width < 280px;
+    // Keep later buttons stationary when an attempt clears its result.
     height: stacked ? again.y + again.height : note.y + note.height;
     accessible-role: list-item;
     accessible-label: person.name + (person.name-warning == "" && person.note == "" ? "" : ": " + person.name-warning + " " + person.note);
     Portrait { x: 0px; y: 0px; width: 28px; height: 28px; plain: true; initial: person.initial; }
     who := Label {
         x: 38px; y: root.stacked ? 6px : 0px; height: 16px;
-        width: root.stacked ? parent.width - self.x : again.x - self.x - 8px;
+        width: root.stacked ? parent.width - self.x : (person.lost ? remove.x : again.x) - self.x - 8px;
         text: person.name; font-weight: 700; overflow: elide;
     }
     warning := Paragraph {
@@ -53,12 +53,19 @@ component Unfinished inherits Rectangle {
         text: person.note; color: Skin.dim; overflow: elide;
     }
     again := TextButton {
-        x: parent.width - self.width; y: root.stacked ? note.y + note.height + 4px : 1px; width: 70px;
+        x: remove.x - self.width - 6px; y: root.stacked ? note.y + note.height + 4px : 1px; width: 70px;
         visible: !person.lost;
         label: person.trying ? "Trying…" : "Try Again";
         enabled: Mine.standing == "Online" && !person.trying;
         accessible-label: self.label + ", " + person.name;
         clicked => { Invite.resume(person.id); }
+    }
+    remove := TextButton {
+        x: parent.width - self.width; y: again.y; width: 70px;
+        label: "Remove";
+        enabled: !person.trying;
+        accessible-label: self.label + ", " + person.name;
+        clicked => { Invite.dismiss(person.id); }
     }
 }
 
@@ -83,7 +90,7 @@ export component AddPage inherits Rectangle {
             if root.stranded: HorizontalLayout { alignment: start; TextButton { height: 28px; label: Invite.checking-relays ? "Checking…" : "Try Again"; on: self.enabled; enabled: !Invite.checking-relays; clicked => { Invite.refresh-relays(); } } }
             if root.stranded: Rectangle { height: 13px; Rectangle { y: 6px; height: 1px; background: Skin.line; } }
             if Invite.unfinished.length > 0: Title { text: "Not friends yet"; }
-            if Invite.unfinished.length > 0: Paragraph { text: "Pairing was interrupted. Try again while your friend is online. If you both see this, click Try Again at the same time. If that fails, use a new code."; }
+            if Invite.unfinished.length > 0: Paragraph { text: Invite.unfinished-advice; }
             for person in Invite.unfinished: Unfinished { person: person; }
             if Invite.unfinished.length > 0: Rectangle { height: 13px; Rectangle { y: 6px; height: 1px; background: Skin.line; } }
             // Covers both sections below. Keep it ahead of their buttons.
@@ -214,7 +221,7 @@ component Found inherits Rectangle {
             }
         }
     }
-    Portrait { x: 8px; y: 8px; width: 28px; height: 28px; plain: true; initial: hit.initial; }
+    Portrait { x: 8px; y: 8px; width: 28px; height: 28px; plain: true; initial: hit.initial; face: hit.face; }
     who := Label { x: 46px; y: 6px; height: 16px; width: min(self.preferred-width, parent.width - 160px); text: hit.name; font-weight: 700; overflow: elide; }
     Label { x: who.x + who.width + 8px; y: 7px; height: 15px; width: parent.width - self.x - 12px; text: hit.time; color: Skin.dim; overflow: elide; }
     brief := Text { visible: !root.open; x: 46px; y: 23px; width: parent.width - 62px; height: min(31px, self.preferred-height); text: hit.part; color: Skin.text; font-size: 12px; wrap: word-wrap; overflow: elide; }
@@ -332,10 +339,33 @@ component Choice inherits VerticalLayout {
 component MyProfile inherits VerticalLayout {
     spacing: 7px;
     Rectangle {
-        height: 71px;
-        Portrait { x: 0px; y: 0px; width: 64px; height: 64px; initial: Mine.initial; state: Mine.standing == "Online" ? "online" : "offline"; }
-        Label { x: 78px; y: 0px; height: 63px; width: parent.width - self.x; text: Mine.name; font-size: 18px; font-weight: 700; overflow: elide; }
+        height: 64px;
+        reel := Reel { face: Mine.face; }
+        Portrait { x: 0px; y: 0px; width: 64px; height: 64px; initial: Mine.initial; face: Mine.face; frame: reel.frame; state: Mine.standing == "Online" ? "online" : "offline"; }
+        Label { x: 78px; y: Talk.unviewable == "" ? 4px : 20px; height: 24px; width: parent.width - self.x; text: Mine.name; font-size: 18px; font-weight: 700; overflow: elide; }
+        if Talk.unviewable == "": HorizontalLayout {
+            x: 78px; y: 36px; width: parent.width - self.x; height: 28px;
+            alignment: start; spacing: 6px;
+            TextButton { label: Mine.face == 0 ? "Add Picture…" : "Change Picture…"; enabled: !Mine.drawing; clicked => { Mine.pick-picture(); } }
+            if Mine.face != 0: TextButton { label: "Remove"; enabled: !Mine.drawing; clicked => { Mine.remove-picture(); } }
+        }
     }
+    if Mine.picture-problem != "": Paragraph { text: Mine.picture-problem; color: Skin.problem; }
+    if Mine.picture-problem == "" && Mine.face != 0 && !Options.share-picture: Paragraph { text: "Only you see this picture. You can change that under Privacy."; }
+    Rectangle { height: 3px; }
+    Title { text: "Name"; }
+    Rectangle {
+        height: 28px;
+        Line1 {
+            x: 0px; width: rename.x - 6px;
+            text <=> Mine.new-name; hint: "Your name"; label: "Name";
+            edited(text) => { Mine.rename(text); }
+            accepted => { Mine.save-name(); }
+        }
+        rename := TextButton { x: parent.width - self.width; width: 80px; height: 28px; label: "Save"; on: Mine.can-rename; enabled: Mine.can-rename; clicked => { Mine.save-name(); } }
+    }
+    if Mine.name-problem != "": Paragraph { text: Mine.name-problem; color: Skin.problem; }
+    Rectangle { height: 3px; }
     Title { text: "Bio"; }
     Rectangle {
         height: 28px;
@@ -348,7 +378,7 @@ component MyProfile inherits VerticalLayout {
         save := TextButton { x: parent.width - self.width; width: 80px; height: 28px; label: "Save"; on: Mine.can-save; enabled: Mine.can-save; clicked => { Mine.save(); } }
     }
     Paragraph {
-        text: Mine.problem != "" ? Mine.problem : "Friends see it on your profile while connected.";
+        text: Mine.problem != "" ? Mine.problem : Options.share-bio ? "Friends see it on your profile while connected." : "Only you see it. You can change that under Privacy.";
         color: Mine.problem != "" ? Skin.problem : Skin.dim;
     }
 }
@@ -403,11 +433,30 @@ component Appearance inherits VerticalLayout {
     }
 }
 
+component Notifications inherits VerticalLayout {
+    spacing: 7px;
+    if Options.alert-problem != "": Paragraph { text: Options.alert-problem; color: Skin.problem; }
+    if Options.alert-problem != "": HorizontalLayout { alignment: start; TextButton { label: "Try Again"; clicked => { Options.alerts("save", true); } } }
+    if Options.alert-problem != "": Rectangle { height: 5px; }
+    HorizontalLayout { alignment: start; Tick { label: "Do Not Disturb"; on: Options.quiet; clicked => { Options.alerts("quiet", !Options.quiet); } } }
+    Paragraph { text: "No notifications or sounds, also for calls. Everything still arrives, and nobody is told."; }
+    Rectangle { height: 5px; }
+    Title { text: "When something new arrives"; }
+    HorizontalLayout { alignment: start; Tick { label: "Play a sound"; on: Options.sounds; clicked => { Options.alerts("sounds", !Options.sounds); } } }
+    HorizontalLayout { alignment: start; Tick { label: "Show a notification"; on: Options.banners; clicked => { Options.alerts("banners", !Options.banners); } } }
+    if Options.banners: HorizontalLayout { padding-left: 19px; alignment: start; Tick { label: "Include the message"; on: Options.previews; clicked => { Options.alerts("previews", !Options.previews); } } }
+    if Options.banners: Paragraph { text: "Your computer can keep notifications. They have the name and picture of your friend" + (Options.previews ? " and the message." : ", but not the message."); }
+    if Options.banners && Options.alerts-denied: Paragraph { text: "Your computer doesn't let Damson show notifications. You can allow it in the system settings."; color: Skin.problem; }
+}
+
 component Messages inherits VerticalLayout {
     spacing: 7px;
     if Options.media-problem != "": Paragraph { text: Options.media-problem; color: Skin.problem; }
     if Options.media-problem != "": HorizontalLayout { alignment: start; TextButton { label: "Try Again"; clicked => { Options.media("save", 0); } } }
     if Options.media-problem != "": Rectangle { height: 5px; }
+    HorizontalLayout { alignment: start; Tick { label: "Turn :) into smileys"; on: Options.smileys; clicked => { Options.media("smileys", Options.smileys ? 0 : 1); } } }
+    Paragraph { text: "In messages of up to three smileys and nothing else."; }
+    Rectangle { height: 5px; }
     if Talk.unviewable != "": Paragraph { text: Talk.unviewable + " You can still save files."; }
     if Talk.unviewable == "": Title { text: "Automatic downloads"; }
     if Talk.unviewable == "": VerticalLayout {
@@ -490,6 +539,16 @@ component Privacy inherits VerticalLayout {
     spacing: 7px;
     if Agents.managed: AgentEntry { }
     if Agents.managed: Rectangle { height: 5px; }
+    if Options.share-problem != "": Paragraph { text: Options.share-problem; color: Skin.problem; }
+    if Options.share-problem != "": HorizontalLayout { alignment: start; TextButton { label: "Try Again"; clicked => { Options.shares("save", true); } } }
+    if Options.share-problem != "": Rectangle { height: 5px; }
+    Title { text: "Friends can see"; }
+    HorizontalLayout { alignment: start; Tick { label: "My picture"; on: Options.share-picture; clicked => { Options.shares("picture", !Options.share-picture); } } }
+    HorizontalLayout { alignment: start; Tick { label: "My bio"; on: Options.share-bio; clicked => { Options.shares("bio", !Options.share-bio); } } }
+    HorizontalLayout { alignment: start; Tick { label: "When I'm typing"; on: Options.share-typing; clicked => { Options.shares("typing", !Options.share-typing); } } }
+    HorizontalLayout { alignment: start; Tick { label: "When I've read a message"; on: Options.share-read; clicked => { Options.shares("read", !Options.share-read); } } }
+    Paragraph { text: "They see how far you've read. That includes older messages."; }
+    Rectangle { height: 5px; }
     Title { text: Options.blocked.length > 0 ? "Blocked (" + Options.blocked.length + ")" : "Blocked"; }
     Paragraph { text: Options.blocked.length == 0 ? "Nobody" : "After you unblock somebody, you need a new code to become friends again."; }
     if Options.blocked.length > 0: Rectangle {
@@ -499,7 +558,7 @@ component Privacy inherits VerticalLayout {
             y: 1px; height: self.preferred-height;
             for person in Options.blocked: Rectangle {
                 height: 38px;
-                Portrait { x: 7px; y: 5px; width: 28px; height: 28px; plain: true; initial: person.initial; }
+                Portrait { x: 7px; y: 5px; width: 28px; height: 28px; plain: true; initial: person.initial; face: person.face; }
                 Label { x: 44px; height: parent.height - 1px; width: free.x - 52px; text: person.name; font-size: 13px; overflow: elide; }
                 free := TextButton { x: parent.width - self.width - 6px; y: 6px; label: "Unblock"; clicked => { Options.unblock(person.id); } }
             }
@@ -546,13 +605,13 @@ export component Parts inherits Sheet {
     // Use a contrasting background to distinguish the selected section.
     in property <color> chosen: Skin.page;
     // Keep section indices aligned with the names model.
-    private property <[string]> symbols: ["me", "brush", "chat", "keys", "lock", "about"];
+    private property <[string]> symbols: ["me", "brush", "bell", "chat", "keys", "lock", "about"];
     private property <length> row-height: 34px;
     gutter: 0px;
     tall: 12px + Options.names.length * root.row-height;
     for name[part] in Options.names: Rectangle {
         y: 6px + part * root.row-height; height: root.row-height;
-        private property <bool> on: Options.part == part || (Options.part == 6 && part == 4);
+        private property <bool> on: Options.part == part || (Options.part == 7 && part == 5);
         accessible-role: tab;
         accessible-label: name;
         accessible-item-selected: self.on;
@@ -568,11 +627,11 @@ export component SettingsPage inherits Rectangle {
     // Use the contact list area for navigation when available.
     private property <bool> beside: Talk.joined && Options.layout == 1;
     private property <length> side: root.beside ? 0px : root.width < 440px ? 52px : 156px;
-    Head { title: Options.part == 6 ? "Agent Access" : Options.names[Options.part]; can-go-back: true; }
+    Head { title: Options.part == 7 ? "Agent Access" : Options.names[Options.part]; can-go-back: true; }
     Well { y: 48px; height: parent.height - 48px;
         if !root.beside: Parts { x: 1px; y: 1px; width: root.side; height: parent.height - 2px; bare: root.side < 100px; chosen: Skin.side; }
         if !root.beside: Rectangle { x: root.side; y: 1px; width: 1px; height: parent.height - 2px; background: Skin.line; }
-        if Options.part == 5: AboutPart { x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px; }
+        if Options.part == 6: AboutPart { x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px; }
         if Options.part == 0: Sheet {
             x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px;
             tall: mine.preferred-height + 36px;
@@ -585,20 +644,25 @@ export component SettingsPage inherits Rectangle {
         }
         if Options.part == 2: Sheet {
             x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px;
+            tall: news.preferred-height + 36px;
+            news := Notifications { y: 18px; height: self.preferred-height; }
+        }
+        if Options.part == 3: Sheet {
+            x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px;
             tall: messages.preferred-height + 36px;
             messages := Messages { y: 18px; height: self.preferred-height; }
         }
-        if Options.part == 3: Sheet {
+        if Options.part == 4: Sheet {
             x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px;
             tall: keys.preferred-height + 36px;
             keys := Keybindings { y: 18px; height: self.preferred-height; }
         }
-        if Options.part == 4: Sheet {
+        if Options.part == 5: Sheet {
             x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px;
             tall: privacy.preferred-height + 36px;
             privacy := Privacy { y: 18px; height: self.preferred-height; }
         }
-        if Options.part == 6: Sheet {
+        if Options.part == 7: Sheet {
             x: root.side + 1px; y: 1px; width: parent.width - root.side - 2px; height: parent.height - 2px;
             tall: access.preferred-height + 36px;
             access := AgentAccess { y: 18px; height: self.preferred-height; }

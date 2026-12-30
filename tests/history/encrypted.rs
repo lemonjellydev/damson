@@ -15,6 +15,7 @@ fn outgoing() -> Entry {
     Entry {
         key: Key::Outgoing(SENT),
         content: Content::Text(MARKER.to_owned()),
+        answers: None,
         confirmation: None,
     }
 }
@@ -115,6 +116,7 @@ fn preserves_exact_text_and_full_width_identifiers_at_the_limits() {
             message: 0,
         }),
         content: Content::Text(" \0\u{1f3ae}\n".to_owned()),
+        answers: None,
         confirmation: None,
     };
     let Content::Text(text) = &mut entry.content else {

@@ -638,7 +638,7 @@ impl Session {
     pub(super) fn timed_audio(&self) -> bool {
         self.link
             .as_ref()
-            .is_some_and(|link| link.protocol == crate::tls::Protocol::Timed)
+            .is_some_and(|link| link.protocol >= crate::tls::Protocol::Timed)
     }
     pub(super) fn receive_voice(
         &mut self,

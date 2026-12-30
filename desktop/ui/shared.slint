@@ -7,6 +7,8 @@ export struct ChatItem {
     name: string,
     // Fallback initial when no avatar is available.
     initial: string,
+    // Number of the profile picture, 0 for none
+    face: int,
     // "friend", "removed" or "blocked"
     bond: string,
     // "play", "online", "offline", or "asks" for a request
@@ -15,10 +17,16 @@ export struct ChatItem {
     // Short activity label for the horizontal contact list.
     brief: string,
     unread: int,
+    // Alerts about this friend are suppressed.
+    muted: bool,
+    // The chat stays at the top of the list.
+    favorite: bool,
+    // Alert when this friend comes online.
+    online-alert: bool,
 }
 
 export struct Line {
-    // Row kind is "text", "file", "picture", "day" or "lost" for an unreadable record.
+    // Row kind is "text", "smileys" for a text of nothing else, "file", "picture", "day" or "lost" for an unreadable record.
     kind: string,
     text: styled-text,
     label: string,
@@ -57,6 +65,23 @@ export struct Line {
     // Space for a retained picture at 100% scale.
     wide: length,
     high: length,
+    // Beginning of the text that this one answers, or why it can't be shown.
+    quote: string,
+    quote-mine: bool,
+    // Row of that text while it is loaded. Without one it has no writer either.
+    quote-id: string,
+    quote-known: bool,
+    // Smileys under the message as bits, for `Smileys.under`.
+    my-smileys: int,
+    their-smileys: int,
+}
+
+export struct Smile {
+    id: int,
+    name: string,
+    count: int,
+    mine: bool,
+    theirs: bool,
 }
 
 // Decoded pixels for one row, empty until they arrive.
@@ -73,6 +98,7 @@ export struct Shown {
 export struct Hit {
     name: string,
     initial: string,
+    face: int,
     time: string,
     // Excerpt surrounding the first match.
     part: string,
@@ -85,10 +111,30 @@ export struct ProfileItem {
     initial: string,
 }
 
+export global Smileys {
+    // In the order of the panel, which is also the order of their numbers.
+    in property <[Smile]> all;
+    pure callback picture(int, length, float) -> image;
+    pure callback under(int, int) -> [Smile];
+    pure callback alone(string) -> [int];
+    // Chat, row and smiley
+    callback react(string, string, int);
+    // Chat and row
+    callback reply(string, string);
+    // Smiley and the selected bytes of the draft. Returns the new caret.
+    callback write(int, int, int) -> int;
+}
+
 export global Art {
     in property <float> scale: 1;
     pure callback logo(size: length, scale: float) -> image;
     pure callback person(size: length, scale: float) -> image;
+    // A profile picture by its number, with rounded corners.
+    pure callback face(number: int, size: length, radius: length, gray: bool, frame: int, scale: float) -> image;
+    pure callback frames(number: int) -> int;
+    // Frame after this one in an animated picture, and the time until then
+    pure callback next(number: int, frame: int) -> int;
+    pure callback delay(number: int, frame: int) -> duration;
 }
 
 // Reserve the accent color for the title bar, outgoing messages, unread
@@ -142,6 +188,7 @@ export struct CallItem {
     chat: string,
     name: string,
     initial: string,
+    face: int,
     state: string,
     // "calling", "asks", "starting", "on", "ending" or "over"
     stage: string,
@@ -156,6 +203,9 @@ export struct CallItem {
     muted: bool,
     // Deafen suspends microphone capture and playback together.
     deaf: bool,
+    // The friend or the user is speaking.
+    speaks: bool,
+    i-speak: bool,
     // Status for the strip, which has no tile for the screen of the friend.
     brief: string,
     // Both sides can share screens in this call.
@@ -173,10 +223,13 @@ export global Call {
     in property <[CallItem]> now;
     // Whether this window presents an incoming call.
     in property <bool> here;
+    // An unanswered call that may not interrupt, because of Do Not Disturb or a
+    // muted friend. It uses the strip, where it can still be answered.
+    in property <bool> quiet;
     // An incoming call has its own pop-up instead of the strip.
-    out property <bool> asks: now.length > 0 && now[0].stage == "asks";
+    out property <bool> asks: now.length > 0 && now[0].stage == "asks" && !quiet;
     // The open conversation shows its call above the messages.
-    out property <bool> panel: now.length > 0 && !asks && now[0].chat == Talk.id && Talk.page == "talk";
+    out property <bool> panel: now.length > 0 && now[0].stage != "asks" && now[0].chat == Talk.id && Talk.page == "talk";
     // Dispatch the action with the ID of the call that rendered it.
     callback do(string, string);
     // View of the watched screen, "inline", "apart", "full" or empty.
@@ -205,6 +258,9 @@ export global Talk {
     in property <string> id;
     in property <string> name;
     in property <string> initial;
+    in property <int> face;
+    // Frame of the picture in the open chat
+    in-out property <int> frame;
     in property <string> state;
     // Removed and blocked conversations retain read-only history.
     in property <string> bond: "friend";
@@ -212,11 +268,22 @@ export global Talk {
     in property <bool> read-only;
     in property <string> doing;
     in property <bool> verified;
+    in property <bool> muted;
+    in property <bool> favorite;
+    in property <bool> online-alert;
     in property <bool> joined;
     in property <[Line]> lines;
     // Compact layout uses a sender column in place of avatars.
     in property <bool> compact;
     in property <bool> typing;
+    // The connected friend's version shows neither replies nor smileys.
+    in property <bool> plain;
+    // Beginning of the text that the next one answers, or empty.
+    in property <string> answers;
+    in property <bool> answers-mine;
+    callback stop-answering();
+    // Place of a row in `lines`, or -1.
+    callback place(string) -> int;
     // Whether the newest row is visible.
     in-out property <bool> at-end: true;
     callback looked();
@@ -348,6 +415,8 @@ export global Invite {
     in property <bool> relays-usable: true;
     in property <string> capacity;
     in property <[UnfinishedItem]> unfinished;
+    // What can be done about them. Empty without any.
+    in property <string> unfinished-advice;
     // Formatted invitation for display and the ungrouped value for copying.
     in property <string> shown;
     in property <string> code;
@@ -385,6 +454,7 @@ export global Invite {
     callback open(string);
     callback answer(bool);
     callback resume(string);
+    callback dismiss(string);
 }
 
 // Placement of the list behind the notification bell. The list closes without
@@ -418,7 +488,7 @@ export global Options {
     // 1 for the side list, 2 for the shelf on top
     in property <int> layout: 1;
     in property <int> zoom: 100;
-    // Index of the selected settings section in `names`, or 6 for Agent Access,
+    // Index of the selected settings section in `names`, or 7 for Agent Access,
     // which belongs to Privacy.
     in property <int> part;
     // Failure to persist the current appearance.
@@ -429,11 +499,31 @@ export global Options {
     in property <int> download-limit-mib;
     in property <bool> video-downloads;
     in property <string> media-problem;
-    // "downloads", "autoplay" or "save" to try again, with the new value
+    // A message of nothing but smileys shows them as pictures.
+    in property <bool> smileys: true;
+    // "downloads", "autoplay", "smileys" or "save" to try again, with the new value
     callback media(string, int);
+    // Do Not Disturb, and how news is reported without it.
+    in property <bool> quiet;
+    in property <bool> banners: true;
+    in property <bool> sounds: true;
+    in property <bool> previews;
+    in property <string> alert-problem;
+    // The system doesn't let Damson show notifications.
+    in property <bool> alerts-denied;
+    // "quiet", "banners", "sounds", "previews" or "save" to try again
+    callback alerts(string, bool);
+    // What friends can see
+    in property <bool> share-picture: true;
+    in property <bool> share-bio: true;
+    in property <bool> share-typing: true;
+    in property <bool> share-read;
+    in property <string> share-problem;
+    // "picture", "bio", "typing", "read" or "save" to try again
+    callback shares(string, bool);
     in property <[ChatItem]> blocked;
     callback unblock(string);
-    out property <[string]> names: ["My Profile", "Appearance", "Messages", "Keybindings", "Privacy", "About"];
+    out property <[string]> names: ["My Profile", "Appearance", "Notifications", "Messages", "Keybindings", "Privacy", "About"];
 }
 
 export struct ShortcutItem {
@@ -481,6 +571,21 @@ export global Mine {
     in property <string> problem;
     callback write(string);
     callback save();
+    // Editor text of the name
+    in-out property <string> new-name;
+    in property <bool> can-rename;
+    in property <string> name-problem;
+    callback rename(string);
+    callback save-name();
+    // Number of the own picture, 0 for none
+    in property <int> face;
+    // Frame of the own picture in the open chat
+    in-out property <int> frame;
+    // A new picture is being prepared or removed.
+    in property <bool> drawing;
+    in property <string> picture-problem;
+    callback pick-picture();
+    callback remove-picture();
 }
 
 // A hyphen denotes a separator. Route the selected entry back to the originating control.
@@ -490,20 +595,30 @@ export global Menu {
     in-out property <length> y;
     in-out property <string> from;
     in-out property <[string]> entries;
+    // Entries with a check mark
     in-out property <string> on;
+    in-out property <string> also;
     // Retain the action target while the menu is open.
     in-out property <string> about;
     in-out property <string> picked;
     in-out property <int> times;
+    public pure function mute(muted: bool) -> string {
+        return muted ? "Unmute Notifications" : "Mute Notifications";
+    }
     // Contact actions shared across the list and profile card.
-    public pure function friend(bond: string, state: string) -> [string] {
+    public pure function friend(bond: string, state: string, muted: bool) -> [string] {
         return bond == "blocked" ? ["Profile", "-", "Unblock"]
             : bond == "removed" ? ["Profile", "-", "Block…"]
-            : state == "offline" && Mine.standing == "Online" ? ["Profile", "Connect Again", "-", "Block…", "Remove…"]
-            : ["Profile", "-", "Block…", "Remove…"];
+            : state == "offline" && Mine.standing == "Online" ? ["Profile", "Connect Again", "-", "Keep on Top", "Tell me when they come online", mute(muted), "-", "Block…", "Remove…"]
+            : ["Profile", "-", "Keep on Top", "Tell me when they come online", mute(muted), "-", "Block…", "Remove…"];
+    }
+    // A menu with contact actions, and the choices that are on.
+    public function show-friend(from: string, x: length, y: length, entries: [string], favorite: bool, online-alert: bool) {
+        self.show(from, x, y, entries, favorite ? "Keep on Top" : "");
+        self.also = online-alert ? "Tell me when they come online" : "";
     }
     public function show(from: string, x: length, y: length, entries: [string], on: string) {
-        self.from = from; self.x = x; self.y = y; self.entries = entries; self.on = on; self.open = true;
+        self.from = from; self.x = x; self.y = y; self.entries = entries; self.on = on; self.also = ""; self.open = true;
     }
 }
 
@@ -527,6 +642,7 @@ export global Person {
     in-out property <length> y;
     in property <string> name;
     in property <string> initial;
+    in property <int> face;
     in property <string> state;
     in property <string> standing;
     in property <string> bio;
@@ -540,6 +656,17 @@ export global Person {
     // "friend", "removed" or "blocked"
     in property <string> bond;
     in property <bool> can-call;
+    in property <bool> muted;
+    in property <bool> favorite;
+    in property <bool> online-alert;
+    // Neither the nickname editor nor the comparison is open.
+    out property <bool> plain: !comparing && !naming;
+    // Editor text of the private note
+    in-out property <string> note;
+    in property <bool> note-edited;
+    in property <string> note-problem;
+    callback write-note(string);
+    callback save-note();
     // Peer-supplied name before applying a local alias.
     in property <string> given;
     // Alias editor state, including pending and failed saves.
@@ -568,6 +695,7 @@ export struct AgentChat {
     ambiguous: bool,
     name: string,
     initial: string,
+    face: int,
     // The permissions are visible.
     open: bool,
     // Stands for the chat in requests of agents. Empty without any access.
@@ -589,6 +717,7 @@ export struct AgentRequest {
     id: string,
     name: string,
     initial: string,
+    face: int,
     title: string,
     what: string,
     // Another friend has the same name.

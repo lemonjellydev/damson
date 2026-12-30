@@ -8,9 +8,11 @@
 //! authentication. Keep the same profile store for the entire session.
 
 mod bulk;
+mod details;
 mod files;
 pub mod pairing;
 mod route;
+mod social;
 mod status;
 mod stream;
 pub use route::Rendezvous;
@@ -18,14 +20,17 @@ mod tls;
 pub mod voice;
 
 pub use bulk::Bulk;
+pub use details::{ProfileEvent, digest};
 pub use files::{FileConfirmationError, FileEvent, FileId};
+pub use social::SocialEvent;
 pub use stream::RelayStream;
 
 pub use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 pub use tls::{Identity, Role};
 
 use damson_core::MAX_TEXT_BYTES;
-use damson_core::history::{History, QueuedText};
+use damson_core::history::{History, Key, QueuedText};
+use damson_core::social::Reference;
 use damson_core::{IncomingKey, MessageError, MessageKey, Outgoing, PeerId, frame::Frame, receive};
 use std::collections::HashMap;
 use std::io;
@@ -60,6 +65,10 @@ pub enum SendError<E> {
 pub enum Event {
     /// Read the current value from Session::peer_status. No history row or receipt.
     Status,
+    /// A friend's name or picture. No history row or receipt.
+    Profile(ProfileEvent),
+    /// Reactions, read marks and typing. No history row of its own.
+    Social(SocialEvent),
     File(FileEvent),
     Call(voice::CallEvent),
     Received {
@@ -198,6 +207,8 @@ pub struct Session {
     files: Option<files::Files>,
     calls: Option<voice::Calls>,
     status: status::Status,
+    details: details::Shared,
+    social: social::Social,
     others: Bulk,
 }
 
@@ -221,6 +232,8 @@ impl Session {
             files: None,
             calls: None,
             status: Default::default(),
+            details: Default::default(),
+            social: Default::default(),
             others: Default::default(),
         })
     }
@@ -344,6 +357,7 @@ impl Session {
         if !self.pending.attempts.is_empty() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
+        let answers = item.answers();
         let (outgoing, text) = item.into_attempt();
         let id = key.message;
         self.pending.attempts.insert(
@@ -354,7 +368,21 @@ impl Session {
                 bytes: text.len(),
             },
         );
-        self.write(Frame::Message { id, text }, limit)
+        let frame = self.text_frame(id, text, answers);
+        self.social.text_sent();
+        self.write(frame, limit)
+    }
+
+    /// An older version receives a reply as a text alone.
+    fn text_frame(&self, id: u128, text: String, answers: Option<Key>) -> Frame {
+        match answers.filter(|_| self.supports_social()) {
+            Some(key) => Frame::Reply {
+                id,
+                to: Reference::to(key),
+                text,
+            },
+            None => Frame::Message { id, text },
+        }
     }
 
     /// When going offline, interrupt a link with unconfirmed texts unless
@@ -515,6 +543,14 @@ impl Session {
                 }
                 Ok(Event::Status)
             }
+            Frame::Details { id, packet } => self.receive_details(id, packet).map_err(|e| {
+                self.close_after_failure();
+                ReceiveError::Closed(e.kind())
+            }),
+            Frame::Social { id, packet } => self.receive_social(id, packet).map_err(|e| {
+                self.close_after_failure();
+                ReceiveError::Closed(e.kind())
+            }),
             Frame::Call { id, packet } => self
                 .receive_voice(id, packet, limit)
                 .map(Event::Call)
@@ -530,27 +566,48 @@ impl Session {
                     ReceiveError::Closed(e.kind())
                 }),
             Frame::Receipt { id } => self.pending.confirm(id, |key| store.save_confirmation(key)),
-            Frame::Message { id, text } => {
-                let sender = self.pending.peer;
-                let key = IncomingKey {
-                    sender,
-                    message: id,
-                };
-                let saved = receive(sender, id, &text, |k, t| store.insert_incoming(k, t))
-                    .map_err(|e| ReceiveError::Incoming(key, e))?;
-                if let Err(e) = self.write(Frame::Receipt { id: saved.receipt }, limit) {
-                    return Err(ReceiveError::ReceiptLost {
-                        key,
-                        is_new: saved.is_new,
-                        error: e.kind(),
-                    });
+            Frame::Message { id, text } => self.receive_text(id, &text, None, limit, store),
+            Frame::Reply { id, to, text } => {
+                if !self.supports_social() {
+                    self.close_after_failure();
+                    return Err(ReceiveError::Closed(io::ErrorKind::InvalidData));
                 }
-                Ok(Event::Received {
-                    key,
-                    is_new: saved.is_new,
-                })
+                let answers = to.from_peer(self.pending.peer);
+                self.receive_text(id, &text, Some(answers), limit, store)
             }
         }
+    }
+
+    fn receive_text<H: History>(
+        &mut self,
+        id: u128,
+        text: &str,
+        answers: Option<Key>,
+        limit: Instant,
+        store: &mut H,
+    ) -> Result<Event, ReceiveError<H::Error>> {
+        let sender = self.pending.peer;
+        let key = IncomingKey {
+            sender,
+            message: id,
+        };
+        let saved = receive(sender, id, text, |k, t| match answers {
+            Some(answers) => store.insert_reply(k, t, answers),
+            None => store.insert_incoming(k, t),
+        })
+        .map_err(|e| ReceiveError::Incoming(key, e))?;
+        self.social.text_arrived();
+        if let Err(e) = self.write(Frame::Receipt { id: saved.receipt }, limit) {
+            return Err(ReceiveError::ReceiptLost {
+                key,
+                is_new: saved.is_new,
+                error: e.kind(),
+            });
+        }
+        Ok(Event::Received {
+            key,
+            is_new: saved.is_new,
+        })
     }
 
     /// Return the keys to mark unconfirmed after disconnect. Reload any

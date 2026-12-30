@@ -6,7 +6,7 @@
 )]
 
 use super::{clip, deadline};
-use crate::picture::{Kind, Picture, request};
+use crate::picture::{Kind, Picture, read_portrait, request};
 use std::io::{self, ErrorKind, Read};
 use std::mem::{size_of, size_of_val};
 use std::os::windows::ffi::OsStrExt;
@@ -493,6 +493,15 @@ fn exchange(container: &Container, kind: Kind, data: &[u8], until: Instant) -> i
     child(container, Role::Picture, until, |reader, writer, _| {
         request(writer, kind, data)?;
         Picture::read(reader, kind)
+    })
+}
+
+pub(super) fn portrait(data: &[u8]) -> io::Result<Vec<u8>> {
+    isolated(|container, until| {
+        child(container, Role::Picture, until, |reader, writer, _| {
+            request(writer, Kind::Portrait, data)?;
+            read_portrait(reader)
+        })
     })
 }
 

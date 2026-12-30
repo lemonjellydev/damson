@@ -3,7 +3,7 @@
 //! both participants have agreed to the call.
 
 use crate::link::{
-    Ask, CallEnd, CallId, CallPhase, CallState, Casting, ChatId, Device, Sharing, Voice,
+    Ask, CallEnd, CallId, CallPhase, CallState, Casting, ChatId, Device, Sharing, Speaking, Voice,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,6 +31,8 @@ pub struct Call {
     /// Last reported device state, independent of the requested mute and deafen settings.
     pub mic: Device,
     pub speaker: Device,
+    /// Last report of who is speaking.
+    speaking: Speaking,
     /// Show a shutdown notice only if the microphone is still stopping after the grace period.
     pub slow: bool,
     /// Worker-confirmed settings, the in-flight request and the latest local selection.
@@ -57,6 +59,7 @@ impl Call {
             picked_up: false,
             mic: Device::Off,
             speaker: Device::Off,
+            speaking: Speaking::default(),
             slow: false,
             now: Voice::default(),
             asked: None,
@@ -64,6 +67,17 @@ impl Call {
             sharing: Sharing::default(),
             left: false,
             refused: false,
+        }
+    }
+
+    /// Who is speaking now. A mute counts at once, because it closes the audio
+    /// path before the worker confirms it.
+    pub fn speaking(&self) -> Speaking {
+        let voice = self.wanted();
+        let on = self.sounding() && !voice.deaf;
+        Speaking {
+            mine: on && !voice.muted && self.speaking.mine,
+            friend: on && self.speaking.friend,
         }
     }
 
@@ -311,6 +325,13 @@ impl Calls {
         (call.mic, call.speaker) = (mic, speaker);
         call.slow &= mic == Device::Stopping;
         news
+    }
+
+    pub fn hear_speaking(&mut self, id: CallId, now: Speaking) -> bool {
+        let Some(call) = self.named(id) else {
+            return false;
+        };
+        std::mem::replace(&mut call.speaking, now) != now
     }
 
     /// If the worker exits during a device failure, preserve the restart warning.

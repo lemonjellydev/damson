@@ -740,7 +740,7 @@ fn an_outgoing_file_reaches_disk_while_another_approval_waits() {
     x.command(Ask::SendFile {
         chat,
         ticket: Ticket(5),
-        path,
+        source: crate::runtime::measure(&path).unwrap(),
     });
     wait(|| {
         x.poll_files();

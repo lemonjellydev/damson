@@ -5,7 +5,7 @@ use crate::{IncomingKey, MessageKey, MismatchedReceipt, Outgoing, PeerId};
 pub const PAGE_SIZE: usize = 50;
 
 /// Incoming and outgoing IDs are independent, even within one conversation.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Key {
     Incoming(IncomingKey),
     Outgoing(MessageKey),
@@ -56,6 +56,7 @@ pub enum Content {
 pub struct QueuedText {
     pub(crate) key: MessageKey,
     pub(crate) text: String,
+    pub(crate) answers: Option<Key>,
 }
 
 impl QueuedText {
@@ -65,6 +66,11 @@ impl QueuedText {
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// The earlier text of this conversation that this one answers.
+    pub fn answers(&self) -> Option<Key> {
+        self.answers
     }
 
     /// Keep the original identity on every attempt, including after a lost receipt.
@@ -84,6 +90,9 @@ impl QueuedText {
 pub struct Entry {
     pub key: Key,
     pub content: Content,
+    /// The text that this one answers. It can be missing here, for example
+    /// because it was never received.
+    pub answers: Option<Key>,
     /// A text receipt only. File status is part of the authenticated file record.
     pub confirmation: Option<MessageKey>,
 }
@@ -132,6 +141,15 @@ pub trait History {
         &mut self,
         key: IncomingKey,
         text: &str,
+    ) -> Result<Option<String>, Self::Error>;
+
+    /// Like `insert_incoming`, for a text that answers another one. The text
+    /// alone decides whether a repeated message is the same.
+    fn insert_reply(
+        &mut self,
+        key: IncomingKey,
+        text: &str,
+        answers: Key,
     ) -> Result<Option<String>, Self::Error>;
 
     /// Confirm only an existing outgoing message. Repeated saves are idempotent.

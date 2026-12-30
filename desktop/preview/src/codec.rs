@@ -45,11 +45,15 @@ fn reduce(image: DynamicImage, width: u32, height: u32) -> image::RgbaImage {
     }
 }
 
-fn still(mut decoder: impl ImageDecoder) -> Option<Picture> {
+fn upright(mut decoder: impl ImageDecoder) -> Option<DynamicImage> {
     checked_dimensions(&mut decoder)?;
     let orientation = decoder.orientation().ok()?;
     let mut image = DynamicImage::from_decoder(decoder).ok()?;
     image.apply_orientation(orientation);
+    Some(image)
+}
+
+fn still(image: DynamicImage) -> Option<Picture> {
     let scaled = reduce(image, wire::MAX_WIDTH, wire::MAX_HEIGHT);
     let (width, height) = scaled.dimensions();
     Some(Picture {
@@ -62,13 +66,16 @@ fn still(mut decoder: impl ImageDecoder) -> Option<Picture> {
     })
 }
 
-fn animation(data: &[u8]) -> Option<Picture> {
+/// Every frame with its delay. `scale` sees one complete frame at a time.
+pub(super) fn frames<T>(data: &[u8], scale: impl Fn(DynamicImage) -> T) -> Option<Vec<(u32, T)>> {
+    if !(data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) || data.last() != Some(&0x3b) {
+        return None;
+    }
     let mut decoder = GifDecoder::new(Cursor::new(data)).ok()?;
     let (w, h) = checked_dimensions(&mut decoder)?;
     let pixels = u64::from(w) * u64::from(h);
     let mut time = 0u32;
     let mut frames = Vec::new();
-    let mut size = None;
     for item in decoder.into_frames() {
         let frame = item.ok()?;
         if frames.len() >= wire::MAX_FRAMES
@@ -90,16 +97,21 @@ fn animation(data: &[u8]) -> Option<Picture> {
         if time > wire::MAX_DURATION_MS {
             return None;
         }
-        let scaled = reduce(
-            DynamicImage::ImageRgba8(frame.into_buffer()),
-            GIF_WIDTH,
-            GIF_HEIGHT,
-        );
+        let image = DynamicImage::ImageRgba8(frame.into_buffer());
+        frames.push((delay_ms, scale(image)));
+    }
+    (!frames.is_empty()).then_some(frames)
+}
+
+fn animation(data: &[u8]) -> Option<Picture> {
+    let mut size = None;
+    let mut all = Vec::new();
+    for (delay_ms, scaled) in frames(data, |image| reduce(image, GIF_WIDTH, GIF_HEIGHT))? {
         let dimensions = scaled.dimensions();
         if *size.get_or_insert(dimensions) != dimensions {
             return None;
         }
-        frames.push(Frame {
+        all.push(Frame {
             delay_ms,
             rgba: scaled.into_raw(),
         });
@@ -108,11 +120,11 @@ fn animation(data: &[u8]) -> Option<Picture> {
     Some(Picture {
         width,
         height,
-        frames,
+        frames: all,
     })
 }
 
-fn decode(kind: Kind, data: &[u8]) -> Option<Picture> {
+pub(super) fn still_image(kind: Kind, data: &[u8]) -> Option<DynamicImage> {
     // Never dispatch to a decoder selected only by the file name. Require
     // the end marker as well, since some decoders tolerate a truncated file.
     match kind {
@@ -124,7 +136,7 @@ fn decode(kind: Kind, data: &[u8]) -> Option<Picture> {
             if decoder.is_apng().ok()? {
                 return None;
             }
-            still(decoder)
+            upright(decoder)
         }
         Kind::Jpeg | Kind::Screen
             if data.starts_with(&[0xff, 0xd8, 0xff]) && data.ends_with(&[0xff, 0xd9]) =>
@@ -136,15 +148,16 @@ fn decode(kind: Kind, data: &[u8]) -> Option<Picture> {
                     return None;
                 }
             }
-            still(decoder)
-        }
-        Kind::Gif
-            if (data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a"))
-                && data.last() == Some(&0x3b) =>
-        {
-            animation(data)
+            upright(decoder)
         }
         _ => None,
+    }
+}
+
+pub(super) fn decode(kind: Kind, data: &[u8]) -> Option<Picture> {
+    match kind {
+        Kind::Gif => animation(data),
+        _ => still(still_image(kind, data)?),
     }
 }
 
@@ -152,6 +165,13 @@ pub(super) fn run(input: impl io::Read, output: impl io::Write) -> ExitCode {
     let Ok((kind, data)) = wire::read_request(input) else {
         return ExitCode::FAILURE;
     };
+    if kind == Kind::Portrait {
+        let made = crate::portrait::make(&data);
+        return match made.map(|(kind, bytes)| wire::write_portrait(output, kind, &bytes)) {
+            Some(Ok(())) => ExitCode::SUCCESS,
+            _ => ExitCode::FAILURE,
+        };
+    }
     let Some(picture) = decode(kind, &data) else {
         return ExitCode::FAILURE;
     };

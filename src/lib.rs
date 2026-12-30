@@ -3,9 +3,11 @@
 //! Use a separate store per profile. Run these operations off the UI thread.
 //! Storage callbacks return success only after a synchronized commit.
 
+pub mod details;
 pub mod file;
 pub mod frame;
 pub mod history;
+pub mod social;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod voice;

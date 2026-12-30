@@ -1,5 +1,6 @@
 //! Rasterizes desktop icons at the target physical size to avoid scaling artifacts.
 
+use crate::faces::Cut;
 use image::{ImageFormat, RgbaImage, imageops};
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
@@ -14,6 +15,11 @@ pub fn person(size: u32) -> Image {
     shown(person, ImageFormat::Png, size)
 }
 
+/// One of the bundled smileys.
+pub fn smiley(file: &[u8], size: u32) -> Image {
+    shown(file, ImageFormat::Png, size)
+}
+
 fn shown(file: &[u8], format: ImageFormat, size: u32) -> Image {
     pixels(file, format, size).map_or_else(Image::default, |image| to_slint(&image))
 }
@@ -24,6 +30,48 @@ fn pixels(file: &[u8], format: ImageFormat, size: u32) -> Option<RgbaImage> {
     }
     let source = image::load_from_memory_with_format(file, format).ok()?;
     Some(reduce(source.into_rgba8(), size))
+}
+
+/// A square profile picture with rounded corners.
+pub fn face(rgba: &[u8], width: u32, height: u32, cut: Cut) -> Image {
+    portrait(rgba, width, height, cut).map_or_else(Image::default, |image| to_slint(&image))
+}
+
+/// The same as plain pixels, for the system.
+pub fn portrait(rgba: &[u8], width: u32, height: u32, cut: Cut) -> Option<RgbaImage> {
+    let source = RgbaImage::from_raw(width, height, rgba.to_vec());
+    let source = source.filter(|_| (1..=4096).contains(&cut.size))?;
+    let mut image = if source.dimensions() == (cut.size, cut.size) {
+        source
+    } else {
+        reduce(source, cut.size)
+    };
+    if cut.gray {
+        for p in image.pixels_mut() {
+            let [r, g, b, _] = p.0.map(u32::from);
+            p.0[..3].fill(((r * 299 + g * 587 + b * 114 + 500) / 1000) as u8);
+        }
+    }
+    round_corners(&mut image, cut.radius.min(cut.size / 2));
+    Some(image)
+}
+
+/// The renderer clips only to rectangles, so the corners are part of the image.
+fn round_corners(image: &mut RgbaImage, radius: u32) {
+    let (size, edge) = (image.width(), radius as f32);
+    for (x, y) in (0..radius).flat_map(|y| (0..radius).map(move |x| (x, y))) {
+        let away = |at: u32| edge - at as f32 - 0.5;
+        let cover = (edge - away(x).hypot(away(y)) + 0.5).clamp(0.0, 1.0);
+        for (x, y) in [
+            (x, y),
+            (size - 1 - x, y),
+            (x, size - 1 - y),
+            (size - 1 - x, size - 1 - y),
+        ] {
+            let alpha = &mut image.get_pixel_mut(x, y).0[3];
+            *alpha = (f32::from(*alpha) * cover).round() as u8;
+        }
+    }
 }
 
 /// Weight color channels by alpha to avoid dark fringes along transparent edges.
