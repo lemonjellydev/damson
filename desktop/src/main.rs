@@ -218,6 +218,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     connect_lookup(Lookup::get(&chat));
     connect_person(Person::get(&main), Which::Main);
     connect_person(Person::get(&chat), Which::Chat);
+    Start::get(&main).on_has_name(|name| !name.trim().is_empty());
     Start::get(&main).on_create(|name| with_app(|app| app.create_profile(&name)));
     Start::get(&main).on_pick(|id| with_app(|app| app.open_profile(&id)));
     for mine in [Mine::get(&main), Mine::get(&chat)] {

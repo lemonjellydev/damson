@@ -115,11 +115,12 @@ impl Parcel {
 
     /// Allow retries for transient errors. Invalid files require a new selection.
     pub fn ready(&self) -> bool {
-        use FileProblem::{Elsewhere, InvalidName, NotAFile, TooLarge};
-        !self.sending()
+        use FileProblem::{Elsewhere, InvalidName, NotAFile, Read, TooLarge};
+        self.size.is_some()
+            && !self.sending()
             && !matches!(
                 self.problem,
-                Some(Elsewhere | InvalidName | NotAFile | TooLarge)
+                Some(Elsewhere | InvalidName | NotAFile | Read | TooLarge)
             )
     }
 }
@@ -1891,6 +1892,7 @@ mod tests {
         assert!(talks.me.open(me.id).is_none(), "nothing is known yet");
         talks.hear(Tell::Profiles(vec![me.clone()]));
         assert!(talks.me.create("  ").is_none());
+        assert!(talks.me.create("\u{00a0}\u{3000}").is_none());
         assert!(talks.me.create(" Alpha ") == Some(Ask::CreateProfile("Alpha".into())));
         assert!(talks.me.open(me.id).is_none(), "one at a time");
         // The profile list can change during an asynchronous open.
@@ -3116,6 +3118,8 @@ mod tests {
         assert!(!talks.attach(ChatId(3), "/a/notes.txt".into()));
         assert!(talks.attach(FRIEND, "/a/notes.txt".into()));
         assert!(talks.submit_file(OTHER).is_none());
+        assert!(talks.submit_file(FRIEND).is_none());
+        talks.measured(FRIEND, Path::new("/a/notes.txt"), Ok(1));
         let Some(Ask::SendFile { chat, ticket, path }) = talks.submit_file(FRIEND) else {
             panic!("not sent");
         };
@@ -3165,7 +3169,9 @@ mod tests {
             assert!(talks.attach(FRIEND, "/a/b.txt".into()));
             // Ignore metadata for a replaced attachment.
             talks.measured(FRIEND, Path::new("/"), Err(why));
-            assert!(talks.talk(FRIEND).parcel.as_ref().unwrap().ready());
+            let pending = talks.talk(FRIEND).parcel.as_ref().unwrap();
+            assert!(pending.size.is_none() && pending.problem.is_none());
+            assert!(!pending.ready());
             talks.measured(FRIEND, Path::new("/a/b.txt"), Err(why));
             assert!(talks.submit_file(FRIEND).is_none());
         }
@@ -3240,6 +3246,7 @@ mod tests {
             let mut talks = two_friends();
             talks.attach(FRIEND, "/a/notes.txt".into());
             talks.attach(OTHER, "/a/notes.txt".into());
+            talks.measured(OTHER, Path::new("/a/notes.txt"), Ok(1));
             offer(&mut talks, FRIEND, 1);
             let chats = vec![someone(FRIEND, bond), someone(OTHER, Bond::Friend)];
             talks.hear(Tell::Chats(chats));
@@ -3256,6 +3263,7 @@ mod tests {
         // A pending removal prevents additional submissions.
         let mut talks = two_friends();
         talks.attach(FRIEND, "/a/notes.txt".into());
+        talks.measured(FRIEND, Path::new("/a/notes.txt"), Ok(1));
         assert!(talks.manage(FRIEND, Block).is_some());
         assert!(talks.submit_file(FRIEND).is_none());
         assert!(!talks.attach(FRIEND, "/b.txt".into()));

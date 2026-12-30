@@ -189,7 +189,7 @@ component Post inherits Rectangle {
 }
 
 component ChatPane inherits Rectangle {
-    init => { Talk.at-end = true; }
+    init => { Talk.at-end = root.near; }
     private property <bool> notice: Talk.problem != "";
     private property <int> grown: Talk.grown;
     // Preserve the scroll anchor when prepending history. At the top edge,
@@ -212,7 +212,8 @@ component ChatPane inherits Rectangle {
         root.following = log.content-height + log.content-y <= log.visible-height + 0.1px;
     }
     // The newest row still counts as visible when its edge is slightly cut off.
-    private property <bool> near: root.following || log.content-height + log.content-y <= log.visible-height + 24px;
+    private property <bool> near: log.visible-height >= 18px
+        && (root.following || log.content-height + log.content-y <= log.visible-height + 24px);
     changed near => { Talk.at-end = root.near; Talk.looked(); }
     private property <int> newest: Talk.newest;
     changed newest => { root.following = true; root.keep-up(); }
@@ -238,7 +239,11 @@ component ChatPane inherits Rectangle {
     changed asking => { if !root.asking && !root.looking { root.resume(); } }
     private property <bool> notified: Bell.open;
     changed notified => { if !root.notified && !Bell.focused { root.resume(); } }
-    private property <length> writer: max(22px, min(110px, input.preferred-height + 4px));
+    // Scroll long drafts inside the editor before they displace the header or notice.
+    private property <length> preferred-writer: max(22px, min(110px, input.preferred-height + 4px));
+    private property <length> available: root.height - 48px - root.call - root.tray - 20px - (root.notice ? 42px : 0px);
+    private property <length> writer: min(root.preferred-writer, max(22px, root.available - 36px));
+    private property <bool> tight: root.available < 62px;
     private property <length> tray: Talk.parcel ? 62px : 0px;
     private property <length> foot: root.writer + 20px + root.tray;
     // Preserve the draft when the conversation becomes read-only.
@@ -247,7 +252,7 @@ component ChatPane inherits Rectangle {
     changed closed => { if input.has-focus { input.clear-focus(); input.focus(); } }
     private property <bool> empty: root.closed && Talk.draft == "";
     // Space reserved below the conversation notice.
-    private property <length> rest: (root.empty ? 12px : root.foot + 36px) + root.advice;
+    private property <length> rest: (root.empty ? 12px : root.foot + (root.tight ? 12px : 36px)) + root.advice;
     // In a low window a long text of the user comes before a suggestion.
     private property <length> spare: root.height - 48px - root.call - root.foot - 36px - (root.notice ? 50px : 0px);
     private property <length> advice: Agents.draft == "" || root.closed || root.spare < 66px ? 0px : suggestion.height + 8px;
@@ -281,7 +286,7 @@ component ChatPane inherits Rectangle {
     }
 
     // A watched screen leaves room for the heading, the editor and some messages.
-    private property <length> room: max(162px, root.height - 48px - root.foot - 110px);
+    private property <length> room: max(162px, root.height - 48px - root.preferred-writer - root.tray - 20px - 110px);
     private property <length> screen: Call.tall > 0px ? Call.tall : min(root.height * 0.55, (root.width - 24px) / max(0.5, Call.shape) + 62px);
     // Pictures and controls share one row in a low window. A finished call only
     // leaves its result.
@@ -297,7 +302,8 @@ component ChatPane inherits Rectangle {
         Rectangle {
             x: 1px; y: 1px;
             width: parent.width - 2px;
-            height: parent.height - root.rest + 2px - (root.notice ? 50px : 0px);
+            height: max(0px, parent.height - root.rest + 2px - (root.notice ? 50px : 0px));
+            clip: true;
             log := ListView {
                 width: parent.width;
                 height: parent.height;
@@ -361,7 +367,7 @@ component ChatPane inherits Rectangle {
                 border-radius: 4px;
                 wait := Label { width: parent.width; y: 3px; height: 15px; horizontal-alignment: center; text: "Loading older messages"; color: Skin.dim; }
             }
-            if !root.near: Rectangle {
+            if !root.near && log.visible-height >= 34px: Rectangle {
                 x: round((parent.width - self.width) / 2px) * 1px; y: parent.height - 34px;
                 width: back.preferred-width + 24px; height: 26px;
                 border-radius: 5px;
@@ -373,7 +379,7 @@ component ChatPane inherits Rectangle {
         }
 
         // Keep the typing indicator outside the scrolling message history.
-        if Talk.typing: Rectangle {
+        if Talk.typing && !root.tight: Rectangle {
             x: 24px; y: parent.height - root.foot - 31px; width: parent.width - 48px; height: 15px;
             Glyph { x: 0px; y: 0px; kind: "more"; ink: Skin.dim; }
             Label { x: 22px; y: 0px; height: 15px; width: parent.width - 22px; text: Talk.name + " is typing"; font-size: 11px; color: Skin.dim; overflow: elide; }
@@ -405,7 +411,7 @@ component ChatPane inherits Rectangle {
         // Move an empty, disabled editor offscreen. Hiding it would drop keyboard
         // focus before the user switches to a writable conversation.
         Rectangle {
-            x: 12px; y: root.empty ? parent.height + 2px : parent.height - root.foot - 12px;
+            x: 12px; y: root.empty ? parent.height + 2px : parent.height - root.foot - (root.tight ? 8px : 12px);
             width: parent.width - 24px; height: root.foot;
             border-radius: 6px;
             background: root.closed ? transparent : Skin.field;
@@ -483,7 +489,7 @@ component ChatPane inherits Rectangle {
                     key-pressed(event) => {
                         self.remember();
                         if event.text == Key.Return && !event.modifiers.shift {
-                            if Talk.ready || Talk.parcel-ready { Talk.submit(); }
+                            if Talk.can-submit { Talk.submit(); }
                             return accept;
                         }
                         reject
@@ -493,7 +499,7 @@ component ChatPane inherits Rectangle {
             if !root.closed: GlyphButton {
                 x: parent.width - 34px; y: parent.height - 35px;
                 glyph: "send"; above: true; label: "Send"; ink: Skin.accent-text;
-                faded: !((Talk.ready && Talk.draft != "") || Talk.parcel-ready);
+                faded: !Talk.can-submit;
                 clicked => { Talk.submit(); input.focus(); }
             }
             if Talk.dropping != "": Rectangle {

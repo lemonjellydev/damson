@@ -1,4 +1,4 @@
-//! Offscreen scrolling tests for conversations and Settings.
+//! Offscreen layout and interaction tests for desktop windows.
 use crate::link::{Body, Row, RowId};
 use crate::{ChatWindow, Line, Talk, view};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
@@ -193,6 +193,103 @@ fn click(window: &slint::Window, position: LogicalPosition) {
     let button = slint::platform::PointerEventButton::Left;
     window.dispatch_event(WindowEvent::PointerPressed { position, button });
     window.dispatch_event(WindowEvent::PointerReleased { position, button });
+}
+
+#[test]
+fn send_and_return_use_the_same_attachment_check() {
+    use slint::platform::Key;
+    use std::cell::Cell;
+
+    slint::platform::set_platform(Box::new(Offscreen)).unwrap();
+    let chat = ChatWindow::new().unwrap();
+    let window = chat.window();
+    window.set_size(LogicalSize::new(614.0, 620.0));
+    let talk = Talk::get(&chat);
+    talk.set_page("talk".into());
+    talk.set_parcel(true);
+    talk.set_draft("Report".into());
+    let sent = Rc::new(Cell::new(0));
+    let count = Rc::clone(&sent);
+    talk.on_submit(move || count.set(count.get() + 1));
+    chat.show().unwrap();
+    for ready in [false, true] {
+        talk.set_ready(ready);
+        draw(window);
+        click(window, LogicalPosition::new(110.0, 585.0));
+        window.dispatch_event(WindowEvent::KeyPressed {
+            text: Key::Return.into(),
+        });
+        window.dispatch_event(WindowEvent::KeyReleased {
+            text: Key::Return.into(),
+        });
+        assert_eq!(sent.get(), if ready { 1 } else { 0 });
+        click(window, LogicalPosition::new(580.0, 585.0));
+        assert_eq!(sent.get(), if ready { 2 } else { 0 });
+        assert_eq!(talk.get_draft(), "Report");
+    }
+    chat.hide().unwrap();
+}
+
+#[test]
+fn a_hidden_message_list_is_not_marked_seen() {
+    slint::platform::set_platform(Box::new(Offscreen)).unwrap();
+    let chat = ChatWindow::new().unwrap();
+    let window = chat.window();
+    window.set_size(LogicalSize::new(280.0, 240.0));
+    let talk = Talk::get(&chat);
+    talk.set_page("talk".into());
+    talk.set_lines(ModelRc::new(VecModel::from(lines(8))));
+    talk.set_problem("Offline".into());
+    chat.show().unwrap();
+    draw(window);
+    assert!(talk.get_at_end());
+    talk.set_parcel(true);
+    draw(window);
+    draw(window);
+    assert!(!talk.get_at_end());
+    // A tall caption leaves just a sliver of history after the notice goes away.
+    talk.set_draft("First\nSecond\nThird\nFourth".into());
+    talk.set_problem("".into());
+    draw(window);
+    draw(window);
+    assert!(!talk.get_at_end());
+    window.set_size(LogicalSize::new(280.0, 480.0));
+    draw(window);
+    draw(window);
+    assert!(talk.get_at_end());
+    chat.hide().unwrap();
+}
+
+#[test]
+fn switching_between_requests_with_the_same_name_resets_the_scroll() {
+    use crate::Invite;
+
+    slint::platform::set_platform(Box::new(Offscreen)).unwrap();
+    let chat = ChatWindow::new().unwrap();
+    let window = chat.window();
+    window.set_size(LogicalSize::new(280.0, 240.0));
+    let talk = Talk::get(&chat);
+    talk.set_page("request".into());
+    talk.set_name("Shared name".into());
+    let invite = Invite::get(&chat);
+    invite.set_internet(true);
+    invite.set_advice("Check the name before accepting. ".repeat(5).into());
+    invite.set_request_id("1".into());
+    chat.show().unwrap();
+    let snapshot = || {
+        draw(window);
+        window.take_snapshot().unwrap().as_bytes().to_vec()
+    };
+    let top = snapshot();
+    window.dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(130.0, 145.0),
+        delta_x: 0.0,
+        delta_y: -500.0,
+    });
+    assert!(top != snapshot());
+    invite.set_request_id("2".into());
+    assert!(top == snapshot());
+    chat.hide().unwrap();
 }
 
 #[test]

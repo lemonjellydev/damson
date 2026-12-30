@@ -24,9 +24,19 @@ export component IncomingCall inherits Rectangle {
                 accessible-label: call.name + ": " + call.doing;
                 // Consume clicks beside the controls.
                 TouchArea { }
-                Portrait { x: 11px; y: 11px; width: 40px; height: 40px; initial: call.initial; state: call.state; }
-                Label { x: 62px; y: 13px; width: parent.width - 73px; height: 19px; text: call.name; font-size: 15px; font-weight: 700; overflow: elide; }
-                Label { x: 62px; y: 32px; width: parent.width - 73px; height: 16px; text: call.doing; color: Skin.dim; overflow: elide; }
+                // Keep the buttons fixed while making room for the entire caller name.
+                private property <bool> wide: name.preferred-width > name.width;
+                if !wide: Portrait { x: 11px; y: 11px; width: 40px; height: 40px; initial: call.initial; state: call.state; }
+                name := Label { visible: !wide; x: 62px; y: 13px; width: parent.width - 73px; height: 19px; text: call.name; font-size: 15px; font-weight: 700; }
+                full := Label {
+                    visible: wide; x: 11px; y: 4px; width: parent.width - 22px;
+                    height: self.preferred-height > 36px ? 52px : 36px;
+                    text: call.name; font-size: 13px; font-weight: 700; wrap: word-wrap;
+                }
+                if !wide || full.height <= 36px: Label {
+                    x: wide ? 11px : 62px; y: wide ? 39px : 32px;
+                    width: parent.width - self.x - 11px; height: 16px; text: call.doing; color: Skin.dim;
+                }
                 HorizontalLayout {
                     x: 11px; y: 60px; width: self.preferred-width; height: 26px;
                     spacing: 6px;

@@ -446,15 +446,22 @@ pub fn media_not_saved(problem: ProfileProblem) -> String {
 }
 
 /// Split the attachment name for display and prioritize validation errors over size.
-pub fn parcel(parcel: &Parcel) -> (String, String, String) {
+pub fn parcel(parcel: &Parcel, connected: bool) -> (String, String, String) {
     let (start, end) = match &parcel.name {
         Ok(name) => name.shown(),
         Err(name) => (name.as_str(), ""),
     };
     let detail = match (parcel.problem, parcel.size) {
+        (Some(FileProblem::InvalidName), _) => "Rename and reattach this file.".into(),
+        (Some(FileProblem::Read), _) => "Can't read file. Attach it again.".into(),
+        (None | Some(FileProblem::Busy | FileProblem::NotConnected), _)
+            if !connected && !parcel.sending() =>
+        {
+            "Offline. Remove file to queue text.".into()
+        }
         (Some(problem), _) => file_problem(problem).into(),
         (None, Some(size)) => bytes(size, size),
-        (None, None) => String::new(),
+        (None, None) => "Checking file…".into(),
     };
     (start.into(), end.into(), detail)
 }
@@ -765,11 +772,7 @@ pub fn notice(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) ->
         );
     }
     if connection == Connection::Offline {
-        return say(
-            "You are offline",
-            "Texts wait here until you both connect.",
-            GO_ONLINE,
-        );
+        return say("You are offline", "Texts stay queued.", GO_ONLINE);
     }
     match trouble {
         Some(Trouble::History(problem)) => say("Messages can't be shown", why(problem), ""),
@@ -795,7 +798,10 @@ pub fn ready(broken: bool, connection: Connection, chat: &Chat, talk: &Talk) -> 
         && !talk.parting()
         && !talk.saving()
         && (talk.paused.is_none() || talk.parcel.is_some())
-        && (talk.parcel.is_none() || reachable(broken, connection, chat, talk))
+        && talk
+            .parcel
+            .as_ref()
+            .is_none_or(|file| file.ready() && reachable(broken, connection, chat, talk))
 }
 
 pub fn chat_id(id: ChatId) -> String {
@@ -2639,11 +2645,57 @@ mod tests {
         assert!(!reachable(false, Connection::Online, &friend, talk));
         talks.hear(Tell::Chats(vec![friend.clone()]));
         assert!(talks.attach(friend.id, "file".into()));
+        talks.measured(friend.id, std::path::Path::new("file"), Ok(12));
         let talk = talks.talk(friend.id);
         assert!(!ready(false, Connection::Online, &friend, talk));
         friend.presence = Presence::Online;
         assert!(ready(false, Connection::Online, &friend, talk));
         assert!(!ready(false, Connection::Offline, &friend, talk));
+    }
+
+    #[test]
+    fn a_caption_waits_for_a_valid_attachment_or_its_removal() {
+        let friend = chat(1, "Alpha", Presence::Online, None);
+        let id = friend.id;
+        let mut talks = Talks::default();
+        talks.hear(Tell::Chats(vec![friend.clone()]));
+        let can_send = |talk: &Talk| ready(false, Connection::Online, &friend, talk);
+        let path = std::path::Path::new("report.txt");
+        talks.talk(id).write("With the report".into());
+        for why in [
+            FileProblem::TooLarge,
+            FileProblem::NotAFile,
+            FileProblem::Read,
+        ] {
+            assert!(talks.attach(id, path.into()));
+            assert!(!can_send(talks.talk(id)));
+            talks.measured(id, path, Err(why));
+            assert!(!can_send(talks.talk(id)));
+            talks.detach(id);
+            assert!(can_send(talks.talk(id)));
+        }
+        assert!(talks.attach(id, path.into()));
+        talks.measured(id, path, Ok(12));
+        assert!(can_send(talks.talk(id)));
+        let file = talks.talk(id).parcel.as_ref().unwrap();
+        assert_eq!(parcel(file, true).2, "12 bytes");
+        assert!(parcel(file, false).2.contains("queue text"));
+        assert_eq!(talks.talk(id).draft(), "With the report");
+        let Some(Ask::SendFile { ticket, .. }) = talks.submit_file(id) else {
+            panic!("a checked file should be accepted");
+        };
+        assert!(!can_send(talks.talk(id)));
+        // A read failure invalidates the earlier metadata check.
+        talks.hear(Tell::FileRefused {
+            chat: id,
+            ticket,
+            why: FileProblem::Read,
+        });
+        assert!(!can_send(talks.talk(id)));
+        assert!(talks.submit_file(id).is_none());
+        assert!(talks.attach(id, path.into()));
+        talks.measured(id, path, Ok(12));
+        assert!(can_send(talks.talk(id)));
     }
 
     #[test]

@@ -868,6 +868,13 @@ impl App {
         self.bring_chat();
         if page == Page::Add {
             self.refresh_relays();
+        } else if matches!(page, Page::Request(_)) {
+            let opened = self.turned;
+            later(SETTLE, move |app| {
+                if app.turned == opened && app.page == page {
+                    app.show_invite();
+                }
+            });
         }
     }
 
@@ -1017,7 +1024,7 @@ impl App {
         let (mut draft, mut more, mut loading) = (String::new(), false, false);
         let (mut notice, mut ready) = (view::Notice::default(), false);
         let bond = chat.as_ref().map_or("friend", view::bond);
-        let (mut parcel, mut parcel_ready) = (None, false);
+        let mut parcel = None;
         let (mut parcel_wrong, mut parcel_sending) = (false, false);
         if let Some(chat) = &chat {
             (page, name, state) = ("talk", chat.name.clone(), view::state(chat));
@@ -1028,9 +1035,9 @@ impl App {
             notice = view::notice(self.broken, connection, chat, talk);
             ready = view::ready(self.broken, connection, chat, talk);
             if let Some(file) = &talk.parcel {
-                parcel_ready = view::reachable(self.broken, connection, chat, talk) && file.ready();
+                let connected = view::reachable(self.broken, connection, chat, talk);
                 (parcel_wrong, parcel_sending) = (file.wrong(), file.sending());
-                parcel = Some(view::parcel(file));
+                parcel = Some(view::parcel(file, connected));
             }
             // Show the duplicate-name warning only when no higher-priority notice applies.
             if notice.headline.is_empty() && !chat.verified && self.talks.has_namesake(chat) {
@@ -1080,7 +1087,6 @@ impl App {
             talk.set_parcel_detail(detail.into());
             talk.set_parcel_wrong(parcel_wrong);
             talk.set_parcel_sending(parcel_sending);
-            talk.set_parcel_ready(parcel_ready);
             talk.set_hint(hint.as_str().into());
             talk.set_more(more);
             talk.set_loading(loading);
@@ -1162,6 +1168,17 @@ impl App {
     pub fn submit(&mut self) {
         self.keep_draft();
         if let (Page::Talk, Some(chat)) = (self.page, self.current) {
+            let Some(friend) = self.talks.chat(chat).cloned() else {
+                return;
+            };
+            if !view::ready(
+                self.broken,
+                self.talks.me.connection,
+                &friend,
+                self.talks.talk(chat),
+            ) {
+                return;
+            }
             // Queue the caption first. Text and file delivery are confirmed independently.
             let ask = self.talks.submit(chat);
             self.ask(ask);
@@ -1654,6 +1671,7 @@ impl App {
             Page::Request(id) => self.talks.displayed_request(id),
             _ => None,
         };
+        let request_id = asked.map(|r| r.id.0.to_string()).unwrap_or_default();
         let rival = asked.is_some_and(|r| self.talks.has_rival(r));
         let doubtful = asked.is_some_and(|r| match r.known {
             RequestMatch::New => rival,
@@ -1665,6 +1683,7 @@ impl App {
         let advice = asked.map(|r| view::advice(r.known, &r.name, rival, connected));
         let asked = asked.map(|r| view::asked(r.at, &chrono::Local));
         let answering = matches!(self.page, Page::Request(id) if self.talks.answering(id));
+        let can_answer = asked.is_some() && !answering && self.turned.elapsed() >= SETTLE;
         let (news, alarming) = match (&self.talks.unmade, self.talks.no_invitation) {
             // The pending row already reports this outcome. Leave room for other news.
             (Some((request, how)), _) if *how != Answered::Pending => {
@@ -1712,10 +1731,12 @@ impl App {
             invite.set_alarming(alarming);
             invite.set_creating(self.talks.inviting != Inviting::Idle);
             invite.set_stopping_creation(self.talks.inviting == Inviting::Stopping);
+            invite.set_request_id(request_id.as_str().into());
             invite.set_asked(asked.as_deref().unwrap_or_default().into());
             invite.set_advice(advice.as_deref().unwrap_or_default().into());
             invite.set_doubtful(doubtful);
             invite.set_answering(answering);
+            invite.set_can_answer(can_answer);
             invite.set_connected(connected);
             invite.set_status(status.unwrap_or_default().into());
             invite.set_waiting(joining.ticket().is_some());

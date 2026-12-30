@@ -6,6 +6,7 @@ import { Head, Paragraph, Title, Well } from "head.slint";
 import { AgentAccess, AgentEntry } from "agents.slint";
 
 component Sheet inherits Rectangle {
+    public function top() { flick.content-y = 0px; }
     in property <length> tall;
     in property <length> most: 440px;
     in property <length> gutter: 20px;
@@ -150,9 +151,11 @@ export component AddPage inherits Rectangle {
 }
 
 export component RequestPage inherits Rectangle {
-    Head { portrait: true; title: Talk.name; under: Invite.status; can-go-back: Talk.can-go-back; }
-    Well { y: 48px; height: parent.height - 48px;
-    Sheet {
+    private property <string> request: Invite.request-id;
+    changed request => { sheet.top(); }
+    heading := Head { portrait: true; title: Talk.name; wrap-title: true; under: Invite.status; can-go-back: Talk.can-go-back; }
+    Well { y: heading.height; height: parent.height - self.y;
+    sheet := Sheet {
         x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px;
         most: 620px;
         tall: all.preferred-height + 32px;
@@ -171,8 +174,8 @@ export component RequestPage inherits Rectangle {
             }
             HorizontalLayout {
                 spacing: 8px; alignment: start;
-                TextButton { height: 28px; label: "Accept"; on: !Invite.doubtful && !Invite.answering && !Invite.connected; enabled: !Invite.answering && !Invite.connected; clicked => { Invite.answer(true); } }
-                TextButton { height: 28px; label: "Decline"; enabled: !Invite.answering; clicked => { Invite.answer(false); } }
+                TextButton { height: 28px; label: "Accept"; on: self.enabled && !Invite.doubtful; enabled: Invite.can-answer && !Invite.connected; clicked => { Invite.answer(true); } }
+                TextButton { height: 28px; label: "Decline"; enabled: Invite.can-answer; clicked => { Invite.answer(false); } }
             }
         }
     } }
@@ -628,9 +631,10 @@ export component StartPage inherits Rectangle {
             if Start.known: Paragraph { text: "Your friends see this name."; }
             if Start.known: Rectangle {
                 height: 28px;
-                function create() { if name.text != "" && !Start.busy { Start.create(name.text); } }
+                private property <bool> can-create: !Start.busy && Start.has-name(name.text);
+                function create() { if self.can-create { Start.create(name.text); } }
                 name := Line1 { x: 0px; width: parent.width - 86px; hint: "Your name"; label: "Your name"; accepted => { parent.create(); } }
-                TextButton { x: parent.width - 80px; width: 80px; height: 28px; label: "Create"; on: name.text != "" && !Start.busy; enabled: name.text != "" && !Start.busy; clicked => { parent.create(); } }
+                TextButton { x: parent.width - 80px; width: 80px; height: 28px; label: "Create"; on: self.enabled; enabled: parent.can-create; clicked => { parent.create(); } }
             }
             Paragraph {
                 text: Start.problem != "" ? Start.problem : !Start.known ? "Looking for profiles" : Start.busy ? "Opening" : " ";

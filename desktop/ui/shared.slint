@@ -252,8 +252,7 @@ export global Talk {
     in property <string> parcel-detail;
     in property <bool> parcel-wrong;
     in property <bool> parcel-sending;
-    // File transfers require a live connection.
-    in property <bool> parcel-ready;
+    out property <bool> can-submit: ready && (parcel || draft != "");
     callback detach();
     // Availability of the native file and directory pickers.
     in property <bool> can-choose;
@@ -366,9 +365,11 @@ export global Invite {
     // as accepted friends, so a request can't be mistaken for a conversation.
     in property <[ChatItem]> requests;
     // Time and response status of the request on its page.
+    in property <string> request-id;
     in property <string> asked;
     in property <string> status;
     in property <bool> answering;
+    in property <bool> can-answer;
     in property <bool> connected;
     // Identifying details and display-name collision warning.
     in property <string> advice;
@@ -513,6 +514,7 @@ export global Start {
     in property <bool> busy;
     in property <string> problem;
     callback pick(string);
+    pure callback has-name(string) -> bool;
     callback create(string);
 }
 

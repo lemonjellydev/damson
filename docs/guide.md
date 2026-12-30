@@ -70,7 +70,8 @@ queue remain unconfirmed.
 
 Use **+** or drag one file into a chat, then select **Send**. The limit is
 100 MB per file. Both people must stay connected. A transfer that stops
-must start over. A file and its accompanying text have separate receipts.
+must start over. If the file cannot be sent, remove it to send or queue
+the text alone. Once sent, the file and text have separate receipts.
 
 - **Save** writes an ordinary, unencrypted copy to Downloads. Right-click
   the offer and choose **Save In…** for another folder. Only open files
