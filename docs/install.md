@@ -33,6 +33,11 @@ If they differ, delete the ZIP and any files you extracted from it.
 Damson builds on your Mac from source. You need macOS 14.4 or later and
 an Internet connection to download the build tools and libraries.
 
+**damson-darwin-arm64.zip** in the release is the Apple silicon app for
+[AgentHub](../AGENTHUB.md). It is not notarized by Apple, so macOS may block
+it if you download it in a browser. To use Damson on its own, build it with
+the steps below.
+
 ### Set up your Mac once
 
 1. Open **Terminal** from **Applications → Utilities**. Type

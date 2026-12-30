@@ -18,6 +18,11 @@
         "file": "Damson-Windows-x64.zip",
         "archive": "zip",
         "executable": "damson.exe"
+      },
+      "darwin-arm64": {
+        "file": "damson-darwin-arm64.zip",
+        "archive": "zip",
+        "executable": "Damson.app/Contents/MacOS/damson"
       }
     }
   },
@@ -74,7 +79,9 @@
       "damson-preview.exe",
       "damson-clip.exe",
       "damson-preview-arm64.exe",
-      "damson-clip-arm64.exe"
+      "damson-clip-arm64.exe",
+      "damson",
+      "damson-picture-service"
     ]
   }
 }

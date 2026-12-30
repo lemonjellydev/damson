@@ -13,7 +13,8 @@ Your chat history stays encrypted on your computer.
 · [Install on macOS](docs/install.md#macos)
 · [Add your first friend](docs/guide.md#connect-two-profiles)
 
-On Windows, choose `Damson-Windows-x64.zip` under **Assets**.
+On Windows, choose `Damson-Windows-x64.zip` under **Assets**. On a Mac,
+Damson needs macOS 14.4 or later.
 [Installation instructions](docs/install.md) cover both platforms.
 
 <p align="center">

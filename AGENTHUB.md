@@ -50,11 +50,11 @@ that has passed its final permission check can still finish queuing.
 
 ## Native integration
 
-The [manifest](agenthub.json) targets Windows x64. On macOS,
-[build the standalone app](CONTRIBUTING.md#build-the-desktop-app) from source.
-AgentHub runs the Windows executable in the foreground with
-`--agenthub-start`. The independent `--agenthub-mcp` process speaks MCP on
-standard input and output. It does not open a profile or start the desktop.
+The [manifest](agenthub.json) targets Windows x64 and Macs with Apple silicon.
+The Mac app needs macOS 14.4 or later. AgentHub runs the executable in the
+foreground with `--agenthub-start`. The independent `--agenthub-mcp` process
+speaks MCP on standard input and output. It does not open a profile or start
+the desktop.
 
 `--agenthub-status` reports whether a window is running and whether the
 managed listener is ready. Neither value indicates profile access.
@@ -64,4 +64,5 @@ opened windows stay open.
 The checked-in manifest is a template. A release manifest must pin the
 SHA-256 of the tagged GitHub source archive and each finished ZIP. Use
 the exact archive names and executable paths in the template. Include
-the Windows media helpers with the desktop executable.
+the Windows media helpers with the desktop executable. The Mac ZIP contains
+the complete signed `Damson.app` and must not contain symbolic links.
